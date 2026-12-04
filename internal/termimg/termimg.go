@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -218,6 +219,107 @@ func HalfBlocks(img image.Image, cols, rows int) []string {
 	return lines
 }
 
+// HalfBlocksRGB renders a raw RGB24 buffer (w x h, 3 bytes per pixel) directly
+// into rows lines of cols ANSI half-block cells without allocating an
+// intermediate image.RGBA. Downscaling uses box averaging and upscaling uses
+// nearest sampling. Returns nil if the dimensions are non-positive or rgb is
+// shorter than w*h*3 bytes.
+func HalfBlocksRGB(rgb []byte, w, h, cols, rows int) []string {
+	if cols <= 0 || rows <= 0 || rows > math.MaxInt/2 || w <= 0 || h <= 0 {
+		return nil
+	}
+	if int64(w) > math.MaxInt64/3/int64(h) || int64(len(rgb)) < int64(w)*int64(h)*3 {
+		return nil
+	}
+	dstH := rows * 2
+	lines := make([]string, rows)
+	// Each cell is at most "\x1b[38;2;255;255;255m\x1b[48;2;255;255;255m▀" (41 bytes) plus "\x1b[0m".
+	buf := make([]byte, 0, cols*41+4)
+	for y := 0; y < rows; y++ {
+		buf = buf[:0]
+		topY := 2 * y
+		botY := topY + 1
+		for x := 0; x < cols; x++ {
+			tr, tg, tb := sampleRGB(rgb, w, h, x, topY, cols, dstH)
+			ur, ug, ub := sampleRGB(rgb, w, h, x, botY, cols, dstH)
+			buf = append(buf, "\x1b[38;2;"...)
+			buf = strconv.AppendUint(buf, uint64(tr), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(tg), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(tb), 10)
+			buf = append(buf, "m\x1b[48;2;"...)
+			buf = strconv.AppendUint(buf, uint64(ur), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(ug), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(ub), 10)
+			buf = append(buf, "m▀"...)
+		}
+		buf = append(buf, "\x1b[0m"...)
+		lines[y] = string(buf)
+	}
+	return lines
+}
+
+func sampleRGB(rgb []byte, srcW, srcH, dx, dy, dstW, dstH int) (r, g, b uint8) {
+	if srcW == dstW && srcH == dstH {
+		off := (dy*srcW + dx) * 3
+		return rgb[off], rgb[off+1], rgb[off+2]
+	}
+	x0 := int(int64(dx) * int64(srcW) / int64(dstW))
+	x1 := int(int64(dx+1) * int64(srcW) / int64(dstW))
+	if x1 <= x0 {
+		x1 = x0 + 1
+	}
+	if x1 > srcW {
+		x1 = srcW
+	}
+	y0 := int(int64(dy) * int64(srcH) / int64(dstH))
+	y1 := int(int64(dy+1) * int64(srcH) / int64(dstH))
+	if y1 <= y0 {
+		y1 = y0 + 1
+	}
+	if y1 > srcH {
+		y1 = srcH
+	}
+	if x1-x0 == 1 && y1-y0 == 1 {
+		off := (y0*srcW + x0) * 3
+		return rgb[off], rgb[off+1], rgb[off+2]
+	}
+	var sr, sg, sb uint64
+	count := uint64((x1 - x0) * (y1 - y0))
+	for sy := y0; sy < y1; sy++ {
+		rowOff := sy * srcW * 3
+		for sx := x0; sx < x1; sx++ {
+			off := rowOff + sx*3
+			sr += uint64(rgb[off])
+			sg += uint64(rgb[off+1])
+			sb += uint64(rgb[off+2])
+		}
+	}
+	half := count / 2
+	return uint8((sr + half) / count), uint8((sg + half) / count), uint8((sb + half) / count)
+}
+
+// RGBToImage converts a raw RGB24 buffer (w x h, 3 bytes per pixel) into an
+// opaque *image.RGBA. Returns nil if w/h are non-positive or rgb is shorter
+// than w*h*3 bytes.
+func RGBToImage(rgb []byte, w, h int) *image.RGBA {
+	if w <= 0 || h <= 0 || int64(w) > math.MaxInt64/4/int64(h) || int64(len(rgb)) < int64(w)*int64(h)*3 {
+		return nil
+	}
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	pix := img.Pix
+	for si, di := 0, 0; di < len(pix); si, di = si+3, di+4 {
+		pix[di] = rgb[si]
+		pix[di+1] = rgb[si+1]
+		pix[di+2] = rgb[si+2]
+		pix[di+3] = 255
+	}
+	return img
+}
+
 // over flattens transparency onto a neutral grey so stickers look right on
 // dark and light terminals.
 func over(c color.RGBA) color.RGBA {
@@ -260,6 +362,52 @@ func KittyTransmit(id uint32, img image.Image) (string, error) {
 	return b.String(), nil
 }
 
+// KittyTransmitRGB transmits a raw RGB24 frame (w x h, 3 bytes per pixel) and
+// displays it atomically at 1-based screen row/col scaled to cols x rows cells
+// without moving the cursor. Reusing id and placementID updates the displayed
+// frame in place without flicker or PNG encoding overhead.
+func KittyTransmitRGB(id, placementID uint32, w, h int, rgb []byte, row, col, cols, rows int) (string, error) {
+	if w <= 0 || h <= 0 {
+		return "", fmt.Errorf("kitty rgb: invalid dimensions %dx%d", w, h)
+	}
+	if int64(w) > math.MaxInt64/3/int64(h) {
+		return "", fmt.Errorf("kitty rgb: dimensions %dx%d overflow", w, h)
+	}
+	want := int64(w) * int64(h) * 3
+	if int64(len(rgb)) != want {
+		return "", fmt.Errorf("kitty rgb: invalid buffer size %d for %dx%d (want %d)", len(rgb), w, h, want)
+	}
+	if row <= 0 || col <= 0 || cols <= 0 || rows <= 0 {
+		return "", fmt.Errorf("kitty rgb: invalid placement row=%d col=%d cols=%d rows=%d", row, col, cols, rows)
+	}
+
+	data := base64.StdEncoding.EncodeToString(rgb)
+	const chunk = 4096
+	var b strings.Builder
+	b.Grow(len(data) + (len(data)/chunk+1)*24 + 96)
+	fmt.Fprintf(&b, "\x1b7\x1b[%d;%dH", row, col)
+	for i := 0; i < len(data); i += chunk {
+		end := min(i+chunk, len(data))
+		more := 1
+		if end == len(data) {
+			more = 0
+		}
+		if i == 0 {
+			if placementID > 0 {
+				fmt.Fprintf(&b, "\x1b_Ga=T,f=24,s=%d,v=%d,t=d,i=%d,p=%d,c=%d,r=%d,C=1,q=2,m=%d;%s\x1b\\",
+					w, h, id, placementID, cols, rows, more, data[i:end])
+			} else {
+				fmt.Fprintf(&b, "\x1b_Ga=T,f=24,s=%d,v=%d,t=d,i=%d,c=%d,r=%d,C=1,q=2,m=%d;%s\x1b\\",
+					w, h, id, cols, rows, more, data[i:end])
+			}
+		} else {
+			fmt.Fprintf(&b, "\x1b_Gm=%d,q=2;%s\x1b\\", more, data[i:end])
+		}
+	}
+	b.WriteString("\x1b8")
+	return b.String(), nil
+}
+
 // KittyPlace shows image id at 1-based screen row/col scaled to cols x rows
 // cells, without moving the cursor. placementID distinguishes multiple
 // placements of the same image on screen (0 omits p= for an anonymous placement).
@@ -291,6 +439,25 @@ func Sixel(img image.Image) string {
 			idx[y*w+x] = uint8(r*42 + g*6 + bl)
 		}
 	}
+	return encodeSixel(idx, w, h)
+}
+
+// SixelRGB encodes a raw RGB24 buffer (w x h, 3 bytes per pixel) directly as a
+// sixel sequence using the same 6x7x6 colour cube as Sixel. Returns "" if w/h
+// are non-positive or rgb is shorter than w*h*3 bytes.
+func SixelRGB(rgb []byte, w, h int) string {
+	if w <= 0 || h <= 0 || int64(w) > math.MaxInt64/3/int64(h) || int64(len(rgb)) < int64(w)*int64(h)*3 {
+		return ""
+	}
+	idx := make([]uint8, w*h)
+	for i, p := 0, 0; i < len(idx); i, p = i+1, p+3 {
+		r, g, bl := int(rgb[p])*5/255, int(rgb[p+1])*6/256, int(rgb[p+2])*5/255
+		idx[i] = uint8(r*42 + g*6 + bl)
+	}
+	return encodeSixel(idx, w, h)
+}
+
+func encodeSixel(idx []uint8, w, h int) string {
 	var s strings.Builder
 	s.WriteString("\x1bP0;1;0q\"1;1;")
 	s.WriteString(strconv.Itoa(w) + ";" + strconv.Itoa(h))

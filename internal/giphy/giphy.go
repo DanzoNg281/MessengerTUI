@@ -53,6 +53,9 @@ const (
 	// DefaultMaxPreviewBytes caps thumbnail/preview downloads (2 MiB).
 	DefaultMaxPreviewBytes int64 = 2 << 20
 
+	// DefaultMaxAnimPreviewBytes caps animated preview GIF downloads (2 MiB).
+	DefaultMaxAnimPreviewBytes int64 = 2 << 20
+
 	// DefaultMaxGIFBytes caps full GIF downloads for Messenger upload (15 MiB).
 	DefaultMaxGIFBytes int64 = 15 << 20
 
@@ -124,19 +127,21 @@ func (e *APIError) Unwrap() error {
 // GIF is one GIPHY result with renditions pre-selected for TUI previews and
 // Messenger uploads.
 type GIF struct {
-	ID            string
-	Title         string
-	PreviewURL    string // small still or small GIF suitable for TUI thumbnail
-	PreviewWidth  int
-	PreviewHeight int
-	SendURL       string // appropriately sized .gif URL for Messenger upload
-	SendSize      int64  // byte size of SendURL when reported by GIPHY
-	MP4URL        string // optional .mp4 looping video URL when provided by GIPHY
-	Width         int    // pixel width of SendURL
-	Height        int    // pixel height of SendURL
-	GiphyURL      string // canonical giphy.com page URL
-	SourceURL     string // original source URL when provided by GIPHY
-	Rating        string
+	ID              string
+	Title           string
+	PreviewURL      string // small still or small GIF suitable for TUI thumbnail
+	PreviewWidth    int
+	PreviewHeight   int
+	AnimPreviewURL  string // small animated .gif URL suitable for TUI search previews
+	AnimPreviewSize int64  // byte size of AnimPreviewURL when reported by GIPHY
+	SendURL         string // appropriately sized .gif URL for Messenger upload
+	SendSize        int64  // byte size of SendURL when reported by GIPHY
+	MP4URL          string // optional .mp4 looping video URL when provided by GIPHY
+	Width           int    // pixel width of SendURL
+	Height          int    // pixel height of SendURL
+	GiphyURL        string // canonical giphy.com page URL
+	SourceURL       string // original source URL when provided by GIPHY
+	Rating          string
 }
 
 // DisplayTitle returns Title when present, or a short fallback based on ID.
@@ -427,15 +432,16 @@ func (c *Client) ResolveOEmbed(ctx context.Context, pageURL string) (GIF, error)
 	}
 
 	return GIF{
-		ID:            extractIDFromURL(u, mediaURL),
-		Title:         strings.TrimSpace(oe.Title),
-		PreviewURL:    mediaURL,
-		PreviewWidth:  oe.Width,
-		PreviewHeight: oe.Height,
-		SendURL:       mediaURL,
-		Width:         oe.Width,
-		Height:        oe.Height,
-		GiphyURL:      u,
+		ID:             extractIDFromURL(u, mediaURL),
+		Title:          strings.TrimSpace(oe.Title),
+		PreviewURL:     mediaURL,
+		PreviewWidth:   oe.Width,
+		PreviewHeight:  oe.Height,
+		AnimPreviewURL: mediaURL,
+		SendURL:        mediaURL,
+		Width:          oe.Width,
+		Height:         oe.Height,
+		GiphyURL:       u,
 	}, nil
 }
 
@@ -543,6 +549,38 @@ func (c *Client) DownloadPreview(ctx context.Context, g GIF, cacheDir string) (s
 	return c.DownloadToCache(ctx, g.PreviewURL, cacheDir, key, DefaultMaxPreviewBytes)
 }
 
+// DownloadAnimPreview fetches and caches the small animated preview GIF for g
+// into cacheDir, verifying that the downloaded content is image/gif and stays
+// within DefaultMaxAnimPreviewBytes.
+func (c *Client) DownloadAnimPreview(ctx context.Context, g GIF, cacheDir string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	rawURL := strings.TrimSpace(g.AnimPreviewURL)
+	if rawURL == "" {
+		return "", errors.New("GIF has no animated preview URL")
+	}
+	if strings.TrimSpace(cacheDir) == "" {
+		return "", errors.New("cache directory is empty")
+	}
+	key := "giphy:anim:" + g.ID + ":" + rawURL
+	hash := cacheHash(key)
+
+	cached := filepath.Join(cacheDir, hash+".gif")
+	if st, err := os.Stat(cached); err == nil && st.Size() > 0 {
+		return cached, nil
+	}
+
+	data, mime, err := c.Download(ctx, rawURL, DefaultMaxAnimPreviewBytes)
+	if err != nil {
+		return "", err
+	}
+	if mime != "image/gif" {
+		return "", fmt.Errorf("expected image/gif, got %s", mime)
+	}
+	return writeCached(cacheDir, hash, ".gif", data)
+}
+
 // DownloadGIF fetches and caches the sendable animated GIF for g into cacheDir,
 // verifying that the downloaded content is image/gif for Messenger upload.
 func (c *Client) DownloadGIF(ctx context.Context, g GIF, cacheDir string) (string, error) {
@@ -645,6 +683,14 @@ var previewOrder = []string{
 	"original",
 }
 
+var animPreviewOrder = []string{
+	"fixed_width_small",
+	"preview_gif",
+	"fixed_width_downsampled",
+	"fixed_height_small",
+	"fixed_width",
+}
+
 var sendOrder = []string{
 	"downsized_medium",
 	"downsized",
@@ -663,7 +709,9 @@ var mp4Order = []string{
 
 func convertGIF(item apiGIF) (GIF, bool) {
 	previewURL, pw, ph, _ := pickFirst(item.Images, previewOrder)
-	sendURL, sw, sh, sendSize := pickSend(item.Images)
+	rawSendURL, sw, sh, sendSize := pickSend(item.Images)
+	animURL, animSize := pickAnimPreview(item.Images, rawSendURL, sendSize)
+	sendURL := rawSendURL
 	if sendURL == "" {
 		sendURL, sw, sh = previewURL, pw, ph
 	}
@@ -686,20 +734,42 @@ func convertGIF(item apiGIF) (GIF, bool) {
 		}
 	}
 	return GIF{
-		ID:            strings.TrimSpace(item.ID),
-		Title:         strings.TrimSpace(item.Title),
-		PreviewURL:    previewURL,
-		PreviewWidth:  pw,
-		PreviewHeight: ph,
-		SendURL:       sendURL,
-		SendSize:      sendSize,
-		MP4URL:        pickMP4(item.Images),
-		Width:         sw,
-		Height:        sh,
-		GiphyURL:      strings.TrimSpace(item.URL),
-		SourceURL:     strings.TrimSpace(item.Source),
-		Rating:        strings.TrimSpace(item.Rating),
+		ID:              strings.TrimSpace(item.ID),
+		Title:           strings.TrimSpace(item.Title),
+		PreviewURL:      previewURL,
+		PreviewWidth:    pw,
+		PreviewHeight:   ph,
+		AnimPreviewURL:  animURL,
+		AnimPreviewSize: animSize,
+		SendURL:         sendURL,
+		SendSize:        sendSize,
+		MP4URL:          pickMP4(item.Images),
+		Width:           sw,
+		Height:          sh,
+		GiphyURL:        strings.TrimSpace(item.URL),
+		SourceURL:       strings.TrimSpace(item.Source),
+		Rating:          strings.TrimSpace(item.Rating),
 	}, true
+}
+
+// pickAnimPreview chooses a small animated GIF rendition for TUI previews,
+// capping reported byte size at DefaultMaxAnimPreviewBytes and falling back to
+// sendURL when it fits within that limit.
+func pickAnimPreview(images map[string]rendition, sendURL string, sendSize int64) (string, int64) {
+	for _, name := range animPreviewOrder {
+		r, ok := images[name]
+		if !ok {
+			continue
+		}
+		u, _, _, sz := r.parsed()
+		if u != "" && sz >= 0 && sz <= DefaultMaxAnimPreviewBytes {
+			return u, sz
+		}
+	}
+	if sendURL != "" && sendSize >= 0 && sendSize <= DefaultMaxAnimPreviewBytes {
+		return sendURL, sendSize
+	}
+	return "", 0
 }
 
 func pickFirst(images map[string]rendition, names []string) (string, int, int, int64) {

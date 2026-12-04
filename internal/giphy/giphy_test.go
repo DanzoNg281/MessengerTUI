@@ -514,7 +514,7 @@ func TestResolveOEmbedKeylessAndIsPageURL(t *testing.T) {
 	if g.ID != "JIX9t2j0ZTN9S" || g.Title != "Cat Cute GIF" {
 		t.Errorf("unexpected metadata: %+v", g)
 	}
-	if g.SendURL != "https://media1.giphy.com/media/JIX9t2j0ZTN9S/giphy.gif" || g.Width != 480 || g.Height != 480 {
+	if g.SendURL != "https://media1.giphy.com/media/JIX9t2j0ZTN9S/giphy.gif" || g.AnimPreviewURL != g.SendURL || g.Width != 480 || g.Height != 480 {
 		t.Errorf("unexpected media: %+v", g)
 	}
 
@@ -694,5 +694,248 @@ func TestInvalidJSONResponse(t *testing.T) {
 	var synErr *json.SyntaxError
 	if !errors.As(err, &synErr) {
 		t.Fatalf("expected wrapped *json.SyntaxError, got %v", err)
+	}
+}
+
+func TestAnimPreviewSelectionAndSizeCap(t *testing.T) {
+	tests := []struct {
+		name           string
+		images         map[string]rendition
+		wantPreviewURL string
+		wantSendURL    string
+		wantAnimURL    string
+		wantAnimSize   int64
+	}{
+		{
+			name: "prefers fixed_width_small over other animated renditions",
+			images: map[string]rendition{
+				"fixed_width_still":       {URL: "https://media1.giphy.com/media/1/200w_s.gif", Width: "200", Height: "150"},
+				"fixed_width_small":       {URL: "https://media1.giphy.com/media/1/100w.gif", Width: "100", Height: "75", Size: "120000"},
+				"preview_gif":             {URL: "https://media1.giphy.com/media/1/preview.gif", Width: "120", Height: "90", Size: "45000"},
+				"fixed_width_downsampled": {URL: "https://media1.giphy.com/media/1/200w_d.gif", Width: "200", Height: "150", Size: "220000"},
+				"original":                {URL: "https://media1.giphy.com/media/1/giphy.gif", Width: "480", Height: "360", Size: "900000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/1/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/1/giphy.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/1/100w.gif",
+			wantAnimSize:   120000,
+		},
+		{
+			name: "skips oversized fixed_width_small and picks preview_gif",
+			images: map[string]rendition{
+				"fixed_width_still": {URL: "https://media1.giphy.com/media/2/200w_s.gif", Width: "200", Height: "150"},
+				"fixed_width_small": {URL: "https://media1.giphy.com/media/2/100w.gif", Size: "3000000"},
+				"preview_gif":       {URL: "https://media1.giphy.com/media/2/preview.gif", Size: "90000"},
+				"original":          {URL: "https://media1.giphy.com/media/2/giphy.gif", Size: "4000000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/2/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/2/giphy.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/2/preview.gif",
+			wantAnimSize:   90000,
+		},
+		{
+			name: "falls through to fixed_height_small when earlier renditions exceed cap",
+			images: map[string]rendition{
+				"fixed_width_still":       {URL: "https://media1.giphy.com/media/3a/200w_s.gif"},
+				"fixed_width_downsampled": {URL: "https://media1.giphy.com/media/3a/200w_d.gif", Size: "2500000"},
+				"fixed_height_small":      {URL: "https://media1.giphy.com/media/3a/100h.gif", Size: "150000"},
+				"fixed_width":             {URL: "https://media1.giphy.com/media/3a/200w.gif", Size: "800000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/3a/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/3a/200w.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/3a/100h.gif",
+			wantAnimSize:   150000,
+		},
+		{
+			name: "falls through fixed_width_downsampled then fixed_height_small then fixed_width",
+			images: map[string]rendition{
+				"fixed_width_still":       {URL: "https://media1.giphy.com/media/3/200w_s.gif"},
+				"fixed_width_downsampled": {URL: "https://media1.giphy.com/media/3/200w_d.gif", Size: "2500000"},
+				"fixed_height_small":      {URL: "https://media1.giphy.com/media/3/100h.gif", Size: "2500000"},
+				"fixed_width":             {URL: "https://media1.giphy.com/media/3/200w.gif", Size: "800000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/3/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/3/200w.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/3/200w.gif",
+			wantAnimSize:   800000,
+		},
+		{
+			name: "skips negative size rendition",
+			images: map[string]rendition{
+				"fixed_width_still": {URL: "https://media1.giphy.com/media/3b/200w_s.gif"},
+				"fixed_width_small": {URL: "https://media1.giphy.com/media/3b/100w.gif", Size: "-5"},
+				"preview_gif":       {URL: "https://media1.giphy.com/media/3b/preview.gif", Size: "50000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/3b/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/3b/200w_s.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/3b/preview.gif",
+			wantAnimSize:   50000,
+		},
+		{
+			name: "accepts rendition with unknown size 0",
+			images: map[string]rendition{
+				"fixed_width_still":       {URL: "https://media1.giphy.com/media/4/200w_s.gif"},
+				"fixed_width_downsampled": {URL: "https://media1.giphy.com/media/4/200w_d.gif"},
+				"original":                {URL: "https://media1.giphy.com/media/4/giphy.gif", Size: "4000000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/4/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/4/giphy.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/4/200w_d.gif",
+			wantAnimSize:   0,
+		},
+		{
+			name: "falls back to SendURL when small enough",
+			images: map[string]rendition{
+				"fixed_width_still": {URL: "https://media1.giphy.com/media/5/200w_s.gif"},
+				"original":          {URL: "https://media1.giphy.com/media/5/giphy.gif", Size: "1200000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/5/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/5/giphy.gif",
+			wantAnimURL:    "https://media1.giphy.com/media/5/giphy.gif",
+			wantAnimSize:   1200000,
+		},
+		{
+			name: "leaves AnimPreviewURL empty when all animated renditions exceed cap",
+			images: map[string]rendition{
+				"fixed_width_still": {URL: "https://media1.giphy.com/media/6/200w_s.gif"},
+				"fixed_width_small": {URL: "https://media1.giphy.com/media/6/100w.gif", Size: "2600000"},
+				"downsized_medium":  {URL: "https://media1.giphy.com/media/6/med.gif", Size: "3500000"},
+				"original":          {URL: "https://media1.giphy.com/media/6/giphy.gif", Size: "14000000"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/6/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/6/med.gif",
+			wantAnimURL:    "",
+			wantAnimSize:   0,
+		},
+		{
+			name: "still-only item keeps AnimPreviewURL empty",
+			images: map[string]rendition{
+				"fixed_width_still": {URL: "https://media1.giphy.com/media/7/200w_s.gif", Width: "200", Height: "150"},
+			},
+			wantPreviewURL: "https://media1.giphy.com/media/7/200w_s.gif",
+			wantSendURL:    "https://media1.giphy.com/media/7/200w_s.gif",
+			wantAnimURL:    "",
+			wantAnimSize:   0,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			g, ok := convertGIF(apiGIF{ID: "id", Title: "Test", Images: tc.images})
+			if !ok {
+				t.Fatal("convertGIF returned ok=false")
+			}
+			if g.PreviewURL != tc.wantPreviewURL {
+				t.Errorf("PreviewURL = %q, want %q", g.PreviewURL, tc.wantPreviewURL)
+			}
+			if g.SendURL != tc.wantSendURL {
+				t.Errorf("SendURL = %q, want %q", g.SendURL, tc.wantSendURL)
+			}
+			if g.AnimPreviewURL != tc.wantAnimURL {
+				t.Errorf("AnimPreviewURL = %q, want %q", g.AnimPreviewURL, tc.wantAnimURL)
+			}
+			if g.AnimPreviewSize != tc.wantAnimSize {
+				t.Errorf("AnimPreviewSize = %d, want %d", g.AnimPreviewSize, tc.wantAnimSize)
+			}
+		})
+	}
+}
+
+func TestDownloadAnimPreviewCachingAndValidation(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/anim.gif":
+			hits.Add(1)
+			w.Header().Set("Content-Type", "image/gif")
+			_, _ = w.Write(minimalGIF)
+		case "/not-a-gif":
+			hits.Add(1)
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>nope</html>"))
+		case "/too-big":
+			hits.Add(1)
+			w.Header().Set("Content-Length", "3000000")
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := New("")
+	cacheDir := filepath.Join(t.TempDir(), "media")
+	gif := GIF{
+		ID:             "anim1",
+		PreviewURL:     srv.URL + "/anim.gif",
+		AnimPreviewURL: srv.URL + "/anim.gif",
+		SendURL:        srv.URL + "/anim.gif",
+	}
+
+	// 1. Downloads valid animated preview GIF with 0600 permissions and .gif extension.
+	p1, err := c.DownloadAnimPreview(context.Background(), gif, cacheDir)
+	if err != nil {
+		t.Fatalf("DownloadAnimPreview error: %v", err)
+	}
+	if filepath.Ext(p1) != ".gif" {
+		t.Errorf("ext = %q, want .gif", filepath.Ext(p1))
+	}
+	st, err := os.Stat(p1)
+	if err != nil {
+		t.Fatalf("stat cached anim preview: %v", err)
+	}
+	if mode := st.Mode().Perm(); mode != 0o600 {
+		t.Errorf("mode = %o, want 0600", mode)
+	}
+
+	// 2. Cache hit avoids second HTTP request.
+	p2, err := c.DownloadAnimPreview(context.Background(), gif, cacheDir)
+	if err != nil || p2 != p1 {
+		t.Fatalf("second DownloadAnimPreview = (%q, %v), want %q", p2, err, p1)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1", hits.Load())
+	}
+
+	// 3. Cache path is distinct from DownloadPreview and DownloadGIF even with identical URLs.
+	prevPath, err := c.DownloadPreview(context.Background(), gif, cacheDir)
+	if err != nil {
+		t.Fatalf("DownloadPreview error: %v", err)
+	}
+	sendPath, err := c.DownloadGIF(context.Background(), gif, cacheDir)
+	if err != nil {
+		t.Fatalf("DownloadGIF error: %v", err)
+	}
+	if p1 == prevPath || p1 == sendPath {
+		t.Fatalf("anim cache path %q collided with preview %q or gif %q", p1, prevPath, sendPath)
+	}
+
+	// 4. Rejects non-GIF content.
+	bad := GIF{ID: "bad", AnimPreviewURL: srv.URL + "/not-a-gif"}
+	if _, err := c.DownloadAnimPreview(context.Background(), bad, cacheDir); err == nil || !strings.Contains(err.Error(), "expected image/gif") {
+		t.Fatalf("non-gif err = %v, want expected image/gif", err)
+	}
+
+	// 5. Rejects oversized content (> DefaultMaxAnimPreviewBytes).
+	big := GIF{ID: "big", AnimPreviewURL: srv.URL + "/too-big"}
+	if _, err := c.DownloadAnimPreview(context.Background(), big, cacheDir); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("oversized err = %v, want ErrTooLarge", err)
+	}
+
+	// 6. Empty AnimPreviewURL, empty cacheDir, and cancelled context fail locally without network calls.
+	before := hits.Load()
+	if _, err := c.DownloadAnimPreview(context.Background(), GIF{ID: "empty"}, cacheDir); err == nil {
+		t.Fatal("expected error for empty AnimPreviewURL")
+	}
+	if _, err := c.DownloadAnimPreview(context.Background(), gif, "  "); err == nil {
+		t.Fatal("expected error for empty cacheDir")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.DownloadAnimPreview(ctx, GIF{ID: "cancelled", AnimPreviewURL: srv.URL + "/anim.gif"}, cacheDir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled err = %v, want context.Canceled", err)
+	}
+	if hits.Load() != before {
+		t.Fatalf("expected 0 HTTP hits for local errors, got %d", hits.Load()-before)
 	}
 }
