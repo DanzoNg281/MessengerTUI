@@ -92,14 +92,34 @@ func isPlaceholder(s string) bool {
 	return strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && !strings.Contains(s, "\n")
 }
 
+// MediaSpan records where an attachment was drawn in RenderMessagesEx output.
+type MediaSpan struct {
+	Msg, Att  int // indexes into msgs and msgs[Msg].Media
+	StartLine int // first output line of the attachment
+	Lines     int
+}
+
+// MediaFunc renders one attachment as display lines (already indented and no
+// wider than width).
+type MediaFunc func(msg, att int, md meta.Media, width int) []string
+
 // RenderMessages lays out messages (oldest first) as display lines no wider
 // than width cells: date separators, a sender header when the sender
 // changes or after a pause, and word-wrapped text indented by two cells.
+// Attachments are shown as their placeholder text.
 func RenderMessages(msgs []meta.Message, width int, now time.Time, st Styles) []string {
+	lines, _ := RenderMessagesEx(msgs, width, now, st, nil)
+	return lines
+}
+
+// RenderMessagesEx is RenderMessages with attachments drawn by mediaFn
+// (nil shows placeholders). It also returns where each attachment landed.
+func RenderMessagesEx(msgs []meta.Message, width int, now time.Time, st Styles, mediaFn MediaFunc) ([]string, []MediaSpan) {
 	if width < 8 {
 		width = 8
 	}
 	var lines []string
+	var spans []MediaSpan
 	var prev *meta.Message
 	for i := range msgs {
 		m := &msgs[i]
@@ -116,22 +136,35 @@ func RenderMessages(msgs []meta.Message, width int, now time.Time, st Styles) []
 			}
 			lines = append(lines, header(m, width, st))
 		}
+		text := m.Text
+		if mediaFn != nil && len(m.Media) > 0 {
+			text = m.Body
+		}
 		textStyle := lipgloss.NewStyle()
 		if m.FromMe {
 			textStyle = st.MyText
 		}
-		if isPlaceholder(m.Text) {
+		if isPlaceholder(text) {
 			textStyle = st.Placeholder
 		}
-		for _, para := range strings.Split(strings.ReplaceAll(m.Text, "\r\n", "\n"), "\n") {
-			wrapped := ansi.Wrap(sanitize(para), width-2, "")
-			for _, l := range strings.Split(wrapped, "\n") {
-				lines = append(lines, "  "+textStyle.Render(l))
+		if mediaFn != nil {
+			for a, md := range m.Media {
+				ml := mediaFn(i, a, md, width)
+				spans = append(spans, MediaSpan{Msg: i, Att: a, StartLine: len(lines), Lines: len(ml)})
+				lines = append(lines, ml...)
+			}
+		}
+		if text != "" {
+			for _, para := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+				wrapped := ansi.Wrap(sanitize(para), width-2, "")
+				for _, l := range strings.Split(wrapped, "\n") {
+					lines = append(lines, "  "+textStyle.Render(l))
+				}
 			}
 		}
 		prev = m
 	}
-	return lines
+	return lines, spans
 }
 
 func header(m *meta.Message, width int, st Styles) string {

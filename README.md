@@ -2,7 +2,7 @@
 
 A terminal client for your personal Facebook Messenger chats, written in Go.
 
-**Status:** step 3 of 4. Full-screen chat app with live messages and sending, including end-to-end encrypted chats. Polish is next.
+**Status:** step 4. Full-screen chat app with live messages, inline photos and voice messages, in plain and end-to-end encrypted chats.
 
 > **Warning:** Meta has no official API for personal Messenger chats. This app
 > uses the unofficial, reverse-engineered protocol from
@@ -44,7 +44,13 @@ Run `messenger-tui` with no arguments for the full-screen app (after `login`).
 | Enter on a category, h/l | collapse/expand categories |
 | / | filter chats by name (accents optional, "tuan" finds "Tuấn") |
 | Ctrl+N | load more (older) chats |
-| Esc | leave the compose box / clear the filter |
+| [ / ] (messages pane) | select previous / next photo or voice message |
+| Enter or o | view the selected photo full size, or play the voice message |
+| p or Space | play / stop the selected voice message |
+| O | open the selected attachment in your default app |
+| Ctrl+F | send a photo (type a path, Tab completes); or type `/attach <path>` |
+| Ctrl+R | record a voice message; Enter sends, Esc discards |
+| Esc | leave the compose box / clear the filter / close the photo |
 | ? | help |
 | q / Ctrl+C | quit (q only when not typing) |
 
@@ -58,6 +64,23 @@ recent_count = 10
 name = "Family"
 chats = ["Mom", "100001234567890"]   # chat names or IDs from `messenger-tui chats`
 ```
+
+### Photos and voice messages
+
+Photos and stickers are drawn inline. messenger-tui asks the terminal what
+it supports at startup: the kitty graphics protocol (kitty, Konsole, WezTerm,
+Ghostty), sixel (foot, VS Code with images enabled, Windows Terminal), or
+colored half-block characters everywhere else (including inside tmux).
+Check it with `messenger-tui imgtest some-photo.jpg`, and force a method with
+`MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off` if detection picks wrong.
+
+Voice messages play through mpv, ffplay, or pw-play/paplay (converted with
+ffmpeg). Recording uses pw-record, parecord or arecord, and clips are sent as
+AAC (`audio/mp4`), the format Messenger's apps use. ffmpeg is required for
+recording.
+
+Downloaded attachments are cached in `~/.cache/messenger-tui/media` (0700)
+and only fetched when they scroll into view. `logout` clears the cache.
 
 The same features are available as commands, handy for scripts and testing:
 

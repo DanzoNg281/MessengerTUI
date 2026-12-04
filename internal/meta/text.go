@@ -7,6 +7,32 @@ import (
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 )
 
+// fbMessageContent returns display text, the user's own text (no
+// placeholders) and any attachments of a decrypted message.
+func fbMessageContent(msg any) (text, body string, att []Media) {
+	text = fbMessageText(msg)
+	if ca, ok := msg.(*waConsumerApplication.ConsumerApplication); ok {
+		c := ca.GetPayload().GetContent()
+		att = consumerMedia(c)
+		switch v := c.GetContent().(type) {
+		case *waConsumerApplication.ConsumerApplication_Content_MessageText:
+			body = v.MessageText.GetText()
+		case *waConsumerApplication.ConsumerApplication_Content_ExtendedTextMessage:
+			body = v.ExtendedTextMessage.GetText().GetText()
+		case *waConsumerApplication.ConsumerApplication_Content_ImageMessage:
+			body = v.ImageMessage.GetCaption().GetText()
+		case *waConsumerApplication.ConsumerApplication_Content_VideoMessage:
+			body = v.VideoMessage.GetCaption().GetText()
+		default:
+			if len(att) == 0 {
+				body = text
+			}
+		}
+		return
+	}
+	return text, text, nil
+}
+
 // fbMessageText turns a decrypted Messenger message into display text. It
 // returns "" for payloads that aren't user-visible content.
 func fbMessageText(msg any) string {

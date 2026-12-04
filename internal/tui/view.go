@@ -3,9 +3,12 @@ package tui
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/truong/messenger-tui/internal/media"
 )
 
 const helpText = `Keys
@@ -28,6 +31,18 @@ Messages
   j/k or ↑/↓        scroll        PgUp/PgDn  page   g/G  top/bottom
   scrolling to the top loads older messages
   i or Enter        jump to the compose box
+
+Photos and voice messages (in the messages pane)
+  [ / ]             select previous / next photo or voice message
+  Enter or o        view the photo full size, or play the voice message
+  p or Space        play / stop the selected voice message
+  O                 open in your default app (image viewer, player)
+  Esc               clear the selection; in the photo view, close it
+
+Sending attachments (any pane, with a chat open)
+  Ctrl+F            send a photo: type a path, Tab completes, Enter sends
+  /attach <path>    the same, typed in the compose box
+  Ctrl+R            record a voice message; Enter sends, Esc discards
 
 Compose box
   Enter             send
@@ -182,6 +197,10 @@ func (m Model) renderRight(w, h int) []string {
 		return padLines(lines, w, h)
 	}
 
+	if m.viewer != "" {
+		return m.renderViewer(w, h)
+	}
+
 	ch, ok := m.openChat()
 	if !ok {
 		lines = append(lines, fit(m.st.Title.Render(" messenger-tui"), w), m.st.Border.Render(strings.Repeat("─", w)), "")
@@ -242,6 +261,15 @@ func (m Model) renderRight(w, h int) []string {
 		sepStyle = m.st.FocusBorder
 	}
 	lines = append(lines, sepStyle.Render(strings.Repeat("─", w)))
+	if m.rec != nil {
+		el := media.FormatDuration(time.Since(m.rec.started))
+		lines = append(lines, fit(" "+m.st.Err.Render("● Recording")+" "+el+m.st.Dim.Render("   Enter sends · Esc discards"), w))
+		return padLines(lines, w, h)
+	}
+	if m.attaching {
+		lines = append(lines, fit(" "+m.attach.View(), w))
+		return padLines(lines, w, h)
+	}
 	for _, l := range strings.Split(m.compose.View(), "\n") {
 		if len(lines) >= h {
 			break
@@ -275,6 +303,9 @@ func (m Model) renderStatus(w int) string {
 	left := " " + m.connLabel("Messenger", m.plain) + "  " + m.connLabel("Encrypted", m.enc)
 	if m.sending > 0 {
 		left += m.st.Dim.Render("  sending…")
+	}
+	if m.player != nil {
+		left += m.st.OK.Render("  ♪ playing")
 	}
 	mid := ""
 	switch {

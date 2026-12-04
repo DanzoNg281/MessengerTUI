@@ -164,16 +164,16 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 			arm.GetPayload().GetApplicationData().GetMetadataSync() != nil {
 			return true // internal sync between our own devices
 		}
-		text := fbMessageText(evt.Message)
+		text, body, att := fbMessageContent(evt.Message)
 		if text == "" {
 			return true // receipts, typing and other non-content payloads
 		}
-		c.emitEncrypted(evt.Info, text)
+		c.emitEncrypted(evt.Info, text, body, att)
 	case *events.UndecryptableMessage:
 		if evt.DecryptFailMode == events.DecryptFailHide {
 			return true
 		}
-		c.emitEncrypted(evt.Info, "[couldn't decrypt this message]")
+		c.emitEncrypted(evt.Info, "[couldn't decrypt this message]", "[couldn't decrypt this message]", nil)
 	case *events.Connected:
 		c.e2eeReady.Set()
 		c.emit(StatusEvent{Component: "encrypted", Connected: true})
@@ -192,7 +192,7 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 	return true
 }
 
-func (c *Client) emitEncrypted(info waTypes.MessageInfo, text string) {
+func (c *Client) emitEncrypted(info waTypes.MessageInfo, text, body string, att []Media) {
 	chatID, _ := strconv.ParseInt(info.Chat.User, 10, 64)
 	senderID, _ := strconv.ParseInt(info.Sender.User, 10, 64)
 	m := Message{
@@ -201,6 +201,8 @@ func (c *Client) emitEncrypted(info waTypes.MessageInfo, text string) {
 		SenderID:  senderID,
 		FromMe:    info.IsFromMe,
 		Text:      text,
+		Body:      body,
+		Media:     att,
 		Time:      info.Timestamp,
 		Encrypted: true,
 	}

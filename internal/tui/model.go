@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -18,8 +19,10 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/session"
+	"github.com/truong/messenger-tui/internal/termimg"
 )
 
 type focusArea int
@@ -97,6 +100,14 @@ type Model struct {
 	errText     string
 	fatal       string
 	loadingMore bool
+
+	gfx       *gfx
+	selAtt    string // key of the selected attachment
+	viewer    string // key of the photo shown full size
+	player    *playback
+	rec       *recording
+	attaching bool
+	attach    textinput.Model
 }
 
 // --- messages produced by commands ---
@@ -126,7 +137,11 @@ type moreChatsMsg struct {
 }
 
 // New builds the initial model. cfgNote is shown once in the status bar.
-func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, opts meta.Options) Model {
+func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, opts meta.Options, caps termimg.Caps) Model {
+	ai := textinput.New()
+	ai.Prompt = "📎 "
+	ai.Placeholder = "path to a photo (Tab completes, Enter sends, Esc cancels)"
+
 	ti := textinput.New()
 	ti.Prompt = "/ "
 	ti.Placeholder = "filter chats"
@@ -161,6 +176,8 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 		compose:   ta,
 		phase:     "Loading your inbox…",
 		notice:    cfgNote,
+		gfx:       newGfx(caps),
+		attach:    ai,
 	}
 }
 
@@ -180,10 +197,20 @@ func Run(ctx context.Context, paths session.Paths, opts meta.Options) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	m := New(ctx, paths, cfg, note, opts)
+	caps := termimg.Detect(os.Getenv("MESSENGER_TUI_IMAGES"))
+	m := New(ctx, paths, cfg, note, opts, caps)
 	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
-	if fm, ok := final.(Model); ok && fm.client != nil {
-		fm.client.Close()
+	if fm, ok := final.(Model); ok {
+		if fm.player != nil {
+			media.Stop(fm.player.cmd)
+		}
+		if fm.rec != nil {
+			media.Stop(fm.rec.cmd)
+			_ = os.Remove(fm.rec.path)
+		}
+		if fm.client != nil {
+			fm.client.Close()
+		}
 	}
 	if errors.Is(err, tea.ErrProgramKilled) || errors.Is(err, context.Canceled) {
 		return nil
@@ -255,11 +282,55 @@ func (m Model) moreChatsCmd() tea.Cmd {
 
 // --- update ---
 
+// Update handles a message, then lazily loads visible media and keeps
+// inline pictures in sync with the layout.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	res, cmd := m.update(msg)
+	nm, ok := res.(Model)
+	if !ok || nm.gfx == nil {
+		return res, cmd
+	}
+	if _, isSync := msg.(gfxSyncMsg); isSync {
+		return nm, cmd
+	}
+	return nm, tea.Batch(cmd, nm.afterUpdate())
+}
+
+func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case mediaReadyMsg:
+		return m.handleMediaReady(msg)
+	case sixelReadyMsg:
+		if e := m.gfx.entries[msg.key]; e != nil {
+			e.sixel[msg.size] = msg.seq
+			delete(e.sixing, msg.size)
+		}
+		m.gfx.sig = "" // force a redraw with the new picture
+		return m, nil
+	case gfxSyncMsg:
+		return m, m.syncGraphics(msg.seq)
+	case playStartedMsg:
+		if msg.err != nil {
+			m.errText = "Can't play: " + msg.err.Error()
+			return m, nil
+		}
+		m.player = msg.p
+		m.notice = ""
+		return m, tea.Batch(waitPlay(msg.p), tick())
+	case playDoneMsg:
+		if m.player != nil && m.player.key == msg.key {
+			m.player = nil
+		}
+		return m, nil
+	case tickMsg:
+		if m.player != nil || m.rec != nil {
+			return m, tick()
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
+		m.gfx.sig = "" // pictures must be placed again
 		return m, nil
 
 	case openedMsg:
@@ -604,7 +675,7 @@ func (m *Model) setFocus(f focusArea) tea.Cmd {
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
 	if k == "ctrl+c" {
-		return m, tea.Quit
+		return m, m.quit()
 	}
 	if m.showHelp {
 		m.showHelp = false
@@ -612,9 +683,82 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.fatal != "" {
 		if k == "q" || k == "esc" {
-			return m, tea.Quit
+			return m, m.quit()
 		}
 		return m, nil
+	}
+
+	// Voice recording: Enter sends, Esc discards.
+	if m.rec != nil {
+		switch k {
+		case "enter", "ctrl+r":
+			return m, m.finishRecording(true)
+		case "esc":
+			return m, m.finishRecording(false)
+		}
+		return m, nil
+	}
+
+	// Photo path prompt.
+	if m.attaching {
+		switch k {
+		case "esc":
+			m.attaching = false
+			m.attach.SetValue("")
+			m.attach.Blur()
+			return m, m.setFocus(focusCompose)
+		case "enter":
+			path := m.attach.Value()
+			m.attaching = false
+			m.attach.SetValue("")
+			m.attach.Blur()
+			return m, tea.Batch(m.setFocus(focusCompose), m.sendImageCmd(path))
+		case "tab":
+			done, names := CompletePath(m.attach.Value())
+			m.attach.SetValue(done)
+			m.attach.CursorEnd()
+			if len(names) > 1 {
+				if len(names) > 8 {
+					names = append(names[:8], "…")
+				}
+				m.notice = strings.Join(names, "  ")
+			} else {
+				m.notice = ""
+			}
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.attach, cmd = m.attach.Update(msg)
+		return m, cmd
+	}
+
+	// Full-size photo viewer.
+	if m.viewer != "" {
+		switch k {
+		case "esc", "q", "o", "enter", "backspace":
+			m.viewer = ""
+		case "O":
+			if e := m.gfx.entries[m.viewer]; e != nil && e.path != "" {
+				if err := media.OpenExternal(e.path); err != nil {
+					m.errText = err.Error()
+				}
+			}
+		}
+		return m, nil
+	}
+
+	switch k {
+	case "ctrl+r":
+		return m, m.startRecording()
+	case "ctrl+f":
+		if _, ok := m.openChat(); !ok {
+			m.errText = "Open a chat first"
+			return m, nil
+		}
+		m.attaching = true
+		m.compose.Blur()
+		m.focus = focusCompose
+		return m, m.attach.Focus()
 	}
 
 	if m.filtering {
@@ -666,6 +810,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if text == "" || !ok || m.client == nil {
 				return m, nil
 			}
+			if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
+				m.compose.Reset()
+				return m, m.sendImageCmd(path)
+			}
 			if ch.Encrypted && m.enc != connUp {
 				m.errText = "Encrypted chats aren't connected yet; try again in a moment."
 				return m, nil
@@ -685,7 +833,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch k {
 	case "q":
-		return m, tea.Quit
+		return m, m.quit()
 	case "?":
 		m.showHelp = true
 		return m, nil
@@ -769,10 +917,32 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if ch, ok := m.openChat(); ok {
 			m.state(ch.ID).offset = 0
 		}
-	case "enter":
-		if _, ok := m.openChat(); ok {
-			return m, m.setFocus(focusCompose)
+	case "[", "N":
+		return m, m.moveMediaSelection(-1)
+	case "]", "n":
+		return m, m.moveMediaSelection(1)
+	case "enter", "o":
+		if len(m.chatMedia()) > 0 {
+			return m, m.openSelected(false)
 		}
+		if k == "enter" {
+			if _, ok := m.openChat(); ok {
+				return m, m.setFocus(focusCompose)
+			}
+		}
+	case "O":
+		return m, m.openSelected(true)
+	case "p", "space", " ":
+		if md, ok := m.selectedMedia(); ok && md.Kind == meta.MediaVoice {
+			m.selAtt = md.Key()
+			return m, m.togglePlay(md)
+		}
+		if m.player != nil {
+			media.Stop(m.player.cmd)
+			m.player = nil
+		}
+	case "esc":
+		m.selAtt = ""
 	}
 	return m, nil
 }
@@ -854,6 +1024,13 @@ func (m *Model) layout() {
 }
 
 func (m Model) messageLines(ch meta.Chat, st *chatState) []string {
+	lines, _, _ := m.messageLinesEx(ch, st)
+	return lines
+}
+
+// messageLinesEx also returns where attachments are and how many status
+// lines come before the rendered messages.
+func (m Model) messageLinesEx(ch meta.Chat, st *chatState) ([]string, []MediaSpan, int) {
 	w := m.rightWidth() - 1
 	var lines []string
 	switch {
@@ -869,9 +1046,13 @@ func (m Model) messageLines(ch meta.Chat, st *chatState) []string {
 			lines = append(lines, m.st.Warn.Render("  "+l))
 		}
 	}
-	lines = append(lines, RenderMessages(st.msgs, w, time.Now(), m.st)...)
+	prefix := len(lines)
+	body, spans := RenderMessagesEx(st.msgs, w, time.Now(), m.st, func(_, _ int, md meta.Media, width int) []string {
+		return m.mediaLines(md, width)
+	})
+	lines = append(lines, body...)
 	if st.err != nil {
 		lines = append(lines, m.st.Err.Render("  Couldn't load messages: "+st.err.Error()))
 	}
-	return lines
+	return lines, spans, prefix
 }

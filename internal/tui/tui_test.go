@@ -233,3 +233,56 @@ func TestMergeMessages(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestRenderMessagesExMediaSpans(t *testing.T) {
+	msgs := []meta.Message{
+		{SenderID: 2, SenderName: "An", Text: "[photo] look", Body: "look", Media: []meta.Media{{Kind: meta.MediaImage}}, Time: ts("2026-12-04 10:00")},
+		{SenderID: 2, SenderName: "An", Text: "[voice message]", Media: []meta.Media{{Kind: meta.MediaVoice}}, Time: ts("2026-12-04 10:01")},
+	}
+	fn := func(msg, att int, md meta.Media, width int) []string {
+		if md.Kind == meta.MediaImage {
+			return []string{"  IMG1", "  IMG2", "  IMG3"}
+		}
+		return []string{"  VOICE"}
+	}
+	lines, spans := RenderMessagesEx(msgs, 30, ts("2026-12-04 12:00"), DefaultStyles(), fn)
+	if len(spans) != 2 {
+		t.Fatalf("spans = %+v", spans)
+	}
+	if got := ansi.Strip(lines[spans[0].StartLine]); got != "  IMG1" || spans[0].Lines != 3 {
+		t.Fatalf("image span at %d: %q", spans[0].StartLine, got)
+	}
+	if got := ansi.Strip(lines[spans[0].StartLine+3]); got != "  look" {
+		t.Fatalf("caption should follow the image, got %q", got)
+	}
+	if got := ansi.Strip(lines[spans[1].StartLine]); got != "  VOICE" {
+		t.Fatalf("voice span: %q", got)
+	}
+	for _, l := range lines {
+		if strings.Contains(ansi.Strip(l), "[voice message]") || strings.Contains(ansi.Strip(l), "[photo]") {
+			t.Fatalf("placeholder text should be replaced by media lines: %q", l)
+		}
+	}
+}
+
+func TestCompletePath(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"holiday-1.jpg", "holiday-2.jpg", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(dir, "pics"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	got, names := CompletePath(filepath.Join(dir, "hol"))
+	if got != filepath.Join(dir, "holiday-") || len(names) != 2 {
+		t.Fatalf("got %q %v", got, names)
+	}
+	if got, _ := CompletePath(filepath.Join(dir, "pi")); got != filepath.Join(dir, "pics")+"/" {
+		t.Fatalf("dir completion: %q", got)
+	}
+	if got, names := CompletePath(filepath.Join(dir, "zzz")); got != filepath.Join(dir, "zzz") || names != nil {
+		t.Fatalf("no match: %q %v", got, names)
+	}
+}

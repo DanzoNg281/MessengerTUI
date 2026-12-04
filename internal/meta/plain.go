@@ -40,8 +40,13 @@ func (c *Client) plainMessageLocked(wm *table.WrappedMessage) Message {
 	if len(wm.XMAAttachments) > 0 {
 		extra = append(extra, "[shared link or post]")
 	}
+	m.Body = wm.Text
+	if !wm.IsUnsent {
+		m.Media = plainMediaOf(wm)
+	}
 	if wm.IsUnsent {
 		m.Text = "[message unsent]"
+		m.Body = m.Text
 	} else if len(extra) > 0 {
 		m.Text = strings.TrimSpace(m.Text + " " + strings.Join(extra, " "))
 	}

@@ -209,7 +209,7 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 	if err != nil {
 		return Message{}, false
 	}
-	text := fbMessageText(decoded.Message)
+	text, body, att := fbMessageContent(decoded.Message)
 	if text == "" {
 		return Message{}, false
 	}
@@ -221,6 +221,8 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 		SenderName: c.nameLocked(senderID),
 		FromMe:     senderID == c.me.FBID,
 		Text:       text,
+		Body:       body,
+		Media:      att,
 		Time:       time.UnixMilli(dm.Message.TimestampMS),
 		Encrypted:  true,
 	}, true

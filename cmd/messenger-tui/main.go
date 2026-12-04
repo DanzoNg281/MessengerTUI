@@ -5,16 +5,23 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/term"
 
+	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/session"
+	"github.com/truong/messenger-tui/internal/termimg"
 	"github.com/truong/messenger-tui/internal/tui"
 )
 
@@ -30,12 +37,14 @@ Usage:
   messenger-tui watch                      stream incoming messages until Ctrl-C
   messenger-tui send <chat> <text...>      send a text message
   messenger-tui restore-history            unlock older encrypted messages with your backup PIN
+  messenger-tui imgtest <image>            show how images draw in this terminal
   messenger-tui logout                     delete the saved session, keys and browser profile
 
 <chat> is a chat ID from 'chats' or part of the chat's name.
 
 Environment:
   MESSENGER_TUI_BROWSER  path to Chrome/Chromium if it isn't found automatically
+  MESSENGER_TUI_IMAGES   force image drawing: kitty, sixel, blocks or off
   MESSENGER_TUI_DEBUG    set to 1 to print library logs (to debug.log in the TUI)
 `
 
@@ -81,8 +90,13 @@ func main() {
 		if err := session.Remove(paths); err != nil {
 			fatal(err)
 		}
+		if dir, err := media.CacheDir(); err == nil {
+			_ = os.RemoveAll(dir) // downloaded photos and voice messages
+		}
 		fmt.Println("Signed out: deleted the saved session, encryption keys and sign-in browser profile.")
 		fmt.Println("messenger-tui may still be listed as a device in Messenger's settings; you can remove it there.")
+	case "imgtest":
+		cmdImgTest(args)
 	case "-h", "--help", "help":
 		fmt.Print(usage)
 	default:
@@ -357,6 +371,45 @@ func trunc(s string, n int) string {
 		return s
 	}
 	return string(r[:n-1]) + "…"
+}
+
+func cmdImgTest(args []string) {
+	if len(args) != 1 {
+		fatal(errors.New("usage: messenger-tui imgtest <image file>"))
+	}
+	f, err := os.Open(args[0])
+	if err != nil {
+		fatal(err)
+	}
+	img, _, err := image.Decode(f)
+	f.Close()
+	if err != nil {
+		fatal(err)
+	}
+	caps := termimg.Detect(os.Getenv("MESSENGER_TUI_IMAGES"))
+	fmt.Printf("Image method: %s (cell %dx%d px)\n", caps.Mode, caps.CellW, caps.CellH)
+	b := img.Bounds()
+	cols, rows := termimg.Fit(b.Dx(), b.Dy(), 60, 12, caps.CellW, caps.CellH)
+	switch caps.Mode {
+	case termimg.ModeKitty:
+		tx, err := termimg.KittyTransmit(1, termimg.Shrink(img, 1280))
+		if err != nil {
+			fatal(err)
+		}
+		fmt.Print(tx + strings.Repeat("\n", rows) + "\x1b[" + strconv.Itoa(rows) + "A")
+		fmt.Printf("\x1b_Ga=p,i=1,c=%d,r=%d,q=2\x1b\\", cols, rows)
+		fmt.Print(strings.Repeat("\n", rows))
+		fmt.Print(termimg.KittyFreeAll)
+	case termimg.ModeSixel:
+		fmt.Println(termimg.Sixel(termimg.Scale(img, cols*caps.CellW, rows*caps.CellH)))
+	case termimg.ModeOff:
+		fmt.Println("(images are turned off)")
+	default:
+		for _, l := range termimg.HalfBlocks(img, cols, rows) {
+			fmt.Println(l)
+		}
+	}
+	fmt.Println("If the picture looks wrong, try MESSENGER_TUI_IMAGES=blocks (or kitty / sixel).")
 }
 
 func fatal(err error) {

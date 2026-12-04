@@ -28,9 +28,13 @@ type Message struct {
 	SenderID   int64
 	SenderName string
 	FromMe     bool
-	Text       string
+	Text       string // display text including placeholders like "[photo]"
 	Time       time.Time
 	Encrypted  bool
+	// Body is the user's own text without attachment placeholders.
+	Body string
+	// Media lists photos, stickers, voice clips and other attachments.
+	Media []Media
 }
 
 // HistoryPage is one page of older messages, oldest first.
