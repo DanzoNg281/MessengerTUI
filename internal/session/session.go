@@ -46,6 +46,8 @@ type Paths struct {
 	Dir         string // <config dir>/messenger-tui
 	SessionFile string
 	ProfileDir  string // dedicated browser profile for sign-in
+	E2EEDB      string // SQLite store for end-to-end encryption keys
+	StateFile   string // device IDs and the encrypted-history enrollment
 }
 
 func DefaultPaths() (Paths, error) {
@@ -58,6 +60,8 @@ func DefaultPaths() (Paths, error) {
 		Dir:         dir,
 		SessionFile: filepath.Join(dir, "session.json"),
 		ProfileDir:  filepath.Join(dir, "browser-profile"),
+		E2EEDB:      filepath.Join(dir, "e2ee.db"),
+		StateFile:   filepath.Join(dir, "state.json"),
 	}, nil
 }
 
@@ -96,10 +100,13 @@ func Save(p Paths, s *Session) error {
 	return os.Rename(tmp, p.SessionFile)
 }
 
-// Remove deletes the session file and the sign-in browser profile.
+// Remove deletes the session, the sign-in browser profile and the local
+// encryption keys.
 func Remove(p Paths) error {
-	if err := os.Remove(p.SessionFile); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, f := range []string{p.SessionFile, p.StateFile, p.E2EEDB, p.E2EEDB + "-wal", p.E2EEDB + "-shm"} {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return os.RemoveAll(p.ProfileDir)
 }

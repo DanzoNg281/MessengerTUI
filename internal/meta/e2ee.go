@@ -1,0 +1,273 @@
+package meta
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3" // SQLite driver for the whatsmeow key store
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
+	"go.mau.fi/whatsmeow/proto/waMsgApplication"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+
+	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
+	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+)
+
+// State is the small amount of per-account state we keep next to the key
+// store. It contains key material (the history enrollment), so it is saved
+// with owner-only permissions.
+type State struct {
+	WADeviceID    uint16                `json:"wa_device_id,omitempty"`
+	HistoryDevice *securehistory.Device `json:"history_device,omitempty"`
+}
+
+func loadState(path string) (*State, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &State{}, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var s State
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return &s, nil
+}
+
+func saveState(path string, s *State) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (c *Client) openStoreLocked(ctx context.Context) error {
+	if c.store != nil {
+		return nil
+	}
+	if err := os.MkdirAll(c.paths.Dir, 0o700); err != nil {
+		return err
+	}
+	// Create the file ourselves so it starts out owner-only.
+	f, err := os.OpenFile(c.paths.E2EEDB, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	if err := os.Chmod(c.paths.E2EEDB, 0o600); err != nil {
+		return err
+	}
+	dsn := "file:" + c.paths.E2EEDB + "?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000"
+	c.store, err = sqlstore.New(ctx, "sqlite3", dsn, waLog.Zerolog(c.log.With().Str("component", "keystore").Logger()))
+	if err != nil {
+		return fmt.Errorf("opening key store: %w", err)
+	}
+	if c.state == nil {
+		if c.state, err = loadState(c.paths.StateFile); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Client) connectE2EE(ctx context.Context) error {
+	c.e2eeMu.Lock()
+	defer c.e2eeMu.Unlock()
+	if c.e2ee != nil {
+		return nil
+	}
+	ctx = c.log.With().Str("component", "e2ee").Logger().WithContext(ctx)
+	if err := c.openStoreLocked(ctx); err != nil {
+		return err
+	}
+	if c.state.WADeviceID != 0 {
+		jid := waTypes.JID{User: strconv.FormatInt(c.me.FBID, 10), Device: c.state.WADeviceID, Server: waTypes.MessengerServer}
+		dev, err := c.store.GetDevice(ctx, jid)
+		if err != nil {
+			return fmt.Errorf("loading device keys: %w", err)
+		}
+		c.device = dev
+	}
+	if c.device == nil {
+		c.device = c.store.NewDevice()
+		c.mx.SetDevice(c.device)
+		c.status("Registering messenger-tui as a new Messenger device (your phone may show a notice)...")
+		if err := c.mx.RegisterE2EE(ctx, c.me.FBID); err != nil {
+			return fmt.Errorf("registering device: %w", err)
+		}
+		if err := c.device.Save(ctx); err != nil {
+			return fmt.Errorf("saving device keys: %w", err)
+		}
+		c.state.WADeviceID = c.device.ID.Device
+		if err := saveState(c.paths.StateFile, c.state); err != nil {
+			return err
+		}
+	} else {
+		c.mx.SetDevice(c.device)
+	}
+	cli, err := c.mx.PrepareE2EEClient()
+	if err != nil {
+		return err
+	}
+	cli.AddEventHandlerWithSuccessStatus(c.handleWAEvent)
+	c.e2ee = cli
+	if err := cli.Connect(); err != nil {
+		c.e2ee = nil
+		return err
+	}
+	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
+		return fmt.Errorf("waiting for the encrypted connection: %w", err)
+	}
+	return nil
+}
+
+// forgetDevice drops the local device after Messenger logged it out, so the
+// next run registers a fresh one.
+func (c *Client) forgetDevice() {
+	if c.device != nil {
+		_ = c.device.Delete(context.Background())
+	}
+	c.device = nil
+	if c.state != nil {
+		c.state.WADeviceID = 0
+		_ = saveState(c.paths.StateFile, c.state)
+	}
+}
+
+func (c *Client) handleWAEvent(rawEvt any) bool {
+	switch evt := rawEvt.(type) {
+	case *events.FBMessage:
+		if arm, ok := evt.Message.(*waArmadilloApplication.Armadillo); ok && evt.Info.IsFromMe &&
+			arm.GetPayload().GetApplicationData().GetMetadataSync() != nil {
+			return true // internal sync between our own devices
+		}
+		text := fbMessageText(evt.Message)
+		if text == "" {
+			return true // receipts, typing and other non-content payloads
+		}
+		c.emitEncrypted(evt.Info, text)
+	case *events.UndecryptableMessage:
+		if evt.DecryptFailMode == events.DecryptFailHide {
+			return true
+		}
+		c.emitEncrypted(evt.Info, "[couldn't decrypt this message]")
+	case *events.Connected:
+		c.e2eeReady.Set()
+		c.emit(StatusEvent{Component: "encrypted", Connected: true})
+	case *events.Disconnected:
+		c.e2eeReady.Clear()
+		c.emit(StatusEvent{Component: "encrypted", Err: errors.New("disconnected, reconnecting")})
+	case *events.CATRefreshError:
+		c.emit(StatusEvent{Component: "encrypted", Err: evt.Error})
+	case events.PermanentDisconnect:
+		c.e2eeReady.Clear()
+		if _, ok := evt.(*events.LoggedOut); ok {
+			c.forgetDevice()
+		}
+		c.emit(StatusEvent{Component: "encrypted", Err: fmt.Errorf("permanently disconnected: %s", evt.PermanentDisconnectDescription())})
+	}
+	return true
+}
+
+func (c *Client) emitEncrypted(info waTypes.MessageInfo, text string) {
+	chatID, _ := strconv.ParseInt(info.Chat.User, 10, 64)
+	senderID, _ := strconv.ParseInt(info.Sender.User, 10, 64)
+	m := Message{
+		ID:        info.ID,
+		ChatID:    chatID,
+		SenderID:  senderID,
+		FromMe:    info.IsFromMe,
+		Text:      text,
+		Time:      info.Timestamp,
+		Encrypted: true,
+	}
+	if m.FromMe {
+		m.SenderID = c.me.FBID
+	}
+	c.mu.Lock()
+	m.SenderName = c.nameLocked(m.SenderID)
+	ch := c.chats[chatID]
+	if ch == nil && chatID != 0 {
+		tt := table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+		if info.Chat.Server == waTypes.GroupServer {
+			tt = table.ENCRYPTED_OVER_WA_GROUP
+		}
+		c.upsertChatLocked(chatID, tt, "", "", 0, 0)
+		ch = c.chats[chatID]
+	}
+	if ch != nil && !m.Time.Before(ch.LastActivity) {
+		ch.LastActivity = m.Time
+		ch.Snippet = text
+		ch.Unread = !m.FromMe
+	}
+	c.mu.Unlock()
+	c.emit(MessageEvent{Message: m})
+}
+
+func chatJID(chat Chat) waTypes.JID {
+	server := waTypes.MessengerServer
+	if chat.threadType == table.ENCRYPTED_OVER_WA_GROUP {
+		server = waTypes.GroupServer
+	}
+	return waTypes.NewJID(strconv.FormatInt(chat.ID, 10), server)
+}
+
+// Send sends a text message to chat. Encrypted chats are encrypted on this
+// machine before sending. Requires Connect (with encryption for encrypted
+// chats).
+func (c *Client) Send(ctx context.Context, chat Chat, text string) (Message, error) {
+	if text == "" {
+		return Message{}, errors.New("message is empty")
+	}
+	if !chat.Encrypted {
+		return c.sendPlain(ctx, chat, text)
+	}
+	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
+		return Message{}, fmt.Errorf("not connected to encrypted chats: %w", err)
+	}
+	msg := &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+				Content: &waConsumerApplication.ConsumerApplication_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
+						MessageText: &waCommon.MessageText{Text: proto.String(text)},
+					},
+				},
+			},
+		},
+	}
+	id := strconv.FormatInt(methods.GenerateEpochID(), 10)
+	resp, err := c.e2ee.SendFBMessage(ctx, chatJID(chat), msg, &waMsgApplication.MessageApplication_Metadata{},
+		whatsmeow.SendRequestExtra{ID: id})
+	if err != nil {
+		return Message{}, fmt.Errorf("sending encrypted message: %w", err)
+	}
+	ts := resp.Timestamp
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	return Message{ID: id, ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Time: ts, Encrypted: true}, nil
+}
