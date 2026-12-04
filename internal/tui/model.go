@@ -344,6 +344,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 
+	case tea.MouseWheelMsg:
+		return m.handleWheel(msg)
+
 	case tea.PasteMsg:
 		if m.focus == focusCompose {
 			var cmd tea.Cmd
@@ -772,6 +775,29 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, nil
+}
+
+// handleWheel scrolls whichever pane is under the pointer, so the wheel
+// works without first moving focus there with Tab.
+func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
+	if m.showHelp || m.fatal != "" {
+		return m, nil
+	}
+	const step = 3
+	d := 0
+	switch msg.Button {
+	case tea.MouseWheelUp:
+		d = step
+	case tea.MouseWheelDown:
+		d = -step
+	default:
+		return m, nil
+	}
+	if msg.X < m.sidebarWidth() {
+		m.moveSel(-d)
+		return m, nil
+	}
+	return m, m.scroll(d)
 }
 
 func (m *Model) selectKey(k string) {

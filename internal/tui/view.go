@@ -13,6 +13,8 @@ const helpText = `Keys
   Tab / Shift+Tab   move between chat list, messages and compose box
   ?                 show this help (any key closes it)
   q / Ctrl+C        quit (q works when you're not typing)
+  mouse wheel       scroll the pane under the pointer
+                    (hold Shift to select text with the mouse)
 
 Chat list
   j/k or ↑/↓        move          PgUp/PgDn  page
@@ -38,6 +40,7 @@ Custom categories: edit config.toml in your messenger-tui config folder.`
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion // mouse wheel scrolling
 	v.WindowTitle = "messenger-tui"
 	return v
 }
