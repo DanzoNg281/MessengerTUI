@@ -272,7 +272,7 @@ func StartVideoStream(ctx context.Context, path string, width, height, fps int, 
 	}
 	args = append(args,
 		"-i", path,
-		"-an",
+		"-an", "-sn", "-dn",
 		"-f", "rawvideo",
 		"-pix_fmt", "rgb24",
 		"-vf", fmt.Sprintf("scale=%d:%d,fps=%d", width, height, fps),
@@ -287,7 +287,7 @@ func StartVideoStream(ctx context.Context, path string, width, height, fps int, 
 	cmd := exec.Command(ffmpegPath, args...)
 	cmd.Stdin = nil
 	cmd.Stdout = pw
-	cmd.Stderr = io.Discard
+	cmd.Stderr = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	if err := cmd.Start(); err != nil {
@@ -404,23 +404,21 @@ func videoExternalCommand(path, title string) (string, []string, error) {
 }
 
 // PlayVideoExternal launches path in ffplay (or xdg-open if ffplay is not
-// installed) in its own process group.
+// installed) in its own process group. Call Wait to know when it exits, or
+// Stop to terminate it early.
 func PlayVideoExternal(ctx context.Context, path, title string) (*exec.Cmd, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	bin, args, err := videoExternalCommand(path, title)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, io.Discard, io.Discard
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = killProcessGroupGraceful(cmd)
-	cmd.WaitDelay = time.Second
 	if err := startCmd(cmd); err != nil {
 		return nil, err
 	}
@@ -447,21 +445,18 @@ func audioAtCommand(path string, startAt time.Duration) (string, []string, error
 // PlayAudioAt starts audio-only playback of path from startAt in its own
 // process group so Stop can terminate it cleanly.
 func PlayAudioAt(ctx context.Context, path string, startAt time.Duration) (*exec.Cmd, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	bin, args, err := audioAtCommand(path, startAt)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, io.Discard, io.Discard
+	cmd := exec.Command(bin, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = killProcessGroupGraceful(cmd)
-	cmd.WaitDelay = time.Second
 	if err := startCmd(cmd); err != nil {
 		return nil, err
 	}
@@ -474,19 +469,6 @@ func killProcessGroupNow(cmd *exec.Cmd) func() error {
 			return nil
 		}
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		return err
-	}
-}
-
-func killProcessGroupGraceful(cmd *exec.Cmd) func() error {
-	return func() error {
-		if cmd == nil || cmd.Process == nil {
-			return nil
-		}
-		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		if errors.Is(err, syscall.ESRCH) {
 			return nil
 		}

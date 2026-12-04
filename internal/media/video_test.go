@@ -558,6 +558,55 @@ func TestPlayAudioAtMocked(t *testing.T) {
 	}
 }
 
+func TestPlayHelpersStopReapsProcessGroup(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not in PATH")
+	}
+	if _, err := exec.LookPath("sleep"); err != nil {
+		t.Skip("sleep not in PATH")
+	}
+	// Headless mock binary that simply sleeps until signalled (no audio or GUI).
+	mockBin := filepath.Join(t.TempDir(), "mock-player")
+	if err := os.WriteFile(mockBin, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	defer func(lp func(string) (string, error)) { lookPath = lp }(lookPath)
+	lookPath = func(name string) (string, error) {
+		if name == "ffplay" {
+			return mockBin, nil
+		}
+		return "", errors.New("not found")
+	}
+
+	// Pass a cancellable context that cancels after Stop to ensure no
+	// CommandContext watcher goroutine survives or kills a reaped PID.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	for _, tc := range []struct {
+		name  string
+		start func() (*exec.Cmd, error)
+	}{
+		{"PlayAudioAt", func() (*exec.Cmd, error) { return PlayAudioAt(ctx, "/tmp/fake.mp4", time.Second) }},
+		{"PlayVideoExternal", func() (*exec.Cmd, error) { return PlayVideoExternal(ctx, "/tmp/fake.mp4", "Demo") }},
+	} {
+		cmd, err := tc.start()
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if cmd.Stdin != nil || cmd.Stdout != nil || cmd.Stderr != nil {
+			t.Fatalf("%s: expected nil stdio streams for direct /dev/null binding", tc.name)
+		}
+		pid := cmd.Process.Pid
+		Stop(cmd)
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("%s: expected pid %d to be reaped (ESRCH), got %v", tc.name, pid, err)
+		}
+	}
+	cancel()
+}
+
 func TestParseFrameRateAndDuration(t *testing.T) {
 	if got := parseFrameRate("30000/1001"); math.Abs(got-29.97003) > 0.001 {
 		t.Fatalf("30000/1001 -> %v", got)
