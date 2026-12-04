@@ -103,10 +103,11 @@ type Model struct {
 	fatal       string
 	loadingMore bool
 
-	gfx        *gfx
-	selAtt     string // key of the selected attachment
-	viewer     string // key of the photo shown full size
-	player     *playback
+	gfx          *gfx
+	selAtt       string // key of the selected attachment
+	viewer       string // key of the photo shown full size
+	viewerPaused bool   // true when an animated GIF in the viewer is paused
+	player       *playback
 	pal        *palette
 	picker     *picker
 	gif        *gifSearch
@@ -226,6 +227,9 @@ func Run(ctx context.Context, paths session.Paths, opts meta.Options) error {
 	m.cfgPath = cfgPath
 	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	if fm, ok := final.(Model); ok {
+		if fm.gif != nil {
+			fm.gif.cancelAnim()
+		}
 		if fm.player != nil {
 			media.Stop(fm.player.cmd)
 		}
@@ -372,13 +376,18 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleMediaReady(msg)
 	case sixelReadyMsg:
 		if e := m.gfx.entries[msg.key]; e != nil {
-			e.sixel[msg.size] = msg.seq
-			delete(e.sixing, msg.size)
+			if e.sixel == nil {
+				e.sixel = map[[3]int]string{}
+			}
+			k := [3]int{msg.frame, msg.size[0], msg.size[1]}
+			e.sixel[k] = msg.seq
+			delete(e.sixing, k)
 		}
-		m.gfx.dirty = true // force a redraw with the new picture
 		return m, nil
 	case gfxSyncMsg:
 		return m, m.syncGraphics(msg.seq)
+	case animTickMsg:
+		return m.handleAnimTick(msg)
 	case playStartedMsg:
 		if msg.err != nil {
 			m.errText = "Can't play: " + msg.err.Error()
@@ -421,6 +430,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gifPreviewMsg:
 		m.gfx.previews[msg.key] = msg.e
 		return m, nil
+	case gifAnimPreviewMsg:
+		return m.handleGifAnimPreview(msg)
 	case clipMsg:
 		return m, nil
 	case recPlayDoneMsg:
@@ -967,11 +978,19 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Full-size photo viewer.
+	// Full-size photo/GIF viewer.
 	if m.viewer != "" {
 		switch k {
 		case "esc", "q", "o", "enter", "backspace":
 			m.viewer = ""
+			m.viewerPaused = false
+		case "space", " ":
+			if e := m.gfx.entries[m.viewer]; e != nil && e.animated() {
+				m.viewerPaused = !m.viewerPaused
+				if !m.viewerPaused {
+					e.nextFrame = time.Time{}
+				}
+			}
 		case "O":
 			if e := m.gfx.entries[m.viewer]; e != nil && e.path != "" {
 				if err := media.OpenExternal(e.path); err != nil {

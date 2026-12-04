@@ -369,7 +369,15 @@ func (m Model) renderRight(w, h int) []string {
 	case m.showManual:
 		return frame(m.st.Title.Render("Manual")+m.st.Dim.Render(" · j/k scroll · Esc close"), scrollText(m.manualLines(cw), m.docTop, area))
 	case m.viewer != "":
-		return frame(m.st.Title.Render("Photo")+m.st.Dim.Render(" · Esc close · O open in image viewer"), m.viewerBody(cw, area))
+		title := m.st.Title.Render("Photo") + m.st.Dim.Render(" · Esc close · O open in image viewer")
+		if e := m.gfx.entries[m.viewer]; e != nil && e.animated() {
+			if m.viewerPaused {
+				title = m.st.Accent.Render(Icons.GIF+" GIF") + m.st.Warn.Render(" (paused)") + m.st.Dim.Render(" · Space play · Esc close · O open")
+			} else {
+				title = m.st.Accent.Render(Icons.GIF+" GIF") + m.st.Dim.Render(" · Space pause · Esc close · O open")
+			}
+		}
+		return frame(title, m.viewerBody(cw, area))
 	}
 
 	ch, ok := m.openChat()
@@ -953,7 +961,7 @@ func (m Model) pickerPreview(w, h int) []string {
 	}
 	b := e.img.Bounds()
 	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(w-1, 1), max(h-2, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
-	out := termimg.HalfBlocks(e.img, cols, rows)
+	out := e.halfBlocks(cols, rows)
 	return append(out, m.st.Dim.Render(fmt.Sprintf("%d×%d", b.Dx(), b.Dy())))
 }
 

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -35,7 +36,11 @@ type gifSearch struct {
 	loadingMore bool
 	missingKey  bool
 	err         string
-	seq         int // increments on each query change to discard stale responses
+	seq         int                // increments on each query change to discard stale responses
+	previewSeq  int                // increments on selection/query/close to discard stale animated previews
+	animKey     string             // cache key of the active/in-flight animated preview
+	animLoading bool               // true while DownloadAnimPreview is in flight for previewSeq
+	animCancel  context.CancelFunc // cancels any in-flight animated preview download
 }
 
 type gifDebounceMsg struct {
@@ -56,6 +61,13 @@ type gifPreviewMsg struct {
 	e   *mediaEntry
 }
 
+type gifAnimPreviewMsg struct {
+	seq      int
+	key      string
+	e        *mediaEntry
+	canceled bool
+}
+
 func (g *gifSearch) current() (giphy.GIF, bool) {
 	if g == nil || g.sel < 0 || g.sel >= len(g.items) {
 		return giphy.GIF{}, false
@@ -63,8 +75,47 @@ func (g *gifSearch) current() (giphy.GIF, bool) {
 	return g.items[g.sel], true
 }
 
+func (g *gifSearch) cancelAnim() {
+	if g == nil {
+		return
+	}
+	g.previewSeq++
+	g.animKey = ""
+	g.animLoading = false
+	if g.animCancel != nil {
+		g.animCancel()
+		g.animCancel = nil
+	}
+}
+
+func (m *Model) closeGifSearch() {
+	if m.gif != nil {
+		m.gif.cancelAnim()
+		m.gif = nil
+	}
+}
+
 func gifPreviewKey(g giphy.GIF) string {
 	return "giphy:" + g.ID + ":" + g.PreviewURL
+}
+
+func gifAnimPreviewKey(g giphy.GIF) string {
+	return "giphy:anim:" + g.ID + ":" + g.AnimPreviewURL
+}
+
+func (m Model) gifActivePreview(g giphy.GIF) *mediaEntry {
+	if strings.TrimSpace(g.AnimPreviewURL) != "" {
+		if ae := m.gfx.previews[gifAnimPreviewKey(g)]; ae != nil && ae.img != nil && ae.err == nil {
+			return ae
+		}
+	}
+	if strings.TrimSpace(g.PreviewURL) != "" {
+		return m.gfx.previews[gifPreviewKey(g)]
+	}
+	if strings.TrimSpace(g.AnimPreviewURL) != "" {
+		return m.gfx.previews[gifAnimPreviewKey(g)]
+	}
+	return nil
 }
 
 func (m *Model) giphyClient() *giphy.Client {
@@ -84,6 +135,7 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	ti.Placeholder = "Search GIPHY or paste a giphy.com link…"
 	focusCmd := ti.Focus()
 
+	m.closeGifSearch()
 	gc := m.giphyClient()
 	gs := &gifSearch{input: ti}
 	m.gif = gs
@@ -135,31 +187,149 @@ func (m Model) gifResolveOEmbedCmd(seq int, pageURL string) tea.Cmd {
 }
 
 func (m Model) gifPreviewCmd() tea.Cmd {
-	if m.gif == nil {
+	gs := m.gif
+	if gs == nil {
 		return nil
 	}
-	g, ok := m.gif.current()
-	if !ok || strings.TrimSpace(g.PreviewURL) == "" {
+	g, ok := gs.current()
+	if !ok {
+		gs.cancelAnim()
 		return nil
 	}
-	key := gifPreviewKey(g)
-	if _, exists := m.gfx.previews[key]; exists {
-		return nil
+	var cmds []tea.Cmd
+	prevURL := strings.TrimSpace(g.PreviewURL)
+	animURL := strings.TrimSpace(g.AnimPreviewURL)
+
+	if prevURL != "" {
+		key := gifPreviewKey(g)
+		if _, exists := m.gfx.previews[key]; !exists {
+			m.gfx.previews[key] = newMediaEntry()
+			gc, ctx := m.giphyClient(), m.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			cmds = append(cmds, func() tea.Msg {
+				dir, err := media.CacheDir()
+				if err != nil {
+					return gifPreviewMsg{key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+				}
+				path, err := gc.DownloadPreview(ctx, g, dir)
+				if err != nil {
+					return gifPreviewMsg{key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+				}
+				img, frames, err := decodeImage(path)
+				e := newMediaEntry()
+				e.state = mediaReady
+				e.path = path
+				e.img = img
+				e.err = err
+				if err != nil {
+					e.state = mediaFailed
+				} else if len(frames) > 1 {
+					e.frames = frames
+					e.kittyIDs = make([]uint32, len(frames))
+				}
+				return gifPreviewMsg{key: key, e: e}
+			})
+		}
 	}
-	m.gfx.previews[key] = &mediaEntry{}
-	gc, ctx := m.giphyClient(), m.ctx
+
+	// If no distinct animated preview URL exists (e.g. keyless oEmbed uses the GIF directly
+	// as PreviewURL), stop any previous anim download and rely on the preview entry above.
+	if animURL == "" || animURL == prevURL {
+		if gs.animKey != "" || gs.animLoading {
+			gs.cancelAnim()
+		}
+		if prevURL != "" {
+			if se := m.gfx.previews[gifPreviewKey(g)]; se != nil && se.animated() {
+				se.nextFrame = time.Time{}
+			}
+		}
+		return tea.Batch(cmds...)
+	}
+
+	animKey := gifAnimPreviewKey(g)
+	if gs.animKey == animKey && gs.animLoading {
+		return tea.Batch(cmds...)
+	}
+	if ae := m.gfx.previews[animKey]; ae != nil {
+		if gs.animKey != animKey {
+			gs.cancelAnim()
+			gs.animKey = animKey
+			if ae.animated() {
+				ae.nextFrame = time.Time{}
+			}
+		}
+		return tea.Batch(cmds...)
+	}
+
+	gs.cancelAnim()
+	gs.animKey = animKey
+	gs.animLoading = true
+	pseq := gs.previewSeq
+	parentCtx := m.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	dlCtx, cancel := context.WithCancel(parentCtx)
+	gs.animCancel = cancel
+	cmds = append(cmds, m.gifAnimPreviewCmd(g, pseq, animKey, dlCtx))
+	return tea.Batch(cmds...)
+}
+
+func (m Model) gifAnimPreviewCmd(g giphy.GIF, seq int, key string, dlCtx context.Context) tea.Cmd {
+	gc := m.giphyClient()
 	return func() tea.Msg {
 		dir, err := media.CacheDir()
 		if err != nil {
-			return gifPreviewMsg{key: key, e: &mediaEntry{err: err}}
+			return gifAnimPreviewMsg{seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 		}
-		path, err := gc.DownloadPreview(ctx, g, dir)
+		path, err := gc.DownloadAnimPreview(dlCtx, g, dir)
 		if err != nil {
-			return gifPreviewMsg{key: key, e: &mediaEntry{err: err}}
+			if errors.Is(err, context.Canceled) || dlCtx.Err() != nil {
+				return gifAnimPreviewMsg{seq: seq, key: key, canceled: true}
+			}
+			return gifAnimPreviewMsg{seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 		}
-		img, err := decodeImage(path)
-		return gifPreviewMsg{key: key, e: &mediaEntry{path: path, img: img, err: err}}
+		if dlCtx.Err() != nil {
+			return gifAnimPreviewMsg{seq: seq, key: key, canceled: true}
+		}
+		img, frames, err := decodeImage(path)
+		if err != nil {
+			return gifAnimPreviewMsg{seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+		}
+		e := newMediaEntry()
+		e.state = mediaReady
+		e.path = path
+		e.img = img
+		if len(frames) > 1 {
+			e.frames = frames
+			e.kittyIDs = make([]uint32, len(frames))
+		}
+		return gifAnimPreviewMsg{seq: seq, key: key, e: e}
 	}
+}
+
+func (m Model) handleGifAnimPreview(msg gifAnimPreviewMsg) (Model, tea.Cmd) {
+	if m.gif == nil || msg.seq != m.gif.previewSeq {
+		return m, nil
+	}
+	m.gif.animLoading = false
+	if m.gif.animCancel != nil {
+		m.gif.animCancel()
+		m.gif.animCancel = nil
+	}
+	if msg.canceled {
+		return m, nil
+	}
+	g, ok := m.gif.current()
+	if !ok || gifAnimPreviewKey(g) != msg.key {
+		return m, nil
+	}
+	if msg.e != nil {
+		m.gfx.previews[msg.key] = msg.e
+	}
+	return m, nil
 }
 
 func (m *Model) sendGiphyCmd(g giphy.GIF) tea.Cmd {
@@ -251,6 +421,7 @@ func (m Model) onGifInputChanged() (Model, tea.Cmd) {
 	gs.lastQuery = q
 	gs.err = ""
 	if giphy.IsPageURL(q) {
+		gs.cancelAnim()
 		gs.seq++
 		gs.loading = true
 		gs.loadingMore = false
@@ -263,6 +434,7 @@ func (m Model) onGifInputChanged() (Model, tea.Cmd) {
 	}
 	gs.resolvedURL = ""
 	if !m.giphyClient().HasAPIKey() {
+		gs.cancelAnim()
 		gs.seq++
 		gs.missingKey = true
 		gs.loading = false
@@ -304,10 +476,10 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	page := max(min(26, m.height-2)-8, 1)
 	switch k {
 	case "esc":
-		m.gif = nil
+		m.closeGifSearch()
 		return m, nil
 	case "tab":
-		m.gif = nil
+		m.closeGifSearch()
 		return m.openPicker(pickGIF)
 	case "up", "ctrl+p":
 		return m.gifMove(-1)
@@ -324,7 +496,7 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			return m.onGifInputChanged()
 		}
 		if !giphy.IsPageURL(in) && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
-			m.gif = nil
+			m.closeGifSearch()
 			return m, m.sendFileCmd(pickGIF, in)
 		}
 		if !giphy.IsPageURL(in) && in != gs.query && m.giphyClient().HasAPIKey() {
@@ -340,7 +512,7 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 		if !gs.loading {
 			if g, ok := gs.current(); ok {
-				m.gif = nil
+				m.closeGifSearch()
 				return m, m.sendGiphyCmd(g)
 			}
 		}
@@ -396,7 +568,7 @@ func (m Model) handleGifClick(msg tea.MouseClickMsg) (Model, tea.Cmd) {
 		if idx >= 0 && idx < len(gs.items) {
 			if idx == gs.sel {
 				g := gs.items[idx]
-				m.gif = nil
+				m.closeGifSearch()
 				return m, m.sendGiphyCmd(g)
 			}
 			return m.gifMove(idx - gs.sel)
@@ -557,8 +729,10 @@ func (m Model) gifPreviewPane(w, h int) []string {
 	if !ok {
 		return centerLines([]string{m.st.Dim.Render("no preview")}, w, h)
 	}
-	key := gifPreviewKey(g)
-	e := m.gfx.previews[key]
+	if strings.TrimSpace(g.PreviewURL) == "" && strings.TrimSpace(g.AnimPreviewURL) == "" {
+		return centerLines([]string{m.st.Dim.Render("no preview")}, w, h)
+	}
+	e := m.gifActivePreview(g)
 	if e == nil || e.img == nil {
 		if e != nil && e.err != nil {
 			return centerLines([]string{m.st.Err.Render("can't preview")}, w, h)
@@ -567,7 +741,7 @@ func (m Model) gifPreviewPane(w, h int) []string {
 	}
 	b := e.img.Bounds()
 	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(w-1, 1), max(h-3, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
-	imgLines := termimg.HalfBlocks(e.img, cols, rows)
+	imgLines := e.halfBlocks(cols, rows)
 
 	var meta []string
 	meta = append(meta, m.st.Title.Render(ansi.Truncate(sanitize(g.DisplayTitle()), max(w-1, 1), "…")))

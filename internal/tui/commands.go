@@ -89,8 +89,11 @@ func (m Model) busy() bool {
 		if m.gif.loading || m.gif.loadingMore {
 			return true
 		}
-		if g, ok := m.gif.current(); ok && g.PreviewURL != "" {
-			if e := m.gfx.previews[gifPreviewKey(g)]; e != nil && e.img == nil && e.err == nil {
+		if g, ok := m.gif.current(); ok {
+			if e := m.gifActivePreview(g); e != nil && e.img == nil && e.err == nil {
+				return true
+			}
+			if strings.TrimSpace(g.PreviewURL) == "" && strings.TrimSpace(g.AnimPreviewURL) != "" && m.gif.animLoading {
 				return true
 			}
 		}
@@ -154,6 +157,9 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		old := m.gfx.caps.Mode
 		m.gfx.caps.Mode = next[old]
 		m.gfx.sig = ""
+		m.gfx.layoutSig = ""
+		m.gfx.placedIDs = nil
+		m.gfx.placedFrames = nil
 		m.gfx.dirty = true
 		m.notice = "Images: " + m.gfx.caps.Mode.String()
 		if old == termimg.ModeKitty {
@@ -324,10 +330,18 @@ func (m Model) previewCmd() tea.Cmd {
 	if _, ok := m.gfx.previews[path]; ok {
 		return nil
 	}
-	m.gfx.previews[path] = &mediaEntry{}
+	m.gfx.previews[path] = newMediaEntry()
 	return func() tea.Msg {
-		img, err := decodeImage(path)
-		return previewMsg{path: path, e: &mediaEntry{img: img, err: err}}
+		img, frames, err := decodeImage(path)
+		e := newMediaEntry()
+		e.path = path
+		e.img = img
+		e.err = err
+		if len(frames) > 1 {
+			e.frames = frames
+			e.kittyIDs = make([]uint32, len(frames))
+		}
+		return previewMsg{path: path, e: e}
 	}
 }
 

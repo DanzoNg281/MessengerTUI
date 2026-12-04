@@ -7,6 +7,7 @@ import (
 	_ "image/gif" // decoders for downloaded attachments
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,10 +25,12 @@ import (
 )
 
 const (
-	imageRows      = 8 // inline photo height in rows
-	stickerRows    = 5
-	maxDownloads   = 3
-	maxDecodedSide = 1280
+	imageRows         = 8 // inline photo height in rows
+	stickerRows       = 5
+	maxDownloads      = 3
+	maxDecodedSide    = 1280
+	maxGIFDecodedSide = 640
+	minAnimInterval   = 50 * time.Millisecond // ~20fps cap for smooth low-CPU animation
 )
 
 type mediaLoadState int
@@ -40,32 +43,141 @@ const (
 )
 
 type mediaEntry struct {
-	state  mediaLoadState
-	path   string
-	img    image.Image
-	err    error
-	kitty  uint32 // image id once assigned
-	blocks map[[2]int][]string
-	sixel  map[[2]int]string
-	sixing map[[2]int]bool
+	state     mediaLoadState
+	path      string
+	img       image.Image
+	frames    []termimg.Frame
+	frameIdx  int
+	nextFrame time.Time
+	err       error
+	kitty     uint32   // image id once assigned (static images)
+	kittyIDs  []uint32 // per-frame kitty image IDs (animated GIFs)
+	blocks    map[[3]int][]string
+	sixel     map[[3]int]string
+	sixing    map[[3]int]bool
+}
+
+func newMediaEntry() *mediaEntry {
+	return &mediaEntry{
+		blocks: map[[3]int][]string{},
+		sixel:  map[[3]int]string{},
+		sixing: map[[3]int]bool{},
+	}
+}
+
+func (e *mediaEntry) animated() bool {
+	return e != nil && len(e.frames) > 1
+}
+
+func (e *mediaEntry) currentFrameIdx() int {
+	if e == nil || len(e.frames) <= 1 {
+		return 0
+	}
+	if e.frameIdx < 0 || e.frameIdx >= len(e.frames) {
+		return 0
+	}
+	return e.frameIdx
+}
+
+func (e *mediaEntry) frameImage(idx int) image.Image {
+	if e == nil {
+		return nil
+	}
+	if len(e.frames) > 1 {
+		if idx < 0 || idx >= len(e.frames) {
+			idx = 0
+		}
+		return e.frames[idx].Image
+	}
+	return e.img
+}
+
+func (e *mediaEntry) currentImage() image.Image {
+	return e.frameImage(e.currentFrameIdx())
+}
+
+func (e *mediaEntry) frameDelay(idx int) time.Duration {
+	if e == nil || len(e.frames) == 0 {
+		return termimg.DefaultGIFDelay
+	}
+	if idx < 0 || idx >= len(e.frames) {
+		idx = 0
+	}
+	d := e.frames[idx].Delay
+	if d < termimg.MinGIFDelay {
+		return termimg.DefaultGIFDelay
+	}
+	return d
+}
+
+func (e *mediaEntry) halfBlocks(cols, rows int) []string {
+	img := e.currentImage()
+	if img == nil {
+		return nil
+	}
+	if e.blocks == nil {
+		e.blocks = map[[3]int][]string{}
+	}
+	key := [3]int{e.currentFrameIdx(), cols, rows}
+	if bl, ok := e.blocks[key]; ok {
+		return bl
+	}
+	bl := termimg.HalfBlocks(img, cols, rows)
+	e.blocks[key] = bl
+	return bl
 }
 
 // gfx holds media state shared by all copies of the Model value.
 type gfx struct {
-	caps        termimg.Caps
-	entries     map[string]*mediaEntry
-	loading     int
-	nextID      uint32
-	transmitted map[uint32]bool
-	sig         string // placements currently on screen
-	dirty       bool   // force a redraw even when sig is unchanged
-	seq         int
-	previews    map[string]*mediaEntry // file picker previews by path
-	spinning    bool
+	caps          termimg.Caps
+	entries       map[string]*mediaEntry
+	loading       int
+	nextID        uint32
+	transmitted   map[uint32]bool
+	sig           string   // placements currently on screen (including frame indices)
+	layoutSig     string   // placement geometry on screen (without frame indices)
+	placedIDs     []uint32 // last kitty image ID placed in each placement slot
+	placedFrames  []int    // last frame index drawn in each sixel placement slot
+	dirty         bool     // force a redraw even when sig is unchanged
+	seq           int
+	previews      map[string]*mediaEntry // file picker and GIPHY previews
+	spinning      bool
+	animSeq       int              // generation guard so animation ticks never multiply
+	animScheduled bool             // true while a tick for animSeq is in flight
+	animDue       time.Time        // target fire time of the scheduled animation tick
+	nowFn         func() time.Time // optional clock override for tests
 }
 
 // resetRendered forces pictures to be placed again after a restyle.
 func (g *gfx) resetRendered() { g.dirty = true }
+
+func (g *gfx) now() time.Time {
+	if g != nil && g.nowFn != nil {
+		return g.nowFn()
+	}
+	return time.Now()
+}
+
+func (g *gfx) kittyID(e *mediaEntry) uint32 {
+	if e.animated() {
+		idx := e.currentFrameIdx()
+		if len(e.kittyIDs) < len(e.frames) {
+			grown := make([]uint32, len(e.frames))
+			copy(grown, e.kittyIDs)
+			e.kittyIDs = grown
+		}
+		if e.kittyIDs[idx] == 0 {
+			g.nextID++
+			e.kittyIDs[idx] = g.nextID
+		}
+		return e.kittyIDs[idx]
+	}
+	if e.kitty == 0 {
+		g.nextID++
+		e.kitty = g.nextID
+	}
+	return e.kitty
+}
 
 func newGfx(caps termimg.Caps) *gfx {
 	return &gfx{caps: caps, entries: map[string]*mediaEntry{}, transmitted: map[uint32]bool{}, previews: map[string]*mediaEntry{}}
@@ -74,7 +186,7 @@ func newGfx(caps termimg.Caps) *gfx {
 func (g *gfx) entry(key string) *mediaEntry {
 	e := g.entries[key]
 	if e == nil {
-		e = &mediaEntry{blocks: map[[2]int][]string{}, sixel: map[[2]int]string{}, sixing: map[[2]int]bool{}}
+		e = newMediaEntry()
 		g.entries[key] = e
 	}
 	return e
@@ -90,24 +202,31 @@ type playback struct {
 // placement is one image drawn with kitty/sixel graphics.
 type placement struct {
 	key                  string
+	frame                int
 	row, col, cols, rows int
 }
 
 // --- messages ---
 
 type mediaReadyMsg struct {
-	key  string
-	path string
-	img  image.Image
-	err  error
-	then string // "play", "open", "view" or ""
+	key    string
+	path   string
+	img    image.Image
+	frames []termimg.Frame
+	err    error
+	then   string // "play", "open", "view" or ""
 }
 type sixelReadyMsg struct {
-	key  string
-	size [2]int
-	seq  string
+	key   string
+	frame int
+	size  [2]int
+	seq   string
 }
 type gfxSyncMsg struct{ seq int }
+type animTickMsg struct {
+	seq int
+	at  time.Time
+}
 type playStartedMsg struct {
 	p   *playback
 	err error
@@ -139,23 +258,52 @@ func (m Model) mediaCmd(md meta.Media, then string) tea.Cmd {
 		path, err := c.MediaPath(ctx, md)
 		res := mediaReadyMsg{key: mediaKey(md), path: path, err: err, then: then}
 		if err == nil && isVisual(md) {
-			res.img, res.err = decodeImage(path)
+			res.img, res.frames, res.err = decodeImage(path)
 		}
 		return res
 	}
 }
 
-func decodeImage(path string) (image.Image, error) {
+func hasGIFHeader(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return false
+	}
+	defer f.Close()
+	var hdr [6]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	s := string(hdr[:])
+	return s == "GIF87a" || s == "GIF89a"
+}
+
+func decodeImage(path string) (image.Image, []termimg.Frame, error) {
+	isGIFHdr := hasGIFHeader(path)
+	if isGIFHdr || strings.EqualFold(filepath.Ext(path), ".gif") {
+		anim, err := termimg.DecodeGIF(path, maxGIFDecodedSide)
+		if err == nil && anim != nil && len(anim.Frames) > 0 {
+			if len(anim.Frames) > 1 {
+				return anim.Frames[0].Image, anim.Frames, nil
+			}
+			// Keep 1-frame GIFs on the fast single-frame static path.
+			return anim.Frames[0].Image, nil, nil
+		}
+		if isGIFHdr {
+			return nil, nil, fmt.Errorf("can't decode image: %w", err)
+		}
+		// Misnamed non-GIF file with .gif extension: fall through to static decoder.
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer f.Close()
 	img, _, err := image.Decode(f)
 	if err != nil {
-		return nil, fmt.Errorf("can't decode image: %w", err)
+		return nil, nil, fmt.Errorf("can't decode image: %w", err)
 	}
-	return termimg.Shrink(img, maxDecodedSide), nil
+	return termimg.Shrink(img, maxDecodedSide), nil, nil
 }
 
 // requestMedia starts a download unless one is running or done.
@@ -167,7 +315,9 @@ func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
 		return nil
 	case mediaReady:
 		if then != "" {
-			return func() tea.Msg { return mediaReadyMsg{key: key, path: e.path, img: e.img, then: then} }
+			return func() tea.Msg {
+				return mediaReadyMsg{key: key, path: e.path, img: e.img, frames: e.frames, then: then}
+			}
 		}
 		return nil
 	case mediaFailed:
@@ -202,6 +352,15 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	if msg.img != nil {
 		e.img = msg.img
 	}
+	if len(msg.frames) > 1 && len(e.frames) == 0 {
+		e.frames = msg.frames
+		e.frameIdx = 0
+		e.nextFrame = time.Time{}
+		e.kittyIDs = make([]uint32, len(msg.frames))
+		if e.img == nil {
+			e.img = msg.frames[0].Image
+		}
+	}
 	switch msg.then {
 	case "play":
 		return m, m.startPlay(msg.key, msg.path)
@@ -214,6 +373,7 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	case "view":
 		if e.img != nil {
 			m.viewer = msg.key
+			m.viewerPaused = false
 		} else {
 			m.errText = "This attachment can't be shown as an image; press O to open it"
 		}
@@ -281,12 +441,7 @@ func (m Model) imageLines(md meta.Media, e *mediaEntry, width int, prefix string
 		lines[0] = prefix + m.st.Placeholder.Render(label) + m.st.Dim.Render("  (select, Enter views it)")
 		return lines[:1]
 	case m.gfx.caps.Mode == termimg.ModeBlocks:
-		size := [2]int{cols, rows}
-		bl, ok := e.blocks[size]
-		if !ok {
-			bl = termimg.HalfBlocks(e.img, cols, rows)
-			e.blocks[size] = bl
-		}
+		bl := e.halfBlocks(cols, rows)
 		for i := range lines {
 			lines[i] = prefix + bl[i]
 		}
@@ -361,8 +516,133 @@ func (m Model) visibleMedia() []visibleSpan {
 	return out
 }
 
-// afterUpdate starts downloads for visible media and keeps kitty/sixel
-// pictures in sync with the text layout.
+// activeAnimatedEntries returns the deduplicated set of multi-frame GIF entries
+// currently visible on screen (in chat, full-size viewer, GIPHY search, or file picker).
+func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.showHelp || m.showManual || m.pal != nil || m.vrec != nil {
+		return nil
+	}
+	if m.gif != nil {
+		_, _, _, _, _, _, _, showPreview := m.gifBoxGeometry()
+		if !showPreview {
+			return nil
+		}
+		if g, ok := m.gif.current(); ok {
+			if e := m.gifActivePreview(g); e != nil && e.animated() {
+				return []*mediaEntry{e}
+			}
+		}
+		return nil
+	}
+	if m.picker != nil {
+		w := min(96, m.width-4)
+		if m.picker.kind != pickFile && w >= 70 {
+			if path := m.picker.currentPath(); path != "" {
+				if e := m.gfx.previews[path]; e != nil && e.animated() {
+					return []*mediaEntry{e}
+				}
+			}
+		}
+		return nil
+	}
+	if m.viewer != "" {
+		if m.viewerPaused {
+			return nil
+		}
+		if e := m.gfx.entries[m.viewer]; e != nil && e.animated() {
+			return []*mediaEntry{e}
+		}
+		return nil
+	}
+	if m.gfx.caps.Mode == termimg.ModeOff {
+		return nil
+	}
+	var out []*mediaEntry
+	seen := map[*mediaEntry]bool{}
+	needComplete := m.gfx.caps.Mode == termimg.ModeKitty || m.gfx.caps.Mode == termimg.ModeSixel
+	for _, v := range vis {
+		if !isVisual(v.md) || (needComplete && !v.complete) {
+			continue
+		}
+		e := m.gfx.entries[mediaKey(v.md)]
+		if e == nil || !e.animated() || seen[e] {
+			continue
+		}
+		seen[e] = true
+		out = append(out, e)
+	}
+	return out
+}
+
+// scheduleAnim maintains one coalesced timer firing at the soonest nextFrame
+// among currently visible animated GIFs, stopping cleanly when none are visible.
+func (m Model) scheduleAnim(vis []visibleSpan) tea.Cmd {
+	active := m.activeAnimatedEntries(vis)
+	if len(active) == 0 {
+		if m.gfx.animScheduled {
+			m.gfx.animScheduled = false
+			m.gfx.animDue = time.Time{}
+			m.gfx.animSeq++
+		}
+		return nil
+	}
+	now := m.gfx.now()
+	var soonest time.Time
+	for _, e := range active {
+		if e.nextFrame.IsZero() {
+			e.nextFrame = now.Add(e.frameDelay(e.currentFrameIdx()))
+		}
+		if soonest.IsZero() || e.nextFrame.Before(soonest) {
+			soonest = e.nextFrame
+		}
+	}
+	wait := soonest.Sub(now)
+	if wait < minAnimInterval {
+		wait = minAnimInterval
+	}
+	due := now.Add(wait)
+	if m.gfx.animScheduled && !due.Before(m.gfx.animDue.Add(-10*time.Millisecond)) {
+		return nil
+	}
+	m.gfx.animSeq++
+	seq := m.gfx.animSeq
+	m.gfx.animScheduled = true
+	m.gfx.animDue = due
+	return tea.Tick(wait, func(t time.Time) tea.Msg {
+		return animTickMsg{seq: seq, at: t}
+	})
+}
+
+func (m Model) handleAnimTick(msg animTickMsg) (Model, tea.Cmd) {
+	if msg.seq != m.gfx.animSeq {
+		return m, nil
+	}
+	m.gfx.animScheduled = false
+	m.gfx.animDue = time.Time{}
+
+	now := msg.at
+	if now.IsZero() {
+		now = m.gfx.now()
+	}
+	active := m.activeAnimatedEntries(m.visibleMedia())
+	if len(active) == 0 {
+		return m, nil
+	}
+	for _, e := range active {
+		if e.nextFrame.IsZero() {
+			e.nextFrame = now.Add(e.frameDelay(e.currentFrameIdx()))
+			continue
+		}
+		if !now.Before(e.nextFrame) {
+			e.frameIdx = (e.frameIdx + 1) % len(e.frames)
+			e.nextFrame = now.Add(e.frameDelay(e.frameIdx))
+		}
+	}
+	return m, nil
+}
+
+// afterUpdate starts downloads for visible media, keeps kitty/sixel
+// pictures in sync with the text layout, and drives animated GIF ticks.
 func (m Model) afterUpdate() tea.Cmd {
 	var cmds []tea.Cmd
 	vis := m.visibleMedia()
@@ -376,7 +656,9 @@ func (m Model) afterUpdate() tea.Cmd {
 	if mode := m.gfx.caps.Mode; mode == termimg.ModeKitty || mode == termimg.ModeSixel {
 		places := m.placements(vis)
 		sig := placementSig(places)
-		if sig != m.gfx.sig || m.gfx.dirty {
+		layoutSig := placementLayoutSig(places)
+		switch {
+		case layoutSig != m.gfx.layoutSig || m.gfx.dirty:
 			m.gfx.seq++
 			seq := m.gfx.seq
 			if mode == termimg.ModeSixel {
@@ -384,14 +666,34 @@ func (m Model) afterUpdate() tea.Cmd {
 				cmds = append(cmds, tea.ClearScreen)
 			}
 			cmds = append(cmds, tea.Tick(40*time.Millisecond, func(time.Time) tea.Msg { return gfxSyncMsg{seq: seq} }))
-		}
-		if mode == termimg.ModeSixel {
-			for _, p := range places {
-				if c := m.sixelCmd(p); c != nil {
+		case sig != m.gfx.sig:
+			// Layout is identical and only animated frames changed: update in place with zero flicker.
+			if mode == termimg.ModeKitty {
+				if c := m.kittyFrameSync(places); c != nil {
+					cmds = append(cmds, c)
+				}
+			} else {
+				if c := m.sixelFrameSync(places); c != nil {
 					cmds = append(cmds, c)
 				}
 			}
 		}
+		if mode == termimg.ModeSixel {
+			for _, p := range places {
+				if c := m.sixelCmd(p, p.frame); c != nil {
+					cmds = append(cmds, c)
+				}
+				if e := m.gfx.entries[p.key]; e != nil && e.animated() {
+					nextFrame := (p.frame + 1) % len(e.frames)
+					if c := m.sixelCmd(p, nextFrame); c != nil {
+						cmds = append(cmds, c)
+					}
+				}
+			}
+		}
+	}
+	if c := m.scheduleAnim(vis); c != nil {
+		cmds = append(cmds, c)
 	}
 	return tea.Batch(cmds...)
 }
@@ -406,7 +708,14 @@ func (m Model) placements(vis []visibleSpan) []placement {
 			return nil
 		}
 		rowOff, colOff, cols, rows := m.viewerRect(e)
-		return []placement{{key: m.viewer, row: m.msgOriginRow() + rowOff, col: m.msgOriginCol() + colOff, cols: cols, rows: rows}}
+		return []placement{{
+			key:   m.viewer,
+			frame: e.currentFrameIdx(),
+			row:   m.msgOriginRow() + rowOff,
+			col:   m.msgOriginCol() + colOff,
+			cols:  cols,
+			rows:  rows,
+		}}
 	}
 	var out []placement
 	for _, v := range vis {
@@ -419,12 +728,19 @@ func (m Model) placements(vis []visibleSpan) []placement {
 			continue
 		}
 		cols, rows := m.imageSize(v.md, e, m.contentWidth())
-		out = append(out, placement{key: key, row: v.firstRow, col: m.msgOriginCol() + v.span.Col + 2, cols: cols, rows: rows})
+		out = append(out, placement{
+			key:   key,
+			frame: e.currentFrameIdx(),
+			row:   v.firstRow,
+			col:   m.msgOriginCol() + v.span.Col + 2,
+			cols:  cols,
+			rows:  rows,
+		})
 	}
 	return out
 }
 
-func placementSig(ps []placement) string {
+func placementLayoutSig(ps []placement) string {
 	var b strings.Builder
 	for _, p := range ps {
 		fmt.Fprintf(&b, "%s@%d,%d,%d,%d;", p.key, p.row, p.col, p.cols, p.rows)
@@ -432,18 +748,114 @@ func placementSig(ps []placement) string {
 	return b.String()
 }
 
-func (m Model) sixelCmd(p placement) tea.Cmd {
+func placementSig(ps []placement) string {
+	var b strings.Builder
+	for _, p := range ps {
+		fmt.Fprintf(&b, "%s#%d@%d,%d,%d,%d;", p.key, p.frame, p.row, p.col, p.cols, p.rows)
+	}
+	return b.String()
+}
+
+func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
 	e := m.gfx.entries[p.key]
-	size := [2]int{p.cols, p.rows}
-	if e == nil || e.img == nil || e.sixel[size] != "" || e.sixing[size] {
+	if e == nil {
 		return nil
 	}
-	e.sixing[size] = true
-	img, cw, chh, key := e.img, m.gfx.caps.CellW, m.gfx.caps.CellH, p.key
-	return func() tea.Msg {
-		scaled := termimg.Scale(img, p.cols*cw, p.rows*chh)
-		return sixelReadyMsg{key: key, size: size, seq: termimg.Sixel(scaled)}
+	img := e.frameImage(frame)
+	if img == nil {
+		return nil
 	}
+	if e.sixel == nil {
+		e.sixel = map[[3]int]string{}
+	}
+	if e.sixing == nil {
+		e.sixing = map[[3]int]bool{}
+	}
+	skey := [3]int{frame, p.cols, p.rows}
+	if e.sixel[skey] != "" || e.sixing[skey] {
+		return nil
+	}
+	e.sixing[skey] = true
+	cw, chh, key, size := m.gfx.caps.CellW, m.gfx.caps.CellH, p.key, [2]int{p.cols, p.rows}
+	return func() tea.Msg {
+		scaled := termimg.Scale(img, size[0]*cw, size[1]*chh)
+		return sixelReadyMsg{key: key, frame: frame, size: size, seq: termimg.Sixel(scaled)}
+	}
+}
+
+// kittyFrameSync swaps changed animated frames in place without clearing static images.
+func (m Model) kittyFrameSync(places []placement) tea.Cmd {
+	var b strings.Builder
+	ids := make([]uint32, len(places))
+	copy(ids, m.gfx.placedIDs)
+	for i, p := range places {
+		e := m.gfx.entries[p.key]
+		if e == nil || e.currentImage() == nil {
+			continue
+		}
+		id := m.gfx.kittyID(e)
+		oldID := ids[i]
+		if oldID == id {
+			continue
+		}
+		if !m.gfx.transmitted[id] {
+			tx, err := termimg.KittyTransmit(id, e.currentImage())
+			if err != nil {
+				continue
+			}
+			b.WriteString(tx)
+			m.gfx.transmitted[id] = true
+		}
+		pid := uint32(i + 1)
+		b.WriteString(termimg.KittyPlace(id, pid, p.row, p.col, p.cols, p.rows))
+		if oldID != 0 {
+			// Delete only the previous frame's placement (lowercase d=i keeps image data cached).
+			fmt.Fprintf(&b, "\x1b_Ga=d,d=i,i=%d,p=%d,q=2\x1b\\", oldID, pid)
+		}
+		ids[i] = id
+	}
+	m.gfx.placedIDs = ids
+	m.gfx.sig = placementSig(places)
+	if b.Len() == 0 {
+		return nil
+	}
+	return tea.Raw(b.String())
+}
+
+// sixelFrameSync overwrites changed animated frames in place without flashing the screen.
+func (m Model) sixelFrameSync(places []placement) tea.Cmd {
+	var b strings.Builder
+	drawn := make([]placement, len(places))
+	copy(drawn, places)
+	frames := make([]int, len(places))
+	for i := range frames {
+		if i < len(m.gfx.placedFrames) {
+			frames[i] = m.gfx.placedFrames[i]
+		} else {
+			frames[i] = -1
+		}
+	}
+	for i, p := range places {
+		if frames[i] == p.frame {
+			continue
+		}
+		e := m.gfx.entries[p.key]
+		if e != nil && e.sixel != nil {
+			if s := e.sixel[[3]int{p.frame, p.cols, p.rows}]; s != "" {
+				b.WriteString(termimg.SixelAt(s, p.row, p.col))
+				frames[i] = p.frame
+				continue
+			}
+		}
+		// Keep previous frame in sig so sixelReadyMsg triggers a draw once ready.
+		drawn[i].frame = frames[i]
+	}
+	m.gfx.placedFrames = frames
+	m.gfx.sig = placementSig(drawn)
+	if b.Len() == 0 {
+		return nil
+	}
+	return tea.Raw(b.String())
 }
 
 // syncGraphics emits the escape sequences that redraw kitty/sixel pictures.
@@ -456,33 +868,44 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 	switch m.gfx.caps.Mode {
 	case termimg.ModeKitty:
 		b.WriteString(termimg.KittyClear)
+		ids := make([]uint32, len(places))
 		for i, p := range places {
 			e := m.gfx.entries[p.key]
-			if e.kitty == 0 {
-				m.gfx.nextID++
-				e.kitty = m.gfx.nextID
+			if e == nil || e.currentImage() == nil {
+				continue
 			}
-			if !m.gfx.transmitted[e.kitty] {
-				tx, err := termimg.KittyTransmit(e.kitty, e.img)
+			id := m.gfx.kittyID(e)
+			if !m.gfx.transmitted[id] {
+				tx, err := termimg.KittyTransmit(id, e.currentImage())
 				if err != nil {
 					continue
 				}
 				b.WriteString(tx)
-				m.gfx.transmitted[e.kitty] = true
+				m.gfx.transmitted[id] = true
 			}
-			b.WriteString(termimg.KittyPlace(e.kitty, uint32(i+1), p.row, p.col, p.cols, p.rows))
+			b.WriteString(termimg.KittyPlace(id, uint32(i+1), p.row, p.col, p.cols, p.rows))
+			ids[i] = id
 		}
+		m.gfx.placedIDs = ids
 		m.gfx.sig = placementSig(places)
+		m.gfx.layoutSig = placementLayoutSig(places)
 		m.gfx.dirty = false
 	case termimg.ModeSixel:
 		drawn := places[:0:0]
+		var frames []int
 		for _, p := range places {
-			if s := m.gfx.entries[p.key].sixel[[2]int{p.cols, p.rows}]; s != "" {
-				b.WriteString(termimg.SixelAt(s, p.row, p.col))
-				drawn = append(drawn, p)
+			e := m.gfx.entries[p.key]
+			if e != nil && e.sixel != nil {
+				if s := e.sixel[[3]int{p.frame, p.cols, p.rows}]; s != "" {
+					b.WriteString(termimg.SixelAt(s, p.row, p.col))
+					drawn = append(drawn, p)
+					frames = append(frames, p.frame)
+				}
 			}
 		}
+		m.gfx.placedFrames = frames
 		m.gfx.sig = placementSig(drawn)
+		m.gfx.layoutSig = placementLayoutSig(drawn)
 		m.gfx.dirty = false
 	}
 	if b.Len() == 0 {
@@ -514,12 +937,7 @@ func (m Model) viewerBody(w, h int) []string {
 	}
 	rowOff, colOff, cols, rows := m.viewerRect(e)
 	if m.gfx.caps.Mode == termimg.ModeBlocks || m.gfx.caps.Mode == termimg.ModeOff {
-		size := [2]int{cols, rows}
-		bl, ok := e.blocks[size]
-		if !ok {
-			bl = termimg.HalfBlocks(e.img, cols, rows)
-			e.blocks[size] = bl
-		}
+		bl := e.halfBlocks(cols, rows)
 		out := make([]string, 0, rowOff+len(bl))
 		for i := 0; i < rowOff; i++ {
 			out = append(out, "")
@@ -710,6 +1128,9 @@ func (m *Model) openSelected(external bool) tea.Cmd {
 }
 
 func (m Model) quit() tea.Cmd {
+	if m.gif != nil {
+		m.gif.cancelAnim()
+	}
 	if m.player != nil {
 		media.Stop(m.player.cmd)
 	}
