@@ -183,6 +183,11 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 			c.mu.Unlock()
 			c.emit(TypingEvent{ChatID: chatID, SenderID: senderID, Name: name, Typing: evt.State == waTypes.ChatPresenceComposing})
 		}
+	case *events.Receipt:
+		if evt.Type == waTypes.ReceiptTypeReadSelf {
+			chatID, _ := strconv.ParseInt(evt.Chat.User, 10, 64)
+			c.applyWAReadSelf(chatID, evt.MessageIDs, evt.Timestamp)
+		}
 	case *events.Connected:
 		c.e2eeReady.Set()
 		c.emit(StatusEvent{Component: "encrypted", Connected: true})
@@ -226,21 +231,44 @@ func (c *Client) emitEncrypted(info waTypes.MessageInfo, text, body string, att 
 		if info.Chat.Server == waTypes.GroupServer {
 			tt = table.ENCRYPTED_OVER_WA_GROUP
 		}
-		c.upsertChatLocked(chatID, tt, "", "", 0, 0)
+		c.upsertChatLocked(threadUpdate{key: chatID, threadType: tt})
 		ch = c.chats[chatID]
 	}
-	if ch != nil && !m.Time.Before(ch.LastActivity) {
-		ch.LastActivity = m.Time
-		ch.Snippet = text
-		ch.Unread = !m.FromMe
+	if ch != nil {
+		tsMs := m.Time.UnixMilli()
+		if !m.Time.Before(ch.LastActivity) {
+			ch.LastActivity = m.Time
+			if tsMs > ch.lastActMs {
+				ch.lastActMs = tsMs
+			}
+			ch.Snippet = text
+		}
+		if m.FromMe {
+			if tsMs > ch.lastReadMs {
+				ch.lastReadMs = tsMs
+			}
+			ch.Unread = false
+			ch.UnreadCount = 0
+			delete(c.unreadE2EE, chatID)
+		} else if tsMs > ch.lastReadMs {
+			ch.Unread = true
+			ch.UnreadCount++
+			c.trackUnreadE2EELocked(chatID, m.ID, m.SenderID)
+		}
 	}
 	c.mu.Unlock()
 	c.emit(MessageEvent{Message: m})
 }
 
+const webStanzaIDPlatformBits = 0x1f << 17
+
+func makeWAMessageID(otid int64) string {
+	return strconv.FormatInt(otid&^webStanzaIDPlatformBits, 10)
+}
+
 func chatJID(chat Chat) waTypes.JID {
 	server := waTypes.MessengerServer
-	if chat.threadType == table.ENCRYPTED_OVER_WA_GROUP {
+	if chat.threadType == table.ENCRYPTED_OVER_WA_GROUP || (chat.threadType == 0 && chat.Group) {
 		server = waTypes.GroupServer
 	}
 	return waTypes.NewJID(strconv.FormatInt(chat.ID, 10), server)
@@ -270,15 +298,19 @@ func (c *Client) Send(ctx context.Context, chat Chat, text string) (Message, err
 			},
 		},
 	}
-	id := strconv.FormatInt(methods.GenerateEpochID(), 10)
-	resp, err := c.e2ee.SendFBMessage(ctx, chatJID(chat), msg, &waMsgApplication.MessageApplication_Metadata{},
-		whatsmeow.SendRequestExtra{ID: id})
+	id := makeWAMessageID(methods.GenerateEpochID())
+	jid := chatJID(chat)
+	meta := &waMsgApplication.MessageApplication_Metadata{}
+	resp, err := c.e2ee.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
 	if err != nil {
 		return Message{}, fmt.Errorf("sending encrypted message: %w", err)
 	}
+	c.uploadSentMessageToHistory(ctx, jid, id, msg, meta)
 	ts := resp.Timestamp
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	return Message{ID: id, ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Time: ts, Encrypted: true}, nil
+	m := Message{ID: id, ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Body: text, Time: ts, Encrypted: true}
+	c.recordOutgoing(chat, m)
+	return m, nil
 }

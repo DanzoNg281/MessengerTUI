@@ -232,7 +232,7 @@ func (c *Client) sendPlain(ctx context.Context, chat Chat, text string) (Message
 	if err != nil {
 		return Message{}, fmt.Errorf("sending: %w", err)
 	}
-	m := Message{ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Time: time.Now()}
+	m := Message{ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Body: text, Time: time.Now()}
 	otidStr := strconv.FormatInt(otid, 10)
 	if resp != nil {
 		for _, r := range resp.LSReplaceOptimsiticMessage {
@@ -241,5 +241,6 @@ func (c *Client) sendPlain(ctx context.Context, chat Chat, text string) (Message
 			}
 		}
 	}
+	c.recordOutgoing(chat, m)
 	return m, nil
 }

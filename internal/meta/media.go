@@ -184,8 +184,12 @@ func consumerMedia(c *waConsumerApplication.ConsumerApplication_Content) []Media
 			m := waMediaFromTransport(kind, t.GetIntegral().GetTransport(), whatsmeow.MediaVideo)
 			m.Width, m.Height = int(t.GetAncillary().GetWidth()), int(t.GetAncillary().GetHeight())
 			m.Duration = time.Duration(t.GetAncillary().GetSeconds()) * time.Second
-			if strings.HasPrefix(m.MimeType, "image/") {
-				m.Kind = MediaImage
+			if m.Kind == MediaVideo && strings.HasPrefix(m.MimeType, "image/") {
+				if m.MimeType == "image/gif" {
+					m.Kind = MediaGIF
+				} else {
+					m.Kind = MediaImage
+				}
 			}
 			return []Media{m}
 		}
@@ -334,11 +338,14 @@ func FetchURL(ctx context.Context, url string) (string, error) {
 func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Media) (Message, error) {
 	m := Message{ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Time: time.Now(), Encrypted: chat.Encrypted, Text: att.Kind.Label()}
 	if chat.Encrypted {
-		id, err := c.sendMediaE2EE(ctx, chat, data, att)
+		id, ts, err := c.sendMediaE2EE(ctx, chat, data, att)
 		if err != nil {
 			return Message{}, err
 		}
 		m.ID = id
+		if !ts.IsZero() {
+			m.Time = ts
+		}
 	} else {
 		id, err := c.sendMediaPlain(ctx, chat, data, att)
 		if err != nil {
@@ -353,6 +360,7 @@ func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Medi
 		att.url = "local"
 	}
 	m.Media = []Media{att}
+	c.recordOutgoing(chat, m)
 	return m, nil
 }
 
@@ -415,22 +423,25 @@ func waveformData(wave []byte, d time.Duration) *httpclient.WaveformData {
 	return wd
 }
 
-func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att Media) (string, error) {
+func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att Media) (string, time.Time, error) {
 	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
-		return "", fmt.Errorf("not connected to encrypted chats: %w", err)
+		return "", time.Time{}, fmt.Errorf("not connected to encrypted chats: %w", err)
 	}
 	waType := whatsmeow.MediaImage
 	switch att.Kind {
 	case MediaVoice:
 		waType = whatsmeow.MediaAudio
 	case MediaGIF:
-		waType = whatsmeow.MediaVideo // Messenger sends GIFs as looping "videos"
+		// Matches mautrix-meta (pkg/msgconv/to-whatsapp.go): Messenger E2EE
+		// expects raw image/gif uploaded as MediaVideo inside a VideoMessage
+		// with GifPlayback=true (not video/mp4 and not ImageMessage).
+		waType = whatsmeow.MediaVideo
 	case MediaFile:
 		waType = whatsmeow.MediaDocument
 	}
 	up, err := c.e2ee.Upload(ctx, data, waType)
 	if err != nil {
-		return "", fmt.Errorf("uploading: %w", err)
+		return "", time.Time{}, fmt.Errorf("uploading: %w", err)
 	}
 	w, h := att.Width, att.Height
 	if w > 400 || h > 400 { // thumbnail dimensions, as the official clients expect
@@ -504,17 +515,20 @@ func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att 
 		content.Content = &waConsumerApplication.ConsumerApplication_Content_ImageMessage{ImageMessage: img}
 	}
 	if err != nil {
-		return "", err
+		return "", time.Time{}, err
 	}
 	msg := &waConsumerApplication.ConsumerApplication{
 		Payload: &waConsumerApplication.ConsumerApplication_Payload{
 			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{Content: content},
 		},
 	}
-	id := strconv.FormatInt(methods.GenerateEpochID(), 10)
-	if _, err := c.e2ee.SendFBMessage(ctx, chatJID(chat), msg, &waMsgApplication.MessageApplication_Metadata{},
-		whatsmeow.SendRequestExtra{ID: id}); err != nil {
-		return "", fmt.Errorf("sending encrypted attachment: %w", err)
+	id := makeWAMessageID(methods.GenerateEpochID())
+	jid := chatJID(chat)
+	meta := &waMsgApplication.MessageApplication_Metadata{}
+	resp, err := c.e2ee.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("sending encrypted attachment: %w", err)
 	}
-	return id, nil
+	c.uploadSentMessageToHistory(ctx, jid, id, msg, meta)
+	return id, resp.Timestamp, nil
 }

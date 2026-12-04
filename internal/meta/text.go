@@ -68,7 +68,12 @@ func consumerText(c *waConsumerApplication.ConsumerApplication_Content) string {
 	case *waConsumerApplication.ConsumerApplication_Content_ImageMessage:
 		return withCaption("[photo]", v.ImageMessage.GetCaption().GetText())
 	case *waConsumerApplication.ConsumerApplication_Content_VideoMessage:
-		return withCaption("[video]", v.VideoMessage.GetCaption().GetText())
+		label := "[video]"
+		if t, err := v.VideoMessage.Decode(); err == nil &&
+			(t.GetAncillary().GetGifPlayback() || t.GetIntegral().GetTransport().GetAncillary().GetMimetype() == "image/gif") {
+			label = "[GIF]"
+		}
+		return withCaption(label, v.VideoMessage.GetCaption().GetText())
 	case *waConsumerApplication.ConsumerApplication_Content_AudioMessage:
 		return "[voice message]"
 	case *waConsumerApplication.ConsumerApplication_Content_DocumentMessage:

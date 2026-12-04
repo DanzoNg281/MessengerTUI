@@ -16,8 +16,11 @@ type Chat struct {
 	Snippet      string
 	LastActivity time.Time
 	Unread       bool
+	UnreadCount  int // unread message count when known (0 when read or when only Unread is known)
 
 	threadType table.ThreadType
+	lastActMs  int64
+	lastReadMs int64
 }
 
 // Message is a text-first view of a message. Media and other content types
@@ -70,9 +73,21 @@ type TypingEvent struct {
 	Typing   bool
 }
 
+// ReadEvent reports that a chat was marked read here or on another device.
+type ReadEvent struct {
+	ChatID int64
+	ReadAt time.Time
+}
+
+// ChatsEvent reports that chat list metadata changed (for example encrypted
+// chats arrived after Connect, or a thread's snippet or unread state updated).
+type ChatsEvent struct{}
+
 func (TypingEvent) isEvent()  {}
 func (MessageEvent) isEvent() {}
 func (StatusEvent) isEvent()  {}
+func (ReadEvent) isEvent()    {}
+func (ChatsEvent) isEvent()   {}
 
 // Me is the signed-in user.
 type Me struct {

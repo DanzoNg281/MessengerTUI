@@ -2,6 +2,8 @@ package meta
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -10,9 +12,14 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	armadillo "go.mau.fi/whatsmeow/proto"
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
+	"go.mau.fi/whatsmeow/proto/waCommon"
+	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/util/keys"
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
@@ -178,6 +185,20 @@ func (c *Client) encryptedHistory(ctx context.Context, chat Chat, cursor string,
 			page.Messages = append(page.Messages, m)
 		}
 	}
+	if cursor == "" {
+		if ch := c.chats[chat.ID]; ch != nil && ch.Unread {
+			unreadFound := 0
+			for _, m := range page.Messages {
+				if !m.FromMe && m.Time.UnixMilli() > ch.lastReadMs {
+					unreadFound++
+					c.trackUnreadE2EELocked(chat.ID, m.ID, m.SenderID)
+				}
+			}
+			if ch.UnreadCount == 0 && unreadFound > 0 {
+				ch.UnreadCount = unreadFound
+			}
+		}
+	}
 	c.mu.Unlock()
 	slices.SortFunc(page.Messages, func(a, b Message) int { return a.Time.Compare(b.Time) })
 
@@ -226,4 +247,122 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 		Time:       time.UnixMilli(dm.Message.TimestampMS),
 		Encrypted:  true,
 	}, true
+}
+
+const historyUploadTimeout = 2 * time.Minute
+
+func marshalSentFBMessage(message armadillo.RealMessageApplicationSub, metadata *waMsgApplication.MessageApplication_Metadata) ([]byte, error) {
+	var subproto waMsgApplication.MessageApplication_SubProtocolPayload
+	subproto.FutureProof = waCommon.FutureProofBehavior_PLACEHOLDER.Enum()
+	switch typedMsg := message.(type) {
+	case *waConsumerApplication.ConsumerApplication:
+		payload, err := proto.Marshal(typedMsg)
+		if err != nil {
+			return nil, err
+		}
+		subproto.SubProtocol = &waMsgApplication.MessageApplication_SubProtocolPayload_ConsumerMessage{
+			ConsumerMessage: &waCommon.SubProtocol{Payload: payload, Version: proto.Int32(whatsmeow.FBConsumerMessageVersion)},
+		}
+	case *waArmadilloApplication.Armadillo:
+		payload, err := proto.Marshal(typedMsg)
+		if err != nil {
+			return nil, err
+		}
+		subproto.SubProtocol = &waMsgApplication.MessageApplication_SubProtocolPayload_Armadillo{
+			Armadillo: &waCommon.SubProtocol{Payload: payload, Version: proto.Int32(whatsmeow.FBArmadilloMessageVersion)},
+		}
+	default:
+		return nil, fmt.Errorf("unsupported message type %T", message)
+	}
+	return proto.Marshal(&waMsgApplication.MessageApplication{
+		Payload: &waMsgApplication.MessageApplication_Payload{
+			Content: &waMsgApplication.MessageApplication_Payload_SubProtocol{SubProtocol: &subproto},
+		},
+		Metadata: metadata,
+	})
+}
+
+func buildMinosSentMessage(
+	backupID string,
+	senderID int64,
+	identity *keys.KeyPair,
+	chat waTypes.JID,
+	messageID string,
+	message armadillo.RealMessageApplicationSub,
+	metadata *waMsgApplication.MessageApplication_Metadata,
+) (*securehistory.MinosSentMessage, error) {
+	if backupID == "" || senderID <= 0 || identity == nil || metadata == nil || len(metadata.GetFrankingKey()) == 0 {
+		return nil, errors.New("missing encrypted history upload parameters")
+	}
+	otherUserID, err := strconv.ParseInt(chat.User, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid chat ID: %w", err)
+	}
+	otid, err := strconv.ParseInt(messageID, 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("invalid message ID: %w", err)
+	}
+	transportBytes, err := marshalSentFBMessage(message, metadata)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling sent message: %w", err)
+	}
+	franking := hmac.New(sha256.New, metadata.GetFrankingKey())
+	franking.Write(transportBytes)
+	return &securehistory.MinosSentMessage{
+		BackupID:       backupID,
+		SenderID:       senderID,
+		OtherUserID:    otherUserID,
+		MessageID:      messageID,
+		TimestampMS:    otid >> 22,
+		TransportBytes: transportBytes,
+		FrankingTag:    franking.Sum(nil),
+		IdentityPriv:   identity.Priv,
+		IdentityPub:    identity.Pub,
+	}, nil
+}
+
+// uploadSentMessageToHistory uploads a sent 1:1 E2EE message to Messenger's
+// encrypted backup when this device is enrolled in secure history. It runs in
+// the background so backup errors never fail or delay sending. Group E2EE
+// chats are skipped because mautrix-meta's Minos uploader only supports 1:1
+// threads (labyrinth_1_1).
+func (c *Client) uploadSentMessageToHistory(
+	ctx context.Context,
+	chat waTypes.JID,
+	messageID string,
+	message armadillo.RealMessageApplicationSub,
+	metadata *waMsgApplication.MessageApplication_Metadata,
+) {
+	if chat.Server != waTypes.MessengerServer || metadata == nil || len(metadata.GetFrankingKey()) == 0 || c.mx == nil {
+		return
+	}
+	c.e2eeMu.Lock()
+	var historyDevice *securehistory.Device
+	if c.state != nil {
+		historyDevice = c.state.HistoryDevice
+	}
+	waDevice := c.device
+	c.e2eeMu.Unlock()
+	if historyDevice == nil || historyDevice.ID == "" || historyDevice.BackupID == "" || waDevice == nil || waDevice.IdentityKey == nil {
+		return
+	}
+	historyClient := c.mx.GetSecureHistoryClient()
+	if historyClient == nil || historyClient.AppID == "" {
+		return
+	}
+	sentMsg, err := buildMinosSentMessage(historyDevice.BackupID, c.me.FBID, waDevice.IdentityKey, chat, messageID, message, metadata)
+	if err != nil {
+		c.log.Warn().Err(err).Msg("Failed to prepare sent message for encrypted history backup")
+		return
+	}
+	uploadCtx := context.WithoutCancel(ctx)
+	go func() {
+		uploadCtx, cancel := context.WithTimeout(uploadCtx, historyUploadTimeout)
+		defer cancel()
+		if err := historyClient.UploadSentMessage(uploadCtx, sentMsg); err != nil {
+			c.log.Warn().Err(err).Msg("Failed to upload sent message to encrypted history backup")
+		} else {
+			c.log.Debug().Msg("Uploaded sent message to encrypted history backup")
+		}
+	}()
 }

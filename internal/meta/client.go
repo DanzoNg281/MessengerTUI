@@ -22,6 +22,7 @@ import (
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	waTypes "go.mau.fi/whatsmeow/types"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
@@ -61,6 +62,7 @@ type Client struct {
 	encryptedOf    map[int64]int64 // Messenger thread key -> encrypted chat ID
 	initialUpserts map[int64]*table.UpsertMessages
 	collectors     map[int64]chan *table.UpsertMessages
+	unreadE2EE     map[int64][]pendingReceipt
 
 	plainReady *exsync.Event
 
@@ -70,6 +72,10 @@ type Client struct {
 	device    *store.Device
 	state     *State
 	e2eeReady *exsync.Event
+
+	// Optional transport hooks used by unit tests (nil in production).
+	markReadPlain func(ctx context.Context, threadID, watermarkMs, syncGroup int64) error
+	markReadE2EE  func(ctx context.Context, ids []string, ts time.Time, chat, sender waTypes.JID) error
 }
 
 // Open loads the Messenger inbox with the saved session. It fetches the
@@ -100,6 +106,7 @@ func Open(ctx context.Context, sess *session.Session, paths session.Paths, opts 
 		encryptedOf:    map[int64]int64{},
 		initialUpserts: map[int64]*table.UpsertMessages{},
 		collectors:     map[int64]chan *table.UpsertMessages{},
+		unreadE2EE:     map[int64][]pendingReceipt{},
 		plainReady:     exsync.NewEvent(),
 		e2eeReady:      exsync.NewEvent(),
 	}
@@ -249,21 +256,67 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	}
 	// Encrypted chats are described by "hybrid" rows: the thread metadata
 	// uses a Messenger thread key, which maps to the encrypted chat's ID.
+	chatsChanged := false
+	serverCountSet := map[int64]bool{}
 	for _, h := range tbl.LSVerifyHybridThreadExists {
 		c.linkOpenThreadLocked(h.ThreadKey, h.ThreadJID)
+		key := h.ThreadJID
+		if key == 0 {
+			key = c.chatKeyLocked(h.ThreadKey)
+		}
+		tt := h.ThreadType
+		if tt == 0 {
+			if h.IsGroupThread {
+				tt = table.ENCRYPTED_OVER_WA_GROUP
+			} else {
+				tt = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+			}
+		}
+		c.upsertChatLocked(threadUpdate{
+			key:        key,
+			threadType: tt,
+			lastActMs:  h.LastActivityTimestampMS,
+			readMs:     h.LastReadWatermarkTimestampMS,
+		})
+		chatsChanged = true
 	}
 	for _, h := range tbl.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
 		c.linkOpenThreadLocked(h.ThreadKey, h.ThreadJID)
 	}
 	for _, t := range tbl.LSDeleteThenInsertThread {
-		c.upsertChatLocked(c.chatKeyLocked(t.ThreadKey), t.ThreadType, t.ThreadName, t.Snippet, t.LastActivityTimestampMs, t.LastReadWatermarkTimestampMs)
+		key := c.chatKeyLocked(t.ThreadKey)
+		c.upsertChatLocked(threadUpdate{
+			key:            key,
+			threadType:     t.ThreadType,
+			name:           t.ThreadName,
+			snippet:        t.Snippet,
+			lastActMs:      t.LastActivityTimestampMs,
+			readMs:         t.LastReadWatermarkTimestampMs,
+			hasUnreadCount: true,
+			unreadCount:    int(t.UnreadMessageCount),
+			authoritative:  true,
+		})
+		if t.UnreadMessageCount > 0 {
+			serverCountSet[key] = true
+		}
+		chatsChanged = true
 	}
 	for _, t := range tbl.LSUpdateOrInsertThread {
-		c.upsertChatLocked(c.chatKeyLocked(t.ThreadKey), t.ThreadType, t.ThreadName, t.Snippet, t.LastActivityTimestampMs, t.LastReadWatermarkTimestampMs)
+		c.upsertChatLocked(threadUpdate{
+			key:           c.chatKeyLocked(t.ThreadKey),
+			threadType:    t.ThreadType,
+			name:          t.ThreadName,
+			snippet:       t.Snippet,
+			lastActMs:     t.LastActivityTimestampMs,
+			readMs:        t.LastReadWatermarkTimestampMs,
+			authoritative: true,
+		})
+		chatsChanged = true
 	}
 	for _, s := range tbl.LSUpdateThreadSnippet {
 		if ch := c.chats[c.chatKeyLocked(s.ThreadKey)]; ch != nil {
 			ch.Snippet = s.Snippet
+			chatsChanged = true
 		}
 	}
 	for _, p := range tbl.LSAddParticipantIdToGroupThread {
@@ -273,8 +326,41 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 		}
 	}
 
+	var reads []ReadEvent
+	for _, r := range tbl.LSMarkThreadRead {
+		if evt, ok := c.applyReadWatermarkLocked(c.chatKeyLocked(r.ThreadKey), r.LastReadWatermarkTimestampMs); ok && !initial {
+			reads = append(reads, evt)
+			chatsChanged = true
+		}
+	}
+	for _, r := range tbl.LSMarkThreadReadV2 {
+		if evt, ok := c.applyReadWatermarkLocked(c.chatKeyLocked(r.ThreadKey), r.LastReadWatermarkTimestampMs); ok && !initial {
+			reads = append(reads, evt)
+			chatsChanged = true
+		}
+	}
+	for _, r := range tbl.LSUpdateReadReceipt {
+		if r.ContactId == c.me.FBID {
+			if evt, ok := c.applyReadWatermarkLocked(c.chatKeyLocked(r.ThreadKey), r.ReadWatermarkTimestampMs); ok && !initial {
+				reads = append(reads, evt)
+				chatsChanged = true
+			}
+		}
+	}
+
 	var deliver []func()
 	for key, um := range upserts {
+		if ch := c.chats[c.chatKeyLocked(key)]; ch != nil && ch.Unread && ch.UnreadCount == 0 && um != nil && len(um.Messages) > 0 {
+			n := 0
+			for _, wm := range um.Messages {
+				if wm.SenderId != c.me.FBID && wm.TimestampMs > ch.lastReadMs {
+					n++
+				}
+			}
+			if n > 0 {
+				ch.UnreadCount = n
+			}
+		}
 		if initial {
 			c.initialUpserts[key] = um
 		} else if ch, ok := c.collectors[key]; ok {
@@ -299,10 +385,27 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	if !initial {
 		for _, wm := range inserts {
 			m := c.plainMessageLocked(wm)
-			if ch := c.chats[m.ChatID]; ch != nil && m.Time.After(ch.LastActivity) {
-				ch.LastActivity = m.Time
-				ch.Snippet = m.Text
-				ch.Unread = !m.FromMe
+			if ch := c.chats[m.ChatID]; ch != nil {
+				tsMs := m.Time.UnixMilli()
+				if !m.Time.Before(ch.LastActivity) {
+					ch.LastActivity = m.Time
+					if tsMs > ch.lastActMs {
+						ch.lastActMs = tsMs
+					}
+					ch.Snippet = m.Text
+				}
+				if m.FromMe {
+					if tsMs > ch.lastReadMs {
+						ch.lastReadMs = tsMs
+					}
+					ch.Unread = false
+					ch.UnreadCount = 0
+				} else if tsMs > ch.lastReadMs {
+					ch.Unread = true
+					if !serverCountSet[m.ChatID] {
+						ch.UnreadCount++
+					}
+				}
 			}
 			live = append(live, m)
 		}
@@ -318,31 +421,78 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	for _, t := range typing {
 		c.emit(t)
 	}
+	for _, r := range reads {
+		c.emit(r)
+	}
+	if !initial && chatsChanged && len(live) == 0 && len(reads) == 0 {
+		c.emit(ChatsEvent{})
+	}
 }
 
-func (c *Client) upsertChatLocked(key int64, tt table.ThreadType, name, snippet string, lastActMs, readMs int64) {
-	if key == 0 {
+type threadUpdate struct {
+	key            int64
+	threadType     table.ThreadType
+	name           string
+	snippet        string
+	lastActMs      int64
+	readMs         int64
+	hasUnreadCount bool
+	unreadCount    int
+	authoritative  bool
+}
+
+func (c *Client) upsertChatLocked(u threadUpdate) {
+	if u.key == 0 {
 		return
 	}
-	ch := c.chats[key]
+	ch := c.chats[u.key]
 	if ch == nil {
-		ch = &Chat{ID: key}
-		c.chats[key] = ch
+		ch = &Chat{ID: u.key}
+		c.chats[u.key] = ch
 	}
-	if tt != 0 {
-		ch.threadType = tt
+	if u.threadType != 0 {
+		ch.threadType = u.threadType
 	}
 	ch.Group = !ch.threadType.IsOneToOne()
 	ch.Encrypted = ch.threadType.IsWhatsApp()
-	if name != "" {
-		ch.Name = name
+	if u.name != "" {
+		ch.Name = u.name
 	}
-	if snippet != "" {
-		ch.Snippet = snippet
+	if u.snippet != "" {
+		ch.Snippet = u.snippet
 	}
-	if lastActMs > 0 {
-		ch.LastActivity = time.UnixMilli(lastActMs)
-		ch.Unread = readMs < lastActMs
+	if u.authoritative {
+		if u.lastActMs > 0 && u.lastActMs >= ch.lastActMs {
+			ch.lastActMs = u.lastActMs
+			ch.LastActivity = time.UnixMilli(u.lastActMs)
+			if u.readMs > 0 {
+				ch.lastReadMs = u.readMs
+			}
+		} else if u.readMs > ch.lastReadMs {
+			ch.lastReadMs = u.readMs
+		}
+	} else {
+		if u.lastActMs > ch.lastActMs {
+			ch.lastActMs = u.lastActMs
+			ch.LastActivity = time.UnixMilli(u.lastActMs)
+		}
+		if u.readMs > ch.lastReadMs {
+			ch.lastReadMs = u.readMs
+		}
+	}
+	if u.hasUnreadCount && u.unreadCount > 0 {
+		ch.Unread = true
+		ch.UnreadCount = u.unreadCount
+		return
+	}
+	if ch.lastActMs > 0 {
+		if ch.lastReadMs < ch.lastActMs {
+			ch.Unread = true
+		} else {
+			ch.Unread = false
+			ch.UnreadCount = 0
+			delete(c.unreadE2EE, u.key)
+		}
 	}
 }
 
@@ -352,12 +502,53 @@ func (c *Client) linkOpenThreadLocked(openKey, encryptedKey int64) {
 	}
 	c.openThreadOf[encryptedKey] = openKey
 	c.encryptedOf[openKey] = encryptedKey
+	if ps := c.participants[openKey]; len(ps) > 0 {
+		for _, p := range ps {
+			if !slices.Contains(c.participants[encryptedKey], p) {
+				c.participants[encryptedKey] = append(c.participants[encryptedKey], p)
+			}
+		}
+		delete(c.participants, openKey)
+	}
 	// Fold anything already recorded under the Messenger key into the chat.
 	if old := c.chats[openKey]; old != nil {
 		delete(c.chats, openKey)
-		if c.chats[encryptedKey] == nil {
+		dst := c.chats[encryptedKey]
+		if dst == nil {
 			old.ID = encryptedKey
 			c.chats[encryptedKey] = old
+			return
+		}
+		if dst.Name == "" && old.Name != "" {
+			dst.Name = old.Name
+		}
+		if dst.threadType == 0 && old.threadType != 0 {
+			dst.threadType = old.threadType
+			dst.Group = !dst.threadType.IsOneToOne()
+			dst.Encrypted = dst.threadType.IsWhatsApp()
+		}
+		if old.lastActMs > dst.lastActMs {
+			dst.lastActMs = old.lastActMs
+			dst.LastActivity = old.LastActivity
+			if old.Snippet != "" {
+				dst.Snippet = old.Snippet
+			}
+		} else if dst.Snippet == "" && old.Snippet != "" {
+			dst.Snippet = old.Snippet
+		}
+		if old.lastReadMs > dst.lastReadMs {
+			dst.lastReadMs = old.lastReadMs
+		}
+		if dst.lastActMs > 0 && dst.lastReadMs >= dst.lastActMs {
+			dst.Unread = false
+			dst.UnreadCount = 0
+		} else {
+			if old.UnreadCount > dst.UnreadCount {
+				dst.UnreadCount = old.UnreadCount
+			}
+			if dst.UnreadCount > 0 || (dst.lastActMs > 0 && dst.lastReadMs < dst.lastActMs) {
+				dst.Unread = true
+			}
 		}
 	}
 }
