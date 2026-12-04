@@ -876,3 +876,156 @@ func TestGifSearchPopupKittyAndSixelPlacements(t *testing.T) {
 		})
 	}
 }
+
+func TestPopupPreviewOverHelpManualAndRecorder(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv(giphy.EnvAPIKey, "")
+
+	now := ts("2026-12-04 12:00")
+	m := testModel(100, 30, termimg.ModeKitty)
+	m.gfx.nowFn = func() time.Time { return now }
+	m.openID = m.chats[0].ID
+
+	// 1. Open ? shortcuts sheet, then open GIPHY search via Ctrl+Space -> g.
+	m.showHelp = true
+	res, _ := m.Update(tea.KeyPressMsg{Code: ' ', Mod: tea.ModCtrl})
+	m = res.(Model)
+	if m.pal == nil {
+		t.Fatal("Ctrl+Space should open command palette over showHelp")
+	}
+	res, _ = m.Update(tea.KeyPressMsg{Code: 'g', Text: "g"})
+	m = res.(Model)
+	if m.pal != nil || m.gif == nil || !m.showHelp {
+		t.Fatalf("Ctrl+Space g should open gifSearch over showHelp: pal=%v gif=%v showHelp=%v", m.pal, m.gif, m.showHelp)
+	}
+
+	g0 := giphy.GIF{
+		ID:             "ov-0",
+		Title:          "Over Help GIF",
+		AnimPreviewURL: "https://media1.giphy.com/media/ov-0/200w.gif",
+		Width:          200,
+		Height:         150,
+	}
+	g1 := giphy.GIF{ID: "ov-1", Title: "Second"}
+	m.gif.loading = false
+	m.gif.missingKey = false
+	m.gif.items = []giphy.GIF{g0, g1}
+
+	frames := testAnimFrames(200, 150, 100*time.Millisecond)
+	animEntry := newMediaEntry()
+	animEntry.state = mediaReady
+	animEntry.img = frames[0].Image
+	animEntry.frames = frames
+	animEntry.kittyIDs = make([]uint32, len(frames))
+	res, _ = m.Update(gifAnimPreviewMsg{seq: m.gif.previewSeq, key: gifAnimPreviewKey(g0), e: animEntry})
+	m = res.(Model)
+
+	places := m.placements(m.visibleMedia())
+	if len(places) != 1 || places[0].key != gifAnimPreviewKey(g0) {
+		t.Fatalf("expected active popup placement over showHelp, got %+v", places)
+	}
+	if !m.gfx.animScheduled {
+		t.Fatal("animated GIF preview over showHelp must schedule animation timer")
+	}
+	raw0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+	if !strings.Contains(raw0, termimg.KittyPlace(animEntry.kittyIDs[0], 1, places[0].row, places[0].col, places[0].cols, places[0].rows)) {
+		t.Fatalf("missing KittyPlace over showHelp: %q", raw0)
+	}
+
+	// Opening palette over gifSearch hides placements and blocks click-through to gifSearch.
+	res, _ = m.Update(tea.KeyPressMsg{Code: ' ', Mod: tea.ModCtrl})
+	m = res.(Model)
+	if len(m.placements(m.visibleMedia())) != 0 {
+		t.Fatal("command palette over gifSearch must hide popup placements")
+	}
+	px, py, _, _, _, _, _, _ := m.gifBoxGeometry()
+	res, _ = m.Update(tea.MouseClickMsg{X: px + 3, Y: py + 4, Button: tea.MouseLeft})
+	m = res.(Model)
+	if m.gif.sel != 0 {
+		t.Fatalf("click leaked through palette to gifSearch underneath: sel=%d", m.gif.sel)
+	}
+	// Close palette -> restores gifSearch placement.
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = res.(Model)
+	if m.pal != nil || len(m.placements(m.visibleMedia())) != 1 {
+		t.Fatal("closing palette should restore gifSearch placement")
+	}
+
+	// Esc closes gifSearch, clears Kitty placement, and returns cleanly to showHelp.
+	_ = m.syncGraphics(m.gfx.seq)
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = res.(Model)
+	if m.gif != nil || !m.showHelp || len(m.placements(m.visibleMedia())) != 0 || m.gfx.animScheduled {
+		t.Fatalf("Esc should close gifSearch and return cleanly to showHelp: gif=%v showHelp=%v", m.gif, m.showHelp)
+	}
+	clearHelp := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+	if !strings.Contains(clearHelp, termimg.KittyClear) || strings.Contains(clearHelp, "a=p,") {
+		t.Fatalf("expected pure KittyClear returning to showHelp, got %q", clearHelp)
+	}
+
+	// 2. Open photo picker via Ctrl+Space -> a while showManual and vrec are active.
+	m.showHelp = false
+	m.showManual = true
+	m.vrec = &voiceRec{state: recReview, chat: m.chats[0], dur: 2 * time.Second}
+	dir := t.TempDir()
+	photoPath := filepath.Join(dir, "pic.png")
+	if err := os.WriteFile(photoPath, tinyPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secondPath := filepath.Join(dir, "pic2.png")
+	if err := os.WriteFile(secondPath, tinyPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m.lastDir[pickPhoto] = dir
+
+	res, _ = m.Update(tea.KeyPressMsg{Code: ' ', Mod: tea.ModCtrl})
+	m = res.(Model)
+	res, openCmd := m.Update(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	m = res.(Model)
+	for _, msg := range collectImmediateMsgs(openCmd) {
+		if pm, ok := msg.(previewMsg); ok {
+			res, _ = m.Update(pm)
+			m = res.(Model)
+		}
+	}
+	pPlaces := m.placements(m.visibleMedia())
+	if len(pPlaces) != 1 || pPlaces[0].key != photoPath {
+		t.Fatalf("expected picker placement over showManual + vrec, got %+v", pPlaces)
+	}
+
+	// Wheel scrolls picker even with vrec/showManual underneath, and paste goes into picker.
+	res, _ = m.Update(tea.MouseWheelMsg{X: 10, Y: 10, Button: tea.MouseWheelDown})
+	m = res.(Model)
+	if m.picker.sel == 0 {
+		t.Fatal("wheel down should scroll picker even when vrec is underneath")
+	}
+	res, _ = m.Update(tea.PasteMsg{Content: "pic.png"})
+	m = res.(Model)
+	if m.picker.filter != "pic.png" {
+		t.Fatalf("paste should filter picker even when vrec/showManual are underneath, got %q", m.picker.filter)
+	}
+
+	// Fatal error suppresses popup rendering and placements cleanly.
+	mFatal := m
+	mFatal.fatal = "session expired"
+	if pop, _, _ := mFatal.popup(); pop != nil {
+		t.Fatal("popup() must return nil when fatal error is active")
+	}
+	if len(mFatal.placements(mFatal.visibleMedia())) != 0 {
+		t.Fatal("placements() must return nil when fatal error is active")
+	}
+
+	// Esc clears filter, second Esc closes picker, emits KittyClear, and returns cleanly to vrec/showManual.
+	_ = m.syncGraphics(m.gfx.seq)
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = res.(Model)
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = res.(Model)
+	if m.picker != nil || m.vrec == nil || !m.showManual || len(m.placements(m.visibleMedia())) != 0 {
+		t.Fatalf("closing picker should return to vrec/showManual with zero placements: picker=%v vrec=%v", m.picker, m.vrec)
+	}
+	clearRec := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+	if !strings.Contains(clearRec, termimg.KittyClear) || strings.Contains(clearRec, "a=p,") {
+		t.Fatalf("expected pure KittyClear returning to vrec, got %q", clearRec)
+	}
+}

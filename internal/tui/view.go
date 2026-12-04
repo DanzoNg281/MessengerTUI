@@ -835,6 +835,9 @@ func (m Model) overlayOpen() bool {
 
 // popup returns a floating box to draw over the screen, if any.
 func (m Model) popup() ([]string, int, int) {
+	if m.fatal != "" {
+		return nil, 0, 0
+	}
 	switch {
 	case m.pal != nil:
 		return m.renderPalette()

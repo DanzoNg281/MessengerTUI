@@ -580,7 +580,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleClick(msg)
 
 	case tea.PasteMsg:
-		if m.fatal != "" || m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
+		if m.fatal != "" {
 			return m, nil
 		}
 		if m.pal != nil {
@@ -613,6 +613,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if m.gif != nil {
 			return m.handleGifPaste(msg)
+		}
+		if m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
+			return m, nil
 		}
 		if m.focus == focusCompose {
 			var cmd tea.Cmd
@@ -1275,7 +1278,7 @@ func (m Model) maxDocTop() int {
 
 // handleWheel scrolls whichever pane or overlay is active.
 func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	if m.fatal != "" || m.vrec != nil || m.viewer != "" || m.video != nil {
+	if m.fatal != "" {
 		return m, nil
 	}
 	const step = 3
@@ -1315,6 +1318,9 @@ func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.gifMove(step)
 	}
+	if m.vrec != nil || m.viewer != "" || m.video != nil {
+		return m, nil
+	}
 	if m.showHelp || m.showManual {
 		if up {
 			m.docTop = max(m.docTop-step, 0)
@@ -1347,6 +1353,9 @@ func (m *Model) exitFilter() {
 // handleClick handles left mouse clicks on sidebar items, attachments, attach bar actions, and panes.
 func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if msg.Button != tea.MouseLeft || m.fatal != "" {
+		return m, nil
+	}
+	if m.pal != nil || m.picker != nil {
 		return m, nil
 	}
 	if m.gif != nil {

@@ -731,7 +731,7 @@ func (m Model) renderPopupPreview(pp popupPreview) []string {
 }
 
 func (m Model) activePopupPreview() (popupPreview, bool) {
-	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil || m.vrec != nil || m.video != nil || m.showHelp || m.showManual {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil {
 		return popupPreview{}, false
 	}
 	switch {
@@ -746,13 +746,16 @@ func (m Model) activePopupPreview() (popupPreview, bool) {
 // activeAnimatedEntries returns the deduplicated set of multi-frame GIF entries
 // currently visible on screen (in chat, full-size viewer, GIPHY search, or file picker).
 func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
-	if m.width < 60 || m.height < 16 || m.fatal != "" || m.showHelp || m.showManual || m.pal != nil || m.vrec != nil || m.video != nil {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil {
 		return nil
 	}
 	if m.picker != nil || m.gif != nil {
 		if pp, ok := m.activePopupPreview(); ok && pp.entry.animated() {
 			return []*mediaEntry{pp.entry}
 		}
+		return nil
+	}
+	if m.vrec != nil || m.showHelp || m.showManual || m.video != nil {
 		return nil
 	}
 	if m.viewer != "" {
@@ -912,7 +915,7 @@ func (m Model) placements(vis []visibleSpan) []placement {
 	if m.gfx == nil || (m.gfx.caps.Mode != termimg.ModeKitty && m.gfx.caps.Mode != termimg.ModeSixel) {
 		return nil
 	}
-	if m.width < 60 || m.height < 16 || m.pal != nil || m.vrec != nil || m.video != nil || m.showHelp || m.showManual || m.fatal != "" {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil {
 		return nil
 	}
 	if m.picker != nil || m.gif != nil {
@@ -926,6 +929,9 @@ func (m Model) placements(vis []visibleSpan) []placement {
 				rows:  pp.rows,
 			}}
 		}
+		return nil
+	}
+	if m.vrec != nil || m.showHelp || m.showManual || m.video != nil {
 		return nil
 	}
 	if m.viewer != "" {
