@@ -385,31 +385,111 @@ func TestAPIErrorsAndRateLimits(t *testing.T) {
 	}
 }
 
-func TestAPIKeyRedactedInTransportError(t *testing.T) {
+func TestAPIKeyRedactedInTransportAndMalformedURLErrors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
 	closedURL := srv.URL
 	srv.Close()
 
-	const secret = "super-secret-giphy-key-98765"
-	c := New(secret)
-	c.BaseURL = closedURL
+	const secret = "super+secret/giphy=key-98765"
+	escapedSecret := "super%2Bsecret%2Fgiphy%3Dkey-98765"
 
-	_, err := c.Search(context.Background(), "dogs", 5, 0)
-	if err == nil {
-		t.Fatal("expected transport error, got nil")
+	for _, tc := range []struct {
+		name    string
+		baseURL string
+	}{
+		{name: "closed server transport error", baseURL: closedURL},
+		{name: "malformed IPv6 BaseURL", baseURL: "http://[::1"},
+		{name: "control char BaseURL", baseURL: "http://example.com/\x7f"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(secret)
+			c.BaseURL = tc.baseURL
+
+			_, err := c.Search(context.Background(), "dogs", 5, 0)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			msg := err.Error()
+			if strings.Contains(msg, secret) || strings.Contains(msg, escapedSecret) {
+				t.Fatalf("error leaked API key: %q", msg)
+			}
+			if !strings.Contains(msg, "REDACTED") {
+				t.Fatalf("expected REDACTED marker in sanitized error, got: %q", msg)
+			}
+		})
 	}
-	if strings.Contains(err.Error(), secret) {
-		t.Fatalf("transport error leaked API key: %v", err)
+
+	// Non-url.Error fallback preserves errors.Is while scrubbing raw and escaped keys.
+	wrapped := errors.Join(ErrTooLarge, errors.New("failed fetching ?api_key="+escapedSecret+" raw="+secret))
+	scrubbed := sanitizeErr(wrapped, secret)
+	if !errors.Is(scrubbed, ErrTooLarge) {
+		t.Fatalf("expected errors.Is(scrubbed, ErrTooLarge) == true")
 	}
-	if !strings.Contains(err.Error(), "REDACTED") {
-		t.Fatalf("expected REDACTED marker in sanitized URL error, got: %v", err)
+	if strings.Contains(scrubbed.Error(), secret) || strings.Contains(scrubbed.Error(), escapedSecret) {
+		t.Fatalf("fallback sanitizeErr leaked API key: %q", scrubbed.Error())
+	}
+}
+
+func TestPickSendSkipsOversizedRendition(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{
+			"data": [
+				{
+					"id": "huge1",
+					"title": "Huge GIF",
+					"images": {
+						"original": {
+							"url": "https://media1.giphy.com/media/huge1/giphy.gif",
+							"width": "800",
+							"height": "600",
+							"size": "25000000"
+						},
+						"downsized_large": {
+							"url": "https://media1.giphy.com/media/huge1/giphy-large.gif",
+							"width": "600",
+							"height": "450",
+							"size": "18000000"
+						},
+						"fixed_width": {
+							"url": "https://media1.giphy.com/media/huge1/200w.gif",
+							"width": "200",
+							"height": "150",
+							"size": "1000000"
+						}
+					}
+				}
+			],
+			"pagination": {"total_count": 1, "count": 1, "offset": 0},
+			"meta": {"status": 200, "msg": "OK"}
+		}`))
+	}))
+	defer srv.Close()
+
+	c := New("k")
+	c.BaseURL = srv.URL
+	res, err := c.Search(context.Background(), "huge", 5, 0)
+	if err != nil {
+		t.Fatalf("Search error: %v", err)
+	}
+	if len(res.GIFs) != 1 {
+		t.Fatalf("len(GIFs) = %d, want 1", len(res.GIFs))
+	}
+	if got := res.GIFs[0].SendURL; got != "https://media1.giphy.com/media/huge1/200w.gif" {
+		t.Fatalf("SendURL = %q, want fixed_width URL because downsized_large exceeds DefaultMaxGIFBytes", got)
 	}
 }
 
 func TestResolveOEmbedKeylessAndIsPageURL(t *testing.T) {
+	var hits atomic.Int32
+	var badResponse atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
 		if r.URL.Query().Get("api_key") != "" {
 			t.Errorf("unexpected api_key on oEmbed call")
+		}
+		if badResponse.Load() {
+			_, _ = w.Write([]byte(`{"title":"Bad","url":"file:///etc/passwd","width":10,"height":10}`))
+			return
 		}
 		if r.URL.Query().Get("url") != "https://giphy.com/gifs/cat-cute-JIX9t2j0ZTN9S" {
 			t.Errorf("url param = %q", r.URL.Query().Get("url"))
@@ -436,6 +516,21 @@ func TestResolveOEmbedKeylessAndIsPageURL(t *testing.T) {
 	}
 	if g.SendURL != "https://media1.giphy.com/media/JIX9t2j0ZTN9S/giphy.gif" || g.Width != 480 || g.Height != 480 {
 		t.Errorf("unexpected media: %+v", g)
+	}
+
+	// Non-GIPHY URLs are rejected locally without contacting the oEmbed server.
+	before := hits.Load()
+	if _, err := c.ResolveOEmbed(context.Background(), "https://example.com/private/page"); err == nil {
+		t.Fatal("expected error for non-GIPHY URL")
+	}
+	if hits.Load() != before {
+		t.Fatalf("expected 0 extra HTTP hits for non-GIPHY URL, got %d", hits.Load()-before)
+	}
+
+	// Non-http(s) media URL returned by oEmbed is rejected.
+	badResponse.Store(true)
+	if _, err := c.ResolveOEmbed(context.Background(), "https://giphy.com/gifs/cat-cute-JIX9t2j0ZTN9S"); err == nil {
+		t.Fatal("expected error for file:// media URL from oEmbed")
 	}
 
 	pageCases := map[string]bool{

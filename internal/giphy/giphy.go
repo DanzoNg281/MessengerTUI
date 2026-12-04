@@ -316,22 +316,26 @@ func clampPage(limit, offset int) (int, int) {
 }
 
 func (c *Client) fetchList(ctx context.Context, endpoint string) (SearchResult, error) {
+	apiKey := ""
+	if c != nil {
+		apiKey = strings.TrimSpace(c.APIKey)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return SearchResult{}, sanitizeErr(err)
+		return SearchResult{}, sanitizeErr(err, apiKey)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent())
 
 	resp, err := c.apiHTTP().Do(req)
 	if err != nil {
-		return SearchResult{}, sanitizeErr(err)
+		return SearchResult{}, sanitizeErr(err, apiKey)
 	}
 	defer resp.Body.Close()
 
 	body, err := readBounded(resp.Body, maxAPIResponseBytes)
 	if err != nil {
-		return SearchResult{}, err
+		return SearchResult{}, sanitizeErr(err, apiKey)
 	}
 
 	var raw listResponse
@@ -380,6 +384,9 @@ func (c *Client) ResolveOEmbed(ctx context.Context, pageURL string) (GIF, error)
 	if err := validateHTTPURL(u); err != nil {
 		return GIF{}, err
 	}
+	if !IsPageURL(u) {
+		return GIF{}, fmt.Errorf("not a GIPHY page URL: %s", u)
+	}
 	endpoint := c.oEmbedURL() + "?url=" + url.QueryEscape(u)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
@@ -414,6 +421,9 @@ func (c *Client) ResolveOEmbed(ctx context.Context, pageURL string) (GIF, error)
 	mediaURL := strings.TrimSpace(oe.URL)
 	if mediaURL == "" {
 		return GIF{}, errors.New("GIPHY oEmbed response did not include a media URL")
+	}
+	if err := validateHTTPURL(mediaURL); err != nil {
+		return GIF{}, fmt.Errorf("GIPHY oEmbed returned invalid media URL: %w", err)
 	}
 
 	return GIF{
@@ -707,11 +717,22 @@ func pickFirst(images map[string]rendition, names []string) (string, int, int, i
 }
 
 // pickSend prefers the original GIF when its reported size is reasonable for
-// Messenger (<= 5 MiB), and otherwise chooses the best downsized/fixed GIF.
+// Messenger (<= 5 MiB). Otherwise it prefers the first rendition in sendOrder
+// that fits within DefaultMaxGIFBytes, falling back to any available rendition.
 func pickSend(images map[string]rendition) (string, int, int, int64) {
 	if orig, ok := images["original"]; ok {
 		u, w, h, sz := orig.parsed()
 		if u != "" && sz > 0 && sz <= maxPreferredSendBytes {
+			return u, w, h, sz
+		}
+	}
+	for _, name := range sendOrder {
+		r, ok := images[name]
+		if !ok {
+			continue
+		}
+		u, w, h, sz := r.parsed()
+		if u != "" && (sz == 0 || sz <= DefaultMaxGIFBytes) {
 			return u, w, h, sz
 		}
 	}
@@ -786,19 +807,53 @@ func parseRetryAfter(v string) time.Duration {
 	return 0
 }
 
-func sanitizeErr(err error) error {
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+func scrubKey(s, apiKey string) string {
+	if apiKey == "" || s == "" {
+		return s
+	}
+	escaped := url.QueryEscape(apiKey)
+	if escaped != "" && escaped != apiKey {
+		s = strings.ReplaceAll(s, escaped, "REDACTED")
+	}
+	return strings.ReplaceAll(s, apiKey, "REDACTED")
+}
+
+func sanitizeErr(err error, apiKey string) error {
 	if err == nil {
 		return nil
 	}
 	var ue *url.Error
-	if errors.As(err, &ue) && ue.URL != "" {
-		if u, parseErr := url.Parse(ue.URL); parseErr == nil {
-			q := u.Query()
-			if q.Has("api_key") {
-				q.Set("api_key", "REDACTED")
-				u.RawQuery = q.Encode()
-				return &url.Error{Op: ue.Op, URL: u.String(), Err: ue.Err}
+	if errors.As(err, &ue) {
+		scrubbedURL := ue.URL
+		if scrubbedURL != "" {
+			if u, parseErr := url.Parse(scrubbedURL); parseErr == nil {
+				q := u.Query()
+				if q.Has("api_key") {
+					q.Set("api_key", "REDACTED")
+					u.RawQuery = q.Encode()
+					scrubbedURL = u.String()
+				}
 			}
+			scrubbedURL = scrubKey(scrubbedURL, apiKey)
+		}
+		inner := sanitizeErr(ue.Err, apiKey)
+		if scrubbedURL != ue.URL || inner != ue.Err {
+			return &url.Error{Op: ue.Op, URL: scrubbedURL, Err: inner}
+		}
+	}
+	if apiKey != "" {
+		orig := err.Error()
+		scrubbed := scrubKey(orig, apiKey)
+		if scrubbed != orig {
+			return &redactedError{msg: scrubbed, err: err}
 		}
 	}
 	return err
