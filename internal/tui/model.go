@@ -34,8 +34,7 @@ const (
 )
 
 const (
-	composeHeight = 3
-	historyPage   = 30
+	historyPage = 30
 )
 
 type connState int
@@ -101,13 +100,20 @@ type Model struct {
 	fatal       string
 	loadingMore bool
 
-	gfx       *gfx
-	selAtt    string // key of the selected attachment
-	viewer    string // key of the photo shown full size
-	player    *playback
-	rec       *recording
-	attaching bool
-	attach    textinput.Model
+	gfx        *gfx
+	selAtt     string // key of the selected attachment
+	viewer     string // key of the photo shown full size
+	player     *playback
+	pal        *palette
+	picker     *picker
+	vrec       *voiceRec
+	showManual bool
+	docTop     int
+	selMsg     string // key of the selected message
+	typing     map[int64]typingInfo
+	spin       int
+	lastDir    map[pickKind]string
+	cfgPath    string
 }
 
 // --- messages produced by commands ---
@@ -126,10 +132,11 @@ type historyMsg struct {
 	err    error
 }
 type sentMsg struct {
-	chat meta.Chat
-	msg  meta.Message
-	text string
-	err  error
+	chat  meta.Chat
+	msg   meta.Message
+	text  string
+	err   error
+	voice bool
 }
 type moreChatsMsg struct {
 	more bool
@@ -138,10 +145,6 @@ type moreChatsMsg struct {
 
 // New builds the initial model. cfgNote is shown once in the status bar.
 func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, opts meta.Options, caps termimg.Caps) Model {
-	ai := textinput.New()
-	ai.Prompt = "📎 "
-	ai.Placeholder = "path to a photo (Tab completes, Enter sends, Esc cancels)"
-
 	ti := textinput.New()
 	ti.Prompt = "/ "
 	ti.Placeholder = "filter chats"
@@ -149,25 +152,19 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 	ta := textarea.New()
 	ta.Prompt = ""
 	ta.ShowLineNumbers = false
-	ta.Placeholder = "Type a message. Enter sends, Alt+Enter adds a new line."
-	ta.SetHeight(composeHeight)
+	ta.Placeholder = "Aa  Type a message…"
+	ta.SetHeight(2)
 	ta.CharLimit = 0
 	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"))
-	styles := textarea.DefaultStyles(true)
-	styles.Focused.CursorLine = lipgloss.NewStyle()
-	styles.Focused.Base = lipgloss.NewStyle()
-	styles.Blurred.Base = lipgloss.NewStyle()
-	styles.Focused.Placeholder = lipgloss.NewStyle().Faint(true)
-	styles.Blurred.Placeholder = lipgloss.NewStyle().Faint(true)
-	ta.SetStyles(styles)
 	ta.Blur()
 
-	return Model{
+	st := stylesFor(ThemeByName(cfg.Theme))
+	m := Model{
 		ctx:       ctx,
 		paths:     paths,
 		opts:      opts,
 		cfg:       cfg,
-		st:        DefaultStyles(),
+		st:        st,
 		collapsed: map[string]bool{},
 		states:    map[int64]*chatState{},
 		unread:    map[int64]int{},
@@ -177,8 +174,24 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 		phase:     "Loading your inbox…",
 		notice:    cfgNote,
 		gfx:       newGfx(caps),
-		attach:    ai,
+		typing:    map[int64]typingInfo{},
+		lastDir:   map[pickKind]string{},
 	}
+	m.applyComposeStyles()
+	return m
+}
+
+// applyComposeStyles themes the compose box and filter input.
+func (m *Model) applyComposeStyles() {
+	styles := textarea.DefaultStyles(true)
+	styles.Focused.CursorLine = lipgloss.NewStyle()
+	styles.Focused.Base = lipgloss.NewStyle()
+	styles.Blurred.Base = lipgloss.NewStyle()
+	styles.Focused.Text = lipgloss.NewStyle()
+	styles.Blurred.Text = m.st.Dim
+	styles.Focused.Placeholder = m.st.Dim
+	styles.Blurred.Placeholder = m.st.Dim
+	m.compose.SetStyles(styles)
 }
 
 // Run starts the TUI and blocks until the user quits.
@@ -199,14 +212,18 @@ func Run(ctx context.Context, paths session.Paths, opts meta.Options) error {
 	defer cancel()
 	caps := termimg.Detect(os.Getenv("MESSENGER_TUI_IMAGES"))
 	m := New(ctx, paths, cfg, note, opts, caps)
+	m.cfgPath = cfgPath
 	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	if fm, ok := final.(Model); ok {
 		if fm.player != nil {
 			media.Stop(fm.player.cmd)
 		}
-		if fm.rec != nil {
-			media.Stop(fm.rec.cmd)
-			_ = os.Remove(fm.rec.path)
+		if fm.vrec != nil {
+			media.Stop(fm.vrec.cmd)
+			if fm.vrec.player != nil {
+				media.Stop(fm.vrec.player)
+			}
+			_ = os.Remove(fm.vrec.path)
 		}
 		if fm.client != nil {
 			fm.client.Close()
@@ -293,7 +310,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if _, isSync := msg.(gfxSyncMsg); isSync {
 		return nm, cmd
 	}
-	return nm, tea.Batch(cmd, nm.afterUpdate())
+	cmds := []tea.Cmd{cmd, nm.afterUpdate()}
+	if !nm.gfx.spinning && nm.busy() {
+		nm.gfx.spinning = true
+		cmds = append(cmds, spinTick())
+	}
+	return nm, tea.Batch(cmds...)
 }
 
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -323,8 +345,32 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case tickMsg:
-		if m.player != nil || m.rec != nil {
+		if m.player != nil {
 			return m, tick()
+		}
+		return m, nil
+	case spinMsg:
+		m.spin++
+		m.gfx.spinning = false
+		if m.vrec != nil && m.vrec.state == recRecording {
+			m.vrec.levels = append(m.vrec.levels, media.TailLevel(m.vrec.path))
+			if len(m.vrec.levels) > 400 {
+				m.vrec.levels = m.vrec.levels[len(m.vrec.levels)-400:]
+			}
+		}
+		if m.busy() {
+			m.gfx.spinning = true
+			return m, spinTick()
+		}
+		return m, nil
+	case previewMsg:
+		m.gfx.previews[msg.path] = msg.e
+		return m, nil
+	case clipMsg:
+		return m, nil
+	case recPlayDoneMsg:
+		if m.vrec != nil {
+			m.vrec.playing = false
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
@@ -386,6 +432,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case sentMsg:
 		m.sending--
+		if msg.voice && m.vrec != nil {
+			if msg.err != nil {
+				m.vrec.state = recReview
+			} else {
+				m.vrec = nil
+			}
+		}
 		if msg.err != nil {
 			m.errText = "Not sent: " + msg.err.Error()
 			if strings.TrimSpace(m.compose.Value()) == "" && msg.chat.ID == m.openID {
@@ -451,8 +504,15 @@ func (m *Model) handleEvent(evt meta.Event) {
 		} else if e.Connected && strings.HasPrefix(m.errText, e.Component+":") {
 			m.errText = ""
 		}
+	case meta.TypingEvent:
+		if e.Typing {
+			m.typing[e.ChatID] = typingInfo{name: e.Name, until: time.Now().Add(8 * time.Second)}
+		} else {
+			delete(m.typing, e.ChatID)
+		}
 	case meta.MessageEvent:
 		msg := e.Message
+		delete(m.typing, msg.ChatID)
 		if st, ok := m.states[msg.ChatID]; ok && st.loaded {
 			atBottom := st.offset == 0
 			st.msgs = mergeMessages(st.msgs, []meta.Message{msg})
@@ -649,14 +709,22 @@ func (m *Model) clampSidebar() {
 		m.sel = 0
 	}
 	h := m.sidebarRowsHeight()
-	if h <= 0 {
+	if h <= 0 || len(m.rows) == 0 {
+		m.sideTop = 0
 		return
 	}
 	if m.sel < m.sideTop {
 		m.sideTop = m.sel
 	}
-	if m.sel >= m.sideTop+h {
-		m.sideTop = m.sel - h + 1
+	for m.sideTop < m.sel {
+		used := 0
+		for i := m.sideTop; i <= m.sel; i++ {
+			used += rowLines(m.rows[i])
+		}
+		if used <= h {
+			break
+		}
+		m.sideTop++
 	}
 	if m.sideTop < 0 {
 		m.sideTop = 0
@@ -677,10 +745,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if k == "ctrl+c" {
 		return m, m.quit()
 	}
-	if m.showHelp {
-		m.showHelp = false
-		return m, nil
-	}
 	if m.fatal != "" {
 		if k == "q" || k == "esc" {
 			return m, m.quit()
@@ -688,48 +752,49 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Voice recording: Enter sends, Esc discards.
-	if m.rec != nil {
-		switch k {
-		case "enter", "ctrl+r":
-			return m, m.finishRecording(true)
-		case "esc":
-			return m, m.finishRecording(false)
+	// Leader key: Ctrl+Space (Konsole sends NUL, decoded as ctrl+space).
+	if k == "ctrl+space" || k == "ctrl+@" {
+		if m.pal != nil {
+			m.pal = nil
+			return m, nil
+		}
+		return m.openPalette()
+	}
+	if m.pal != nil {
+		c, closePal := m.pal.key(k)
+		if closePal {
+			m.pal = nil
+			m.gfx.sig = ""
+		}
+		if c != nil {
+			return m.runCommand(c.ID)
 		}
 		return m, nil
 	}
-
-	// Photo path prompt.
-	if m.attaching {
+	if m.picker != nil {
+		return m.handlePickerKey(k)
+	}
+	if m.vrec != nil {
+		return m.handleRecorderKey(k)
+	}
+	if m.showHelp || m.showManual {
 		switch k {
-		case "esc":
-			m.attaching = false
-			m.attach.SetValue("")
-			m.attach.Blur()
-			return m, m.setFocus(focusCompose)
-		case "enter":
-			path := m.attach.Value()
-			m.attaching = false
-			m.attach.SetValue("")
-			m.attach.Blur()
-			return m, tea.Batch(m.setFocus(focusCompose), m.sendImageCmd(path))
-		case "tab":
-			done, names := CompletePath(m.attach.Value())
-			m.attach.SetValue(done)
-			m.attach.CursorEnd()
-			if len(names) > 1 {
-				if len(names) > 8 {
-					names = append(names[:8], "…")
-				}
-				m.notice = strings.Join(names, "  ")
-			} else {
-				m.notice = ""
-			}
-			return m, nil
+		case "esc", "q", "?", "enter":
+			m.showHelp, m.showManual = false, false
+		case "j", "down":
+			m.docTop++
+		case "k", "up":
+			m.docTop = max(m.docTop-1, 0)
+		case "pgdown", "space", " ", "f":
+			m.docTop += m.bodyHeight() - 4
+		case "pgup", "b":
+			m.docTop = max(m.docTop-(m.bodyHeight()-4), 0)
+		case "g", "home":
+			m.docTop = 0
+		case "m":
+			m.showHelp, m.showManual, m.docTop = false, true, 0
 		}
-		var cmd tea.Cmd
-		m.attach, cmd = m.attach.Update(msg)
-		return m, cmd
+		return m, nil
 	}
 
 	// Full-size photo viewer.
@@ -749,16 +814,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch k {
 	case "ctrl+r":
-		return m, m.startRecording()
+		return m, m.startVoice()
 	case "ctrl+f":
-		if _, ok := m.openChat(); !ok {
-			m.errText = "Open a chat first"
-			return m, nil
-		}
-		m.attaching = true
-		m.compose.Blur()
-		m.focus = focusCompose
-		return m, m.attach.Focus()
+		return m.openPicker(pickPhoto)
 	}
 
 	if m.filtering {
@@ -835,7 +893,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "q":
 		return m, m.quit()
 	case "?":
-		m.showHelp = true
+		m.showHelp, m.docTop = true, 0
 		return m, nil
 	case "/":
 		m.filtering = true
@@ -917,12 +975,24 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if ch, ok := m.openChat(); ok {
 			m.state(ch.ID).offset = 0
 		}
-	case "[", "N":
-		return m, m.moveMediaSelection(-1)
-	case "]", "n":
-		return m, m.moveMediaSelection(1)
+	case "[":
+		m.moveMessageSelection(-1, false)
+		return m, m.maybeLoadOlder()
+	case "]":
+		m.moveMessageSelection(1, false)
+	case "{", "N":
+		m.moveMessageSelection(-1, true)
+		return m, m.maybeLoadOlder()
+	case "}", "n":
+		m.moveMessageSelection(1, true)
+	case "y", "c":
+		return m, m.copySelected()
 	case "enter", "o":
-		if len(m.chatMedia()) > 0 {
+		if msg, ok := m.selectedMessage(); ok && len(msg.Media) > 0 {
+			m.selAtt = msg.Media[0].Key()
+			return m, m.openSelected(false)
+		}
+		if k == "o" && len(m.chatMedia()) > 0 {
 			return m, m.openSelected(false)
 		}
 		if k == "enter" {
@@ -942,9 +1012,22 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.player = nil
 		}
 	case "esc":
-		m.selAtt = ""
+		m.selAtt, m.selMsg = "", ""
 	}
 	return m, nil
+}
+
+// maybeLoadOlder fetches older history when the view is at the top.
+func (m *Model) maybeLoadOlder() tea.Cmd {
+	ch, ok := m.openChat()
+	if !ok {
+		return nil
+	}
+	st := m.state(ch.ID)
+	if st.offset >= max(0, len(m.messageLines(ch, st))-m.msgAreaHeight()) {
+		return m.loadOlder()
+	}
+	return nil
 }
 
 // handleWheel scrolls whichever pane is under the pointer, so the wheel
@@ -1002,27 +1085,6 @@ func (m *Model) scroll(d int) tea.Cmd {
 	return nil
 }
 
-// --- layout ---
-
-func (m Model) sidebarWidth() int {
-	return min(max(m.width*30/100, 22), 42)
-}
-
-func (m Model) bodyHeight() int { return max(m.height-1, 0) }
-
-func (m Model) sidebarRowsHeight() int { return m.bodyHeight() - 2 }
-
-func (m Model) rightWidth() int { return max(m.width-m.sidebarWidth()-1, 0) }
-
-func (m Model) msgAreaHeight() int { return max(m.bodyHeight()-2-composeHeight-1, 1) }
-
-func (m *Model) layout() {
-	m.compose.SetWidth(max(m.rightWidth()-1, 10))
-	m.compose.SetHeight(composeHeight)
-	m.filter.SetWidth(max(m.sidebarWidth()-4, 5))
-	m.clampSidebar()
-}
-
 func (m Model) messageLines(ch meta.Chat, st *chatState) []string {
 	lines, _, _ := m.messageLinesEx(ch, st)
 	return lines
@@ -1031,7 +1093,13 @@ func (m Model) messageLines(ch meta.Chat, st *chatState) []string {
 // messageLinesEx also returns where attachments are and how many status
 // lines come before the rendered messages.
 func (m Model) messageLinesEx(ch meta.Chat, st *chatState) ([]string, []MediaSpan, int) {
-	w := m.rightWidth() - 1
+	all, spans, _, prefix := m.messageLinesFull(ch, st)
+	return all, spans, prefix
+}
+
+// messageLinesFull also returns the first line of each message.
+func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaSpan, []int, int) {
+	w := m.contentWidth()
 	var lines []string
 	switch {
 	case st.loading && st.hasMore:
@@ -1047,12 +1115,21 @@ func (m Model) messageLinesEx(ch meta.Chat, st *chatState) ([]string, []MediaSpa
 		}
 	}
 	prefix := len(lines)
-	body, spans := RenderMessagesEx(st.msgs, w, time.Now(), m.st, func(_, _ int, md meta.Media, width int) []string {
-		return m.mediaLines(md, width)
+	sel := -1
+	for i, msg := range st.msgs {
+		if m.selMsg != "" && messageKey(msg) == m.selMsg {
+			sel = i
+		}
+	}
+	body, spans, starts := RenderMessagesEx(st.msgs, w, time.Now(), m.st, RenderOpts{
+		Selected: sel,
+		Media: func(_, _ int, md meta.Media, width int) []string {
+			return m.mediaLines(md, width)
+		},
 	})
 	lines = append(lines, body...)
 	if st.err != nil {
 		lines = append(lines, m.st.Err.Render("  Couldn't load messages: "+st.err.Error()))
 	}
-	return lines, spans, prefix
+	return lines, spans, starts, prefix
 }

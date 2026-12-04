@@ -1,0 +1,344 @@
+package tui
+
+import (
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/charmbracelet/x/ansi"
+)
+
+// pickKind is what the file picker is choosing.
+type pickKind int
+
+const (
+	pickPhoto pickKind = iota
+	pickGIF
+	pickFile
+)
+
+func (k pickKind) title() string {
+	return [...]string{"Send a photo", "Send a GIF", "Send a file"}[k]
+}
+
+var photoExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true}
+
+func (k pickKind) accepts(name string) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	switch k {
+	case pickPhoto:
+		return photoExts[ext]
+	case pickGIF:
+		return ext == ".gif"
+	}
+	return true
+}
+
+type pickEntry struct {
+	name  string
+	dir   bool
+	size  int64
+	isImg bool
+}
+
+// picker is a small file browser with type-to-filter and a path/URL prompt.
+type picker struct {
+	kind     pickKind
+	dir      string
+	all      []pickEntry
+	filter   string
+	sel      int
+	top      int
+	typing   bool   // path/URL prompt instead of the list
+	input    string // prompt contents
+	err      string
+	complete []string
+}
+
+func newPicker(kind pickKind, start string) *picker {
+	p := &picker{kind: kind, dir: start}
+	p.load()
+	return p
+}
+
+// defaultPickDir is ~/Pictures for images (if it exists), else home.
+func defaultPickDir(kind pickKind) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "/"
+	}
+	if kind != pickFile {
+		if st, err := os.Stat(filepath.Join(home, "Pictures")); err == nil && st.IsDir() {
+			return filepath.Join(home, "Pictures")
+		}
+	} else if st, err := os.Stat(filepath.Join(home, "Downloads")); err == nil && st.IsDir() {
+		return filepath.Join(home, "Downloads")
+	}
+	return home
+}
+
+func (p *picker) load() {
+	p.err = ""
+	entries, err := os.ReadDir(p.dir)
+	if err != nil {
+		p.err = err.Error()
+	}
+	p.all = p.all[:0]
+	if p.dir != "/" {
+		p.all = append(p.all, pickEntry{name: "..", dir: true})
+	}
+	var dirs, files []pickEntry
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		isDir := e.IsDir()
+		if e.Type()&fs.ModeSymlink != 0 {
+			if st, err := os.Stat(filepath.Join(p.dir, name)); err == nil {
+				isDir = st.IsDir()
+			}
+		}
+		if isDir {
+			dirs = append(dirs, pickEntry{name: name, dir: true})
+			continue
+		}
+		if !p.kind.accepts(name) {
+			continue
+		}
+		var size int64
+		if info, err := e.Info(); err == nil {
+			size = info.Size()
+		}
+		files = append(files, pickEntry{name: name, size: size, isImg: photoExts[strings.ToLower(filepath.Ext(name))]})
+	}
+	byName := func(s []pickEntry) {
+		sort.Slice(s, func(i, j int) bool { return strings.ToLower(s[i].name) < strings.ToLower(s[j].name) })
+	}
+	byName(dirs)
+	byName(files)
+	p.all = append(append(p.all, dirs...), files...)
+	p.sel, p.top, p.filter = 0, 0, ""
+	if len(p.all) > 1 && p.all[0].name == ".." {
+		p.sel = 1
+	}
+}
+
+// visible returns entries matching the typed filter.
+func (p *picker) visible() []pickEntry {
+	if p.filter == "" {
+		return p.all
+	}
+	q := foldName(p.filter)
+	var out []pickEntry
+	for _, e := range p.all {
+		if strings.Contains(foldName(e.name), q) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (p *picker) current() (pickEntry, bool) {
+	v := p.visible()
+	if p.sel >= 0 && p.sel < len(v) {
+		return v[p.sel], true
+	}
+	return pickEntry{}, false
+}
+
+// currentPath is the full path of the highlighted entry.
+func (p *picker) currentPath() string {
+	if e, ok := p.current(); ok && e.name != ".." {
+		return filepath.Join(p.dir, e.name)
+	}
+	return ""
+}
+
+func (p *picker) cd(dir string) {
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		p.err = "not a folder: " + dir
+		return
+	}
+	p.dir = filepath.Clean(dir)
+	p.load()
+}
+
+// key handles a key. It returns a chosen file path or URL, or cancel=true.
+func (p *picker) key(k string, page int) (chosen string, cancel bool) {
+	if p.typing {
+		switch k {
+		case "esc":
+			p.typing, p.input, p.complete = false, "", nil
+		case "enter":
+			in := strings.TrimSpace(p.input)
+			if strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://") {
+				return in, false
+			}
+			in = expandHome(in)
+			if st, err := os.Stat(in); err == nil {
+				if st.IsDir() {
+					p.typing, p.input = false, ""
+					p.cd(in)
+					return "", false
+				}
+				return in, false
+			}
+			p.err = "no such file: " + in
+		case "tab":
+			p.input, p.complete = CompletePath(p.input)
+		case "backspace":
+			if r := []rune(p.input); len(r) > 0 {
+				p.input = string(r[:len(r)-1])
+			}
+		default:
+			if k == "space" {
+				k = " "
+			}
+			if len([]rune(k)) == 1 {
+				p.input += k
+			}
+		}
+		return "", false
+	}
+	v := p.visible()
+	switch k {
+	case "esc":
+		if p.filter != "" {
+			p.filter, p.sel = "", 0
+			return "", false
+		}
+		return "", true
+	case "up", "ctrl+p":
+		p.sel = max(p.sel-1, 0)
+	case "down", "ctrl+n":
+		p.sel = min(p.sel+1, max(len(v)-1, 0))
+	case "pgup":
+		p.sel = max(p.sel-page, 0)
+	case "pgdown":
+		p.sel = min(p.sel+page, max(len(v)-1, 0))
+	case "home":
+		p.sel = 0
+	case "end":
+		p.sel = max(len(v)-1, 0)
+	case "left":
+		p.cd(filepath.Dir(p.dir))
+	case "~":
+		if home, err := os.UserHomeDir(); err == nil {
+			p.cd(home)
+		}
+	case "ctrl+l", ":", "tab":
+		p.typing, p.input = true, p.dir+"/"
+		if p.kind == pickGIF {
+			p.input = ""
+		}
+	case "backspace":
+		if r := []rune(p.filter); len(r) > 0 {
+			p.filter = string(r[:len(r)-1])
+			p.sel = 0
+		} else {
+			p.cd(filepath.Dir(p.dir))
+		}
+	case "enter", "right":
+		e, ok := p.current()
+		if !ok {
+			return "", false
+		}
+		if e.name == ".." {
+			p.cd(filepath.Dir(p.dir))
+		} else if e.dir {
+			p.cd(filepath.Join(p.dir, e.name))
+		} else if k == "enter" {
+			return filepath.Join(p.dir, e.name), false
+		}
+	default:
+		if k == "space" {
+			k = " "
+		}
+		if len([]rune(k)) == 1 {
+			p.filter += k
+			p.sel = 0
+		}
+	}
+	return "", false
+}
+
+// --- overlay drawing helpers ---
+
+// box draws a rounded box of exactly w x h cells around content lines.
+func box(title string, content []string, w, h int, st Styles, focused bool) []string {
+	bs := st.Border
+	if focused {
+		bs = st.FocusBorder
+	}
+	inner := w - 2
+	top := bs.Render("╭" + strings.Repeat("─", inner) + "╮")
+	if title != "" {
+		t := ansi.Truncate(" "+title+" ", max(inner-2, 1), "…")
+		top = bs.Render("╭─") + st.Title.Render(t) + bs.Render(strings.Repeat("─", max(0, inner-1-ansi.StringWidth(t)))+"╮")
+	}
+	out := []string{top}
+	for i := 0; i < h-2; i++ {
+		l := ""
+		if i < len(content) {
+			l = content[i]
+		}
+		out = append(out, bs.Render("│")+fit(l, inner)+bs.Render("│"))
+	}
+	out = append(out, bs.Render("╰"+strings.Repeat("─", inner)+"╯"))
+	return out
+}
+
+// overlay draws pop over base (both lists of full-width lines) at x,y.
+func overlay(base, pop []string, x, y int) []string {
+	out := append([]string(nil), base...)
+	for i, pl := range pop {
+		row := y + i
+		if row < 0 || row >= len(out) {
+			continue
+		}
+		line := out[row]
+		pw := ansi.StringWidth(pl)
+		left := ansi.Truncate(line, x, "")
+		if lw := ansi.StringWidth(left); lw < x {
+			left += strings.Repeat(" ", x-lw)
+		}
+		right := ansi.TruncateLeft(line, x+pw, "")
+		out[row] = left + "\x1b[0m" + pl + "\x1b[0m" + right
+	}
+	return out
+}
+
+// --- clipboard ---
+
+// copyToClipboard tries Wayland, X11 and KDE's Klipper tools. The caller
+// also sends OSC 52, which most terminals (Konsole included) accept.
+func copyToClipboard(text string) error {
+	try := [][]string{
+		{"wl-copy"},
+		{"xclip", "-selection", "clipboard"},
+		{"xsel", "--clipboard", "--input"},
+	}
+	for _, args := range try {
+		if _, err := exec.LookPath(args[0]); err != nil {
+			continue
+		}
+		cmd := exec.Command(args[0], args[1:]...)
+		cmd.Stdin = strings.NewReader(text)
+		if err := cmd.Run(); err == nil {
+			return nil
+		}
+	}
+	for _, q := range []string{"qdbus6", "qdbus"} {
+		if _, err := exec.LookPath(q); err != nil {
+			continue
+		}
+		if err := exec.Command(q, "org.kde.klipper", "/klipper", "setClipboardContents", text).Run(); err == nil {
+			return nil
+		}
+	}
+	return os.ErrNotExist
+}

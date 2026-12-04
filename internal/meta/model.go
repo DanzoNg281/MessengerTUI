@@ -62,6 +62,15 @@ type StatusEvent struct {
 	Err       error
 }
 
+// TypingEvent reports that someone started or stopped typing.
+type TypingEvent struct {
+	ChatID   int64
+	SenderID int64
+	Name     string
+	Typing   bool
+}
+
+func (TypingEvent) isEvent()  {}
 func (MessageEvent) isEvent() {}
 func (StatusEvent) isEvent()  {}
 

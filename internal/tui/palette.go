@@ -1,0 +1,131 @@
+package tui
+
+import (
+	"strings"
+
+	"github.com/sahilm/fuzzy"
+)
+
+// Command is one entry in the Ctrl+Space command palette.
+type Command struct {
+	Key   string // single key after Ctrl+Space ("" for none)
+	ID    string
+	Title string
+	Hint  string
+}
+
+// Commands lists everything the palette offers, in display order.
+var Commands = []Command{
+	{"a", "photo", "Send a photo", "browse files with a preview"},
+	{"r", "voice", "Record a voice message", "live level meter, listen before sending"},
+	{"g", "gif", "Send a GIF", "local .gif file or a GIF link"},
+	{"f", "file", "Send a file", "any document"},
+	{"/", "search", "Search chats", "filter the chat list by name"},
+	{"c", "copy", "Copy the selected message", "full text to the clipboard"},
+	{"o", "open", "View / play the selected attachment", ""},
+	{"n", "more", "Load more chats", "older conversations"},
+	{"t", "theme", "Switch color theme", "messenger, light, dracula"},
+	{"i", "images", "Change how images are drawn", "kitty, sixel, half-blocks, off"},
+	{"?", "keys", "Keyboard shortcuts", ""},
+	{"m", "manual", "Manual", "features, config, troubleshooting"},
+	{"R", "reload", "Reload config.toml", "categories and theme"},
+	{"q", "quit", "Quit", ""},
+}
+
+// CommandByKey finds the command bound to a key after the leader.
+func CommandByKey(k string) (Command, bool) {
+	for _, c := range Commands {
+		if c.Key != "" && c.Key == k {
+			return c, true
+		}
+	}
+	return Command{}, false
+}
+
+// FilterCommands fuzzy-matches titles and hints, best first.
+func FilterCommands(query string) []Command {
+	q := strings.TrimSpace(strings.ToLower(query))
+	if q == "" {
+		return Commands
+	}
+	// Titles containing the query come first, then fuzzy matches.
+	var out []Command
+	seen := map[string]bool{}
+	for _, c := range Commands {
+		if strings.Contains(strings.ToLower(c.Title+" "+c.ID), q) {
+			out = append(out, c)
+			seen[c.ID] = true
+		}
+	}
+	hay := make([]string, len(Commands))
+	for i, c := range Commands {
+		hay[i] = strings.ToLower(c.Title + " " + c.Hint + " " + c.ID)
+	}
+	for _, m := range fuzzy.Find(q, hay) {
+		if c := Commands[m.Index]; !seen[c.ID] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// palette is the open command palette.
+type palette struct {
+	query     string
+	searching bool // letters edit the query instead of running shortcuts
+	sel       int
+}
+
+func (p *palette) items() []Command { return FilterCommands(p.query) }
+
+// key handles a key press. It returns the command to run, if any, and
+// whether the palette should close.
+func (p *palette) key(k string) (cmd *Command, closePalette bool) {
+	items := p.items()
+	switch k {
+	case "esc", "ctrl+c", "ctrl+space", "ctrl+@":
+		return nil, true
+	case "enter":
+		if p.sel < len(items) {
+			c := items[p.sel]
+			return &c, true
+		}
+		return nil, true
+	case "up", "ctrl+p", "ctrl+k":
+		if p.sel > 0 {
+			p.sel--
+		}
+		return nil, false
+	case "down", "ctrl+n", "ctrl+j":
+		if p.sel < len(items)-1 {
+			p.sel++
+		}
+		return nil, false
+	case "tab":
+		p.searching = !p.searching
+		return nil, false
+	case "backspace":
+		if r := []rune(p.query); len(r) > 0 {
+			p.query = string(r[:len(r)-1])
+		}
+		if p.query == "" {
+			p.searching = false
+		}
+		p.sel = 0
+		return nil, false
+	}
+	if !p.searching && p.query == "" {
+		if c, ok := CommandByKey(k); ok {
+			return &c, true
+		}
+	}
+	if k == "space" {
+		k = " "
+	}
+	if len([]rune(k)) == 1 {
+		p.searching = true
+		p.query += k
+		p.sel = 0
+	}
+	return nil, false
+}

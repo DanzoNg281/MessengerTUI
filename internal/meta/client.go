@@ -289,6 +289,12 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 			deliver = append(deliver, func() { ch <- empty })
 		}
 	}
+	var typing []TypingEvent
+	for _, t := range tbl.LSUpdateTypingIndicator {
+		if t.SenderId != c.me.FBID {
+			typing = append(typing, TypingEvent{ChatID: c.chatKeyLocked(t.ThreadKey), SenderID: t.SenderId, Name: c.nameLocked(t.SenderId), Typing: t.IsTyping})
+		}
+	}
 	var live []Message
 	if !initial {
 		for _, wm := range inserts {
@@ -308,6 +314,9 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	}
 	for _, m := range live {
 		c.emit(MessageEvent{Message: m})
+	}
+	for _, t := range typing {
+		c.emit(t)
 	}
 }
 

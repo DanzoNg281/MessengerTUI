@@ -2,7 +2,7 @@
 
 A terminal client for your personal Facebook Messenger chats, written in Go.
 
-**Status:** step 4. Full-screen chat app with live messages, inline photos and voice messages, in plain and end-to-end encrypted chats.
+**Status:** step 5. Full-screen Messenger-style chat app: live messages, inline photos, voice messages, GIFs and files, command palette, themes. Works in plain and end-to-end encrypted chats.
 
 > **Warning:** Meta has no official API for personal Messenger chats. This app
 > uses the unofficial, reverse-engineered protocol from
@@ -21,18 +21,27 @@ go build -o messenger-tui ./cmd/messenger-tui
 ## Use
 
 Run `messenger-tui` with no arguments for the full-screen app (after `login`).
+It looks like Messenger: chats with avatars, previews and unread badges on the
+left, chat bubbles on the right (yours in blue on the right), inline photos and
+voice messages, and a compose box with a ＋ attach bar.
 
-```
-┌ Chats ─────────────┬ Book club  group ───────────────────────┐
-│ ▾ Recent (10)      │ ──────────── Today ────────────          │
-│ ▶ 🔒 Alex        2 │ Alex  09:12                              │
-│      Book club     │   see you at 7?                          │
-│ ▾ Family (3)       │ You  09:14                               │
-│ ▾ People (25)      │   yes 👍                                 │
-│ ▾ Groups (8)       ├──────────────────────────────────────────┤
-│                    │ Type a message…                          │
-└ ● Messenger ● Encrypted ──────────────────────── ? help q quit ┘
-```
+**Ctrl+Space** opens the command palette. Press a single key after it:
+
+| Ctrl+Space then | Action |
+| --- | --- |
+| a / g / f | send a photo / GIF / file (file browser with preview) |
+| r | record a voice message (live level meter, listen before sending) |
+| / | search chats |
+| c | copy the selected message |
+| o | view / play the selected attachment |
+| n | load more chats |
+| t | switch theme (messenger, light, dracula; saved to config) |
+| i | change how images are drawn |
+| ? / m | keyboard shortcuts / built-in manual |
+| R | reload config.toml |
+| Tab | search all commands by name |
+
+Other keys:
 
 | Key | Action |
 | --- | --- |
@@ -40,24 +49,19 @@ Run `messenger-tui` with no arguments for the full-screen app (after `login`).
 | j/k or ↑/↓, PgUp/PgDn | move / scroll (scrolling to the top loads older messages) |
 | Enter | open chat and start typing; in the compose box: send |
 | Alt+Enter (or Shift+Enter) | new line in the compose box |
-| Space | open chat but stay in the list |
-| Enter on a category, h/l | collapse/expand categories |
+| [ / ] (messages) | select previous / next message |
+| { / } (messages) | jump to previous / next photo or voice message |
+| y (messages) | copy the selected message |
+| Enter or o / p / O | view photo or play voice / play-stop / open in default app |
 | / | filter chats by name (accents optional, "tuan" finds "Tuấn") |
-| Ctrl+N | load more (older) chats |
-| [ / ] (messages pane) | select previous / next photo or voice message |
-| Enter or o | view the selected photo full size, or play the voice message |
-| p or Space | play / stop the selected voice message |
-| O | open the selected attachment in your default app |
-| Ctrl+F | send a photo (type a path, Tab completes); or type `/attach <path>` |
-| Ctrl+R | record a voice message; Enter sends, Esc discards |
-| Esc | leave the compose box / clear the filter / close the photo |
-| ? | help |
+| ? | shortcuts sheet |
 | q / Ctrl+C | quit (q only when not typing) |
 
 Custom sidebar categories go in `~/.config/messenger-tui/config.toml`
 (a commented example is created on first run):
 
 ```toml
+theme = "messenger"        # or "light", "dracula"
 recent_count = 10
 
 [[category]]
@@ -123,7 +127,7 @@ All under your user config dir (e.g. `~/.config/messenger-tui/`, folder 0700):
 `logout` deletes all of them. messenger-tui may still be listed as a device in
 Messenger's settings, and you can remove it there.
 
-Set `MESSENGER_TUI_DEBUG=1` to see library logs (on stderr for commands, in `debug.log` for the full-screen app).
+`NO_COLOR=1` turns colors off. Set `MESSENGER_TUI_DEBUG=1` to see library logs (on stderr for commands, in `debug.log` for the full-screen app).
 
 ## Roadmap
 

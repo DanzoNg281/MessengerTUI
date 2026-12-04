@@ -19,6 +19,7 @@ type Category struct {
 
 // Config is ~/.config/messenger-tui/config.toml.
 type Config struct {
+	Theme       string     `toml:"theme"`
 	RecentCount int        `toml:"recent_count"`
 	Categories  []Category `toml:"category"`
 }
@@ -29,6 +30,10 @@ func DefaultConfig() Config { return Config{RecentCount: 10} }
 const exampleConfig = `# messenger-tui configuration
 #
 # Lines starting with # are comments. Remove the # to use a setting.
+
+# Color theme: "messenger" (dark, default), "light" or "dracula".
+# Ctrl+Space then t switches themes and saves the choice here.
+# theme = "messenger"
 
 # How many chats the "Recent" section shows (0 hides it). Default: 10.
 # recent_count = 10

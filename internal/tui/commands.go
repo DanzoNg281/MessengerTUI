@@ -1,0 +1,493 @@
+package tui
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+
+	"github.com/truong/messenger-tui/internal/media"
+	"github.com/truong/messenger-tui/internal/meta"
+	"github.com/truong/messenger-tui/internal/termimg"
+)
+
+type typingInfo struct {
+	name  string
+	until time.Time
+}
+
+type recState int
+
+const (
+	recRecording recState = iota
+	recReview
+	recSending
+)
+
+// voiceRec is the voice-message recorder popup.
+type voiceRec struct {
+	state   recState
+	chat    meta.Chat
+	cmd     *exec.Cmd
+	path    string
+	started time.Time
+	dur     time.Duration
+	levels  []float64
+	playing bool
+	player  *exec.Cmd
+}
+
+type spinMsg struct{}
+type previewMsg struct {
+	path string
+	e    *mediaEntry
+}
+type clipMsg struct{ err error }
+type recPlayDoneMsg struct{}
+
+func homeDir() string {
+	h, _ := os.UserHomeDir()
+	return h
+}
+
+func filepathExt(p string) string { return filepath.Ext(p) }
+
+// busy reports whether a spinner should animate.
+func (m Model) busy() bool {
+	if m.phase != "" || m.sending > 0 || m.loadingMore || m.client == nil || m.vrec != nil {
+		return true
+	}
+	if m.plain == connPending || m.enc == connPending {
+		return true
+	}
+	if ch, ok := m.openChat(); ok {
+		if st := m.states[ch.ID]; st == nil || st.loading {
+			return true
+		}
+		if t, ok := m.typing[ch.ID]; ok && time.Now().Before(t.until) {
+			return true
+		}
+	}
+	if m.picker != nil {
+		return true
+	}
+	return false
+}
+
+func spinTick() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg { return spinMsg{} })
+}
+
+// --- command palette ---
+
+func (m Model) openPalette() (Model, tea.Cmd) {
+	m.pal = &palette{}
+	m.gfx.sig = ""
+	return m, nil
+}
+
+func (m Model) runCommand(id string) (Model, tea.Cmd) {
+	switch id {
+	case "photo":
+		return m.openPicker(pickPhoto)
+	case "gif":
+		return m.openPicker(pickGIF)
+	case "file":
+		return m.openPicker(pickFile)
+	case "voice":
+		cmd := m.startVoice()
+		return m, cmd
+	case "search":
+		m.filtering = true
+		m.focus = focusSidebar
+		m.compose.Blur()
+		m.rebuildRows()
+		return m, m.filter.Focus()
+	case "copy":
+		return m, m.copySelected()
+	case "open":
+		return m, m.openSelected(false)
+	case "more":
+		if m.client != nil && m.plain == connUp && !m.loadingMore {
+			m.loadingMore = true
+			m.notice = "Loading more chats…"
+			return m, m.moreChatsCmd()
+		}
+	case "theme":
+		t := NextTheme(m.st.Theme.Name)
+		m.st = stylesFor(t)
+		m.applyComposeStyles()
+		m.gfx.resetRendered()
+		if err := saveThemeSetting(m.cfgPath, t.Name); err != nil {
+			m.notice = "Theme: " + t.Name + " (couldn't save: " + err.Error() + ")"
+		} else {
+			m.notice = "Theme: " + t.Name + " (saved to config.toml)"
+		}
+	case "images":
+		next := map[termimg.Mode]termimg.Mode{
+			termimg.ModeKitty: termimg.ModeSixel, termimg.ModeSixel: termimg.ModeBlocks,
+			termimg.ModeBlocks: termimg.ModeOff, termimg.ModeOff: termimg.ModeKitty,
+		}
+		old := m.gfx.caps.Mode
+		m.gfx.caps.Mode = next[old]
+		m.gfx.sig = ""
+		m.notice = "Images: " + m.gfx.caps.Mode.String()
+		if old == termimg.ModeKitty {
+			return m, tea.Batch(tea.Raw(termimg.KittyClear), tea.ClearScreen)
+		}
+		return m, tea.ClearScreen
+	case "keys":
+		m.showHelp, m.docTop = true, 0
+	case "manual":
+		m.showManual, m.docTop = true, 0
+	case "reload":
+		cfg, _, err := LoadConfig(m.cfgPath)
+		if err != nil {
+			m.errText = err.Error()
+			return m, nil
+		}
+		m.cfg = cfg
+		if cfg.Theme != "" {
+			m.st = stylesFor(ThemeByName(cfg.Theme))
+			m.applyComposeStyles()
+			m.gfx.resetRendered()
+		}
+		m.rebuildRows()
+		m.notice = "Reloaded config.toml"
+	case "quit":
+		return m, m.quit()
+	}
+	return m, nil
+}
+
+// --- copying ---
+
+func (m Model) selectedMessage() (meta.Message, bool) {
+	ch, ok := m.openChat()
+	if !ok {
+		return meta.Message{}, false
+	}
+	st := m.states[ch.ID]
+	if st == nil || len(st.msgs) == 0 {
+		return meta.Message{}, false
+	}
+	for _, msg := range st.msgs {
+		if messageKey(msg) == m.selMsg {
+			return msg, true
+		}
+	}
+	return meta.Message{}, false
+}
+
+func messageKey(msg meta.Message) string {
+	if msg.ID != "" {
+		return msg.ID
+	}
+	return strconv.FormatInt(msg.Time.UnixNano(), 10) + ":" + msg.Text
+}
+
+func (m *Model) copySelected() tea.Cmd {
+	msg, ok := m.selectedMessage()
+	if !ok {
+		m.errText = "Select a message first: Tab to the messages, then [ or ]"
+		return nil
+	}
+	text := msg.Body
+	if text == "" {
+		text = msg.Text
+	}
+	m.notice = "Copied to clipboard"
+	m.errText = ""
+	return tea.Batch(tea.SetClipboard(text), func() tea.Msg { return clipMsg{err: copyToClipboard(text)} })
+}
+
+// moveMessageSelection selects the previous (-1) or next (+1) message, or
+// the previous/next one with an attachment when mediaOnly is set.
+func (m *Model) moveMessageSelection(d int, mediaOnly bool) {
+	ch, ok := m.openChat()
+	if !ok {
+		return
+	}
+	st := m.state(ch.ID)
+	var idx []int
+	for i, msg := range st.msgs {
+		if !mediaOnly || len(msg.Media) > 0 {
+			idx = append(idx, i)
+		}
+	}
+	if len(idx) == 0 {
+		if mediaOnly {
+			m.notice = "No photos or voice messages loaded in this chat"
+		}
+		return
+	}
+	cur := -1
+	for j, i := range idx {
+		if messageKey(st.msgs[i]) == m.selMsg {
+			cur = j
+		}
+	}
+	next := len(idx) - 1
+	if cur >= 0 {
+		next = min(max(cur+d, 0), len(idx)-1)
+	}
+	msg := st.msgs[idx[next]]
+	m.selMsg = messageKey(msg)
+	m.selAtt = ""
+	if len(msg.Media) > 0 {
+		m.selAtt = msg.Media[0].Key()
+	}
+	m.scrollToMessage(idx[next])
+}
+
+func (m *Model) scrollToMessage(i int) {
+	ch, ok := m.openChat()
+	if !ok {
+		return
+	}
+	st := m.state(ch.ID)
+	all, _, starts, prefix := m.messageLinesFull(ch, st)
+	if i >= len(starts) {
+		return
+	}
+	s := starts[i] + prefix
+	e := len(all)
+	if i+1 < len(starts) {
+		e = starts[i+1] + prefix
+	}
+	msgH := m.msgAreaHeight()
+	end := len(all) - st.offset
+	start := end - msgH
+	if s < start {
+		st.offset = max(0, len(all)-s-msgH)
+	} else if e > end {
+		st.offset = max(0, len(all)-e)
+	}
+	st.offset = min(st.offset, max(0, len(all)-msgH))
+	if s < msgH && st.hasMore && i == 0 {
+		// selecting the oldest loaded message: fetch more
+		st.offset = max(0, len(all)-msgH)
+	}
+}
+
+// --- file picker ---
+
+func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
+	if _, ok := m.openChat(); !ok {
+		m.errText = "Open a chat first"
+		return m, nil
+	}
+	dir := m.lastDir[kind]
+	if dir == "" {
+		dir = defaultPickDir(kind)
+	}
+	m.picker = newPicker(kind, dir)
+	m.gfx.sig = ""
+	return m, m.previewCmd()
+}
+
+// previewCmd decodes the highlighted picture for the picker preview.
+func (m Model) previewCmd() tea.Cmd {
+	if m.picker == nil || m.picker.kind == pickFile {
+		return nil
+	}
+	path := m.picker.currentPath()
+	if path == "" || !photoExts[strings.ToLower(filepath.Ext(path))] {
+		return nil
+	}
+	if _, ok := m.gfx.previews[path]; ok {
+		return nil
+	}
+	m.gfx.previews[path] = &mediaEntry{}
+	return func() tea.Msg {
+		img, err := decodeImage(path)
+		return previewMsg{path: path, e: &mediaEntry{img: img, err: err}}
+	}
+}
+
+func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
+	page := max(min(26, m.height-2)-7, 1)
+	chosen, cancel := m.picker.key(k, page)
+	if cancel {
+		m.picker = nil
+		m.gfx.sig = ""
+		return m, nil
+	}
+	if chosen == "" {
+		return m, m.previewCmd()
+	}
+	kind := m.picker.kind
+	m.lastDir[kind] = m.picker.dir
+	m.picker = nil
+	m.gfx.sig = ""
+	return m, m.sendFileCmd(kind, chosen)
+}
+
+func (m *Model) sendFileCmd(kind pickKind, path string) tea.Cmd {
+	ch, ok := m.openChat()
+	if !ok || m.client == nil {
+		return nil
+	}
+	if ch.Encrypted && m.enc != connUp {
+		m.errText = "Encrypted chats aren't connected yet"
+		return nil
+	}
+	m.sending++
+	c, ctx := m.client, m.ctx
+	return func() tea.Msg {
+		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+			local, err := meta.FetchURL(ctx, path)
+			if err != nil {
+				return sentMsg{chat: ch, err: fmt.Errorf("downloading the link: %w", err)}
+			}
+			path = local
+		}
+		var msg meta.Message
+		var err error
+		switch {
+		case kind == pickGIF || strings.EqualFold(filepath.Ext(path), ".gif"):
+			msg, err = c.SendGIF(ctx, ch, path)
+		case kind == pickPhoto:
+			msg, err = c.SendImage(ctx, ch, path)
+		default:
+			msg, err = c.SendFile(ctx, ch, path)
+		}
+		return sentMsg{chat: ch, msg: msg, err: err}
+	}
+}
+
+// --- voice recorder ---
+
+func (m *Model) startVoice() tea.Cmd {
+	ch, ok := m.openChat()
+	if !ok {
+		m.errText = "Open a chat first"
+		return nil
+	}
+	if ch.Encrypted && m.enc != connUp {
+		m.errText = "Encrypted chats aren't connected yet"
+		return nil
+	}
+	dir, err := media.CacheDir()
+	if err != nil {
+		m.errText = err.Error()
+		return nil
+	}
+	path := filepath.Join(dir, "recording-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".wav")
+	cmd, err := media.Record(path)
+	if err != nil {
+		m.errText = err.Error()
+		return nil
+	}
+	m.vrec = &voiceRec{state: recRecording, chat: ch, cmd: cmd, path: path, started: time.Now()}
+	m.gfx.sig = ""
+	m.errText = ""
+	return nil
+}
+
+func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
+	r := m.vrec
+	switch r.state {
+	case recRecording:
+		switch k {
+		case "enter", "space", " ", "ctrl+r", "s":
+			media.Stop(r.cmd)
+			r.dur = time.Since(r.started)
+			r.state = recReview
+		case "esc":
+			media.Stop(r.cmd)
+			_ = os.Remove(r.path)
+			m.vrec = nil
+			m.notice = "Recording discarded"
+		}
+	case recReview:
+		switch k {
+		case "p", "space", " ":
+			if r.playing {
+				media.Stop(r.player)
+				r.playing = false
+				return m, nil
+			}
+			cmd, err := media.Play(m.ctx, r.path)
+			if err != nil {
+				m.errText = err.Error()
+				return m, nil
+			}
+			r.player, r.playing = cmd, true
+			return m, func() tea.Msg { _ = cmd.Wait(); return recPlayDoneMsg{} }
+		case "r":
+			if r.playing {
+				media.Stop(r.player)
+			}
+			_ = os.Remove(r.path)
+			chat := r.chat
+			m.vrec = nil
+			_ = chat
+			return m, m.startVoice()
+		case "esc":
+			if r.playing {
+				media.Stop(r.player)
+			}
+			_ = os.Remove(r.path)
+			m.vrec = nil
+			m.notice = "Recording discarded"
+		case "enter":
+			if r.playing {
+				media.Stop(r.player)
+				r.playing = false
+			}
+			if r.dur < time.Second {
+				m.errText = "Recording too short"
+				return m, nil
+			}
+			r.state = recSending
+			return m, m.sendVoiceCmd(r)
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
+	m.sending++
+	c, ctx := m.client, m.ctx
+	return func() tea.Msg {
+		clip, err := media.PrepareVoiceClip(ctx, r.path)
+		_ = os.Remove(r.path)
+		if err != nil {
+			return sentMsg{chat: r.chat, err: err, voice: true}
+		}
+		msg, err := c.SendVoice(ctx, r.chat, clip.Path, clip.Duration, clip.Waveform)
+		_ = os.Remove(clip.Path)
+		return sentMsg{chat: r.chat, msg: msg, err: err, voice: true}
+	}
+}
+
+// --- config: persist theme ---
+
+var themeLine = regexp.MustCompile(`(?m)^\s*#?\s*theme\s*=.*$`)
+
+// saveThemeSetting writes `theme = "name"` into config.toml, replacing an
+// existing (even commented-out) theme line or adding one at the top.
+func saveThemeSetting(path, name string) error {
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	line := fmt.Sprintf("theme = %q", name)
+	s := string(data)
+	if loc := themeLine.FindStringIndex(s); loc != nil {
+		s = s[:loc[0]] + line + s[loc[1]:]
+	} else {
+		s = line + "\n" + s
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return media.WriteFileAtomic(path, []byte(s))
+}

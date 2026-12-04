@@ -129,3 +129,19 @@ func TestFindPlayerPreference(t *testing.T) {
 		t.Fatalf("recorder = %s", r.Name)
 	}
 }
+
+func TestTailLevel(t *testing.T) {
+	dir := t.TempDir()
+	loud := dir + "/loud.wav"
+	quiet := dir + "/quiet.wav"
+	if err := WriteFileAtomic(loud, wavBytes(tone(48000, 20000), 48000, true)); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFileAtomic(quiet, wavBytes(tone(48000, 30), 48000, true)); err != nil {
+		t.Fatal(err)
+	}
+	l, q := TailLevel(loud), TailLevel(quiet)
+	if l < 0.8 || q > 0.3 || TailLevel(dir+"/missing.wav") != 0 {
+		t.Fatalf("loud=%.2f quiet=%.2f", l, q)
+	}
+}

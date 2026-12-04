@@ -167,7 +167,7 @@ func TestRenderMessages(t *testing.T) {
 		{SenderID: 1, FromMe: true, SenderName: "Me", Text: "[photo]", Time: ts("2026-12-04 09:00")},
 		{SenderID: 1, FromMe: true, SenderName: "Me", Text: "later", Time: ts("2026-12-04 09:30")},
 	}
-	const width = 24
+	const width = 40
 	lines := RenderMessages(msgs, width, now, DefaultStyles())
 	plain := make([]string, len(lines))
 	for i, l := range lines {
@@ -177,28 +177,56 @@ func TestRenderMessages(t *testing.T) {
 		plain[i] = ansi.Strip(l)
 	}
 	text := strings.Join(plain, "\n")
-	for _, want := range []string{"Yesterday", "Today", "You  09:00", "  [photo]", "  line one", "  line two", "  later"} {
+	for _, want := range []string{"Yesterday", "Today", "Trần Thị Bích Ngọc · 20:00", "[photo]", "line one", "line two", "later", "09:00", "09:30"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in:\n%s", want, text)
 		}
 	}
 	// Same sender within 5 minutes shares one header.
-	if n := strings.Count(text, "20:0"); n != 1 {
+	if n := strings.Count(text, "· 20:0"); n != 1 {
 		t.Errorf("want 1 header for the grouped messages, got %d:\n%s", n, text)
 	}
-	// A 30-minute pause starts a new header for the same sender.
-	if !strings.Contains(text, "You  09:30") {
-		t.Errorf("want a new header after a pause:\n%s", text)
+	// Own messages are right-aligned bubbles: they end at the right edge.
+	for _, l := range plain {
+		if strings.Contains(l, "later") {
+			if !strings.HasPrefix(l, "   ") || ansi.StringWidth(l) < width-2 {
+				t.Errorf("own message not right-aligned: %q", l)
+			}
+		}
+		if strings.Contains(l, "line one") && !strings.HasPrefix(l, "   line one") {
+			t.Errorf("others' bubble should be on the left: %q", l)
+		}
 	}
-	// Long Vietnamese text wrapped onto several indented lines.
+	// The long Vietnamese message wraps within 3/4 of the width.
 	wrapped := 0
 	for _, l := range plain {
-		if strings.HasPrefix(l, "  ") && !strings.HasPrefix(l, "  [") {
+		if strings.HasPrefix(l, "  ") && ansi.StringWidth(strings.TrimSpace(l)) > 0 && !strings.Contains(l, "·") {
 			wrapped++
 		}
 	}
 	if wrapped < 5 {
 		t.Errorf("expected the long message to wrap, got:\n%s", text)
+	}
+}
+
+func TestRelTime(t *testing.T) {
+	now := ts("2026-12-04 12:00")
+	cases := map[string]string{
+		"2026-12-04 11:59": "1m",
+		"2026-12-04 11:15": "45m",
+		"2026-12-04 08:05": "08:05",
+		"2026-12-03 23:00": "Yesterday",
+		"2026-12-01 10:00": "Tue",
+		"2026-10-01 10:00": "1 Oct",
+		"2025-10-01 10:00": "1 Oct 25",
+	}
+	for in, want := range cases {
+		if got := RelTime(ts(in), now); got != want {
+			t.Errorf("RelTime(%s) = %q, want %q", in, got, want)
+		}
+	}
+	if RelTime(now.Add(10*time.Second), now) != "now" {
+		t.Error("future within a minute should be now")
 	}
 }
 
@@ -237,7 +265,7 @@ func TestMergeMessages(t *testing.T) {
 func TestRenderMessagesExMediaSpans(t *testing.T) {
 	msgs := []meta.Message{
 		{SenderID: 2, SenderName: "An", Text: "[photo] look", Body: "look", Media: []meta.Media{{Kind: meta.MediaImage}}, Time: ts("2026-12-04 10:00")},
-		{SenderID: 2, SenderName: "An", Text: "[voice message]", Media: []meta.Media{{Kind: meta.MediaVoice}}, Time: ts("2026-12-04 10:01")},
+		{SenderID: 1, FromMe: true, Text: "[voice message]", Media: []meta.Media{{Kind: meta.MediaVoice}}, Time: ts("2026-12-04 10:01")},
 	}
 	fn := func(msg, att int, md meta.Media, width int) []string {
 		if md.Kind == meta.MediaImage {
@@ -245,23 +273,187 @@ func TestRenderMessagesExMediaSpans(t *testing.T) {
 		}
 		return []string{"  VOICE"}
 	}
-	lines, spans := RenderMessagesEx(msgs, 30, ts("2026-12-04 12:00"), DefaultStyles(), fn)
-	if len(spans) != 2 {
-		t.Fatalf("spans = %+v", spans)
+	lines, spans, starts := RenderMessagesEx(msgs, 30, ts("2026-12-04 12:00"), DefaultStyles(), RenderOpts{Media: fn, Selected: 1})
+	if len(spans) != 2 || len(starts) != 2 {
+		t.Fatalf("spans = %+v starts=%v", spans, starts)
 	}
-	if got := ansi.Strip(lines[spans[0].StartLine]); got != "  IMG1" || spans[0].Lines != 3 {
-		t.Fatalf("image span at %d: %q", spans[0].StartLine, got)
+	if got := ansi.Strip(lines[spans[0].StartLine]); got != "  IMG1" || spans[0].Lines != 3 || spans[0].Col != 0 {
+		t.Fatalf("image span at %d col %d: %q", spans[0].StartLine, spans[0].Col, got)
 	}
-	if got := ansi.Strip(lines[spans[0].StartLine+3]); got != "  look" {
-		t.Fatalf("caption should follow the image, got %q", got)
+	if got := ansi.Strip(lines[spans[0].StartLine+3]); !strings.Contains(got, " look ") {
+		t.Fatalf("caption bubble should follow the image, got %q", got)
 	}
-	if got := ansi.Strip(lines[spans[1].StartLine]); got != "  VOICE" {
-		t.Fatalf("voice span: %q", got)
+	// Own voice message is right-aligned: its span starts at width-7.
+	if spans[1].Col != 30-7 || strings.TrimSpace(ansi.Strip(lines[spans[1].StartLine])) != "VOICE" {
+		t.Fatalf("voice span col %d: %q", spans[1].Col, ansi.Strip(lines[spans[1].StartLine]))
 	}
 	for _, l := range lines {
 		if strings.Contains(ansi.Strip(l), "[voice message]") || strings.Contains(ansi.Strip(l), "[photo]") {
 			t.Fatalf("placeholder text should be replaced by media lines: %q", l)
 		}
+	}
+}
+
+func TestPaletteKeys(t *testing.T) {
+	p := &palette{}
+	if c, closed := p.key("m"); c == nil || c.ID != "manual" || !closed {
+		t.Fatalf("m should run manual, got %v %v", c, closed)
+	}
+	p = &palette{}
+	if c, _ := p.key("x"); c != nil || p.query != "x" || !p.searching {
+		t.Fatalf("x is not a shortcut, should start a search: %+v", p)
+	}
+	p = &palette{}
+	p.key("tab")
+	for _, k := range []string{"t", "h", "e", "m", "e"} {
+		if c, _ := p.key(k); c != nil {
+			t.Fatalf("in search mode %q must not run a command", k)
+		}
+	}
+	if items := p.items(); len(items) == 0 || items[0].ID != "theme" {
+		t.Fatalf("search theme -> %+v", items)
+	}
+	if c, closed := p.key("enter"); c == nil || c.ID != "theme" || !closed {
+		t.Fatalf("enter should run the top match")
+	}
+	p = &palette{}
+	p.key("down")
+	p.key("down")
+	if c, _ := p.key("enter"); c == nil || c.ID != Commands[2].ID {
+		t.Fatalf("arrow selection: %+v", c)
+	}
+	if _, closed := (&palette{}).key("esc"); !closed {
+		t.Fatal("esc closes")
+	}
+	seen := map[string]bool{}
+	for _, c := range Commands {
+		if c.Key != "" && seen[c.Key] {
+			t.Errorf("duplicate palette key %q", c.Key)
+		}
+		seen[c.Key] = true
+	}
+}
+
+func TestInitialsAndAvatar(t *testing.T) {
+	cases := map[string]string{"Nguyễn Thị Tuyết Mỹ": "NM", "Zalopay": "ZA", "haloshop.vn": "HV", "": "?", "Đức": "ĐỨ"}
+	for in, want := range cases {
+		if got := Initials(in); got != want {
+			t.Errorf("Initials(%q) = %q, want %q", in, got, want)
+		}
+	}
+	st := DefaultStyles()
+	if w := ansi.StringWidth(st.Avatar(1, "Nguyễn Sơn", false)); w != 4 {
+		t.Errorf("avatar width %d", w)
+	}
+	if w := ansi.StringWidth(st.Avatar(2, "Book club", true)); w != 4 {
+		t.Errorf("group avatar width %d", w)
+	}
+	if personIndex(42, "x", 8) != personIndex(42, "y", 8) {
+		t.Error("person color must depend on the ID")
+	}
+}
+
+func TestThemes(t *testing.T) {
+	if ThemeByName("LIGHT").Name != "light" || ThemeByName("nope").Name != "messenger" {
+		t.Fatal("ThemeByName")
+	}
+	if NextTheme("dracula").Name != "messenger" || NextTheme("messenger").Name != "light" {
+		t.Fatal("NextTheme should cycle")
+	}
+	t.Setenv("NO_COLOR", "1")
+	if st := DefaultStyles(); !st.mono || strings.Contains(st.MyBubble.Render("x"), "38;2") {
+		t.Fatal("NO_COLOR must disable colors")
+	}
+}
+
+func TestSaveThemeSetting(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.WriteFile(path, []byte(exampleConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveThemeSetting(path, "dracula"); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	cfg, err := ParseConfig(data)
+	if err != nil || cfg.Theme != "dracula" {
+		t.Fatalf("theme=%q err=%v\n%s", cfg.Theme, err, data)
+	}
+	if strings.Count(string(data), "theme =") != 1 {
+		t.Fatalf("theme line duplicated:\n%s", data)
+	}
+}
+
+func TestOverlayAndBox(t *testing.T) {
+	st := DefaultStyles()
+	b := box("Title", []string{"hello"}, 20, 4, st, true)
+	if len(b) != 4 {
+		t.Fatalf("box has %d lines", len(b))
+	}
+	for _, l := range b {
+		if ansi.StringWidth(l) != 20 {
+			t.Fatalf("box line width %d: %q", ansi.StringWidth(l), ansi.Strip(l))
+		}
+	}
+	base := []string{strings.Repeat("a", 30), strings.Repeat("b", 30), strings.Repeat("c", 30), strings.Repeat("d", 30), strings.Repeat("e", 30)}
+	out := overlay(base, b, 5, 1)
+	for i, l := range out {
+		if ansi.StringWidth(l) != 30 {
+			t.Errorf("line %d width %d: %q", i, ansi.StringWidth(l), ansi.Strip(l))
+		}
+	}
+	if got := ansi.Strip(out[2]); !strings.HasPrefix(got, "bbbbb│hello") && !strings.HasPrefix(got, "ccccc│hello") {
+		t.Errorf("overlay row: %q", got)
+	}
+}
+
+func TestPickerBrowse(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"b.png", "a.JPG", "notes.txt", "anim.gif", ".hidden.png"} {
+		_ = os.WriteFile(filepath.Join(dir, f), []byte("x"), 0o600)
+	}
+	_ = os.Mkdir(filepath.Join(dir, "Album"), 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "Album", "c.jpg"), []byte("x"), 0o600)
+	p := newPicker(pickPhoto, dir)
+	var names []string
+	for _, e := range p.visible() {
+		names = append(names, e.name)
+	}
+	if strings.Join(names, ",") != "..,Album,a.JPG,anim.gif,b.png" {
+		t.Fatalf("photo listing = %v", names)
+	}
+	if p.visible()[p.sel].name != "Album" {
+		t.Fatal("selection should skip ..")
+	}
+	p.key("enter", 5) // into Album
+	if filepath.Base(p.dir) != "Album" {
+		t.Fatalf("dir = %s", p.dir)
+	}
+	if path, _ := p.key("enter", 5); filepath.Base(path) != "c.jpg" {
+		t.Fatalf("chose %q", path)
+	}
+	p.key("backspace", 5) // up
+	p.key("b", 5)         // filter
+	p.key(".", 5)
+	if v := p.visible(); len(v) != 1 || v[0].name != "b.png" {
+		t.Fatalf("filtered = %+v", v)
+	}
+	if _, cancel := p.key("esc", 5); cancel || p.filter != "" {
+		t.Fatal("first Esc clears the filter")
+	}
+	if _, cancel := p.key("esc", 5); !cancel {
+		t.Fatal("second Esc cancels")
+	}
+	g := newPicker(pickGIF, dir)
+	if v := g.visible(); len(v) != 3 || v[2].name != "anim.gif" {
+		t.Fatalf("gif listing = %+v", v)
+	}
+	g.key("tab", 5)
+	for _, r := range "https://x/y.gif" {
+		g.key(string(r), 5)
+	}
+	if url, _ := g.key("enter", 5); url != "https://x/y.gif" {
+		t.Fatalf("link = %q", url)
 	}
 }
 

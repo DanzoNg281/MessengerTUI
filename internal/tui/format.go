@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -13,9 +14,11 @@ import (
 // groupGap is how long a pause starts a new sender header.
 const groupGap = 5 * time.Minute
 
-// Styles holds all colors. Basic ANSI colors follow the terminal theme, so
-// they work on dark and light backgrounds.
+// Styles holds every style the UI uses, built from a Theme.
 type Styles struct {
+	Theme Theme
+	mono  bool
+
 	SectionHeader lipgloss.Style
 	Selected      lipgloss.Style
 	SelectedDim   lipgloss.Style
@@ -34,30 +37,15 @@ type Styles struct {
 	Err           lipgloss.Style
 	Border        lipgloss.Style
 	FocusBorder   lipgloss.Style
+	TitleBar      lipgloss.Style
+	MyBubble      lipgloss.Style
+	TheirBubble   lipgloss.Style
+	Accent        lipgloss.Style
+	Key           lipgloss.Style
 }
 
-func DefaultStyles() Styles {
-	return Styles{
-		SectionHeader: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("5")),
-		Selected:      lipgloss.NewStyle().Reverse(true),
-		SelectedDim:   lipgloss.NewStyle().Underline(true),
-		Unread:        lipgloss.NewStyle().Bold(true),
-		Badge:         lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("1")),
-		Dim:           lipgloss.NewStyle().Faint(true),
-		Title:         lipgloss.NewStyle().Bold(true),
-		Sender:        lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("4")),
-		Me:            lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("2")),
-		MyText:        lipgloss.NewStyle().Foreground(lipgloss.Color("2")),
-		Time:          lipgloss.NewStyle().Faint(true),
-		DateSep:       lipgloss.NewStyle().Faint(true),
-		Placeholder:   lipgloss.NewStyle().Italic(true).Faint(true),
-		OK:            lipgloss.NewStyle().Foreground(lipgloss.Color("2")),
-		Warn:          lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
-		Err:           lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
-		Border:        lipgloss.NewStyle().Faint(true),
-		FocusBorder:   lipgloss.NewStyle().Foreground(lipgloss.Color("6")),
-	}
-}
+// DefaultStyles is the default theme (or monochrome under NO_COLOR).
+func DefaultStyles() Styles { return stylesFor(Themes[0]) }
 
 // DayLabel names the day of t relative to now: Today, Yesterday, a weekday
 // within the last week, or a full date.
@@ -80,6 +68,34 @@ func DayLabel(t, now time.Time) string {
 	return t.Format("Mon, 2 Jan 2006")
 }
 
+// RelTime is a short timestamp: "now", "12m", "14:03" (today) or the day.
+func RelTime(t, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := now.Sub(t)
+	switch {
+	case d < time.Minute && d > -time.Minute:
+		return "now"
+	case d < time.Hour && d > 0:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case sameDay(t, now):
+		return t.Local().Format("15:04")
+	}
+	switch l := DayLabel(t, now); l {
+	case "Yesterday":
+		return "Yesterday"
+	default:
+		if d < 7*24*time.Hour {
+			return t.Local().Format("Mon")
+		}
+	}
+	if t.Year() == now.Year() {
+		return t.Local().Format("2 Jan")
+	}
+	return t.Local().Format("2 Jan 06")
+}
+
 func sameDay(a, b time.Time) bool {
 	y1, m1, d1 := a.Local().Date()
 	y2, m2, d2 := b.Local().Date()
@@ -97,29 +113,36 @@ type MediaSpan struct {
 	Msg, Att  int // indexes into msgs and msgs[Msg].Media
 	StartLine int // first output line of the attachment
 	Lines     int
+	Col       int // cells from the left edge where its lines start
 }
 
-// MediaFunc renders one attachment as display lines (already indented and no
-// wider than width).
+// MediaFunc renders one attachment as display lines (no wider than width).
 type MediaFunc func(msg, att int, md meta.Media, width int) []string
 
-// RenderMessages lays out messages (oldest first) as display lines no wider
-// than width cells: date separators, a sender header when the sender
-// changes or after a pause, and word-wrapped text indented by two cells.
-// Attachments are shown as their placeholder text.
+// RenderOpts customizes RenderMessagesEx.
+type RenderOpts struct {
+	Media    MediaFunc // nil shows placeholders
+	Selected int       // index of the selected message, -1 for none
+}
+
+// RenderMessages lays out messages (oldest first) as chat bubbles no wider
+// than width cells, with date separators and sender headers.
 func RenderMessages(msgs []meta.Message, width int, now time.Time, st Styles) []string {
-	lines, _ := RenderMessagesEx(msgs, width, now, st, nil)
+	lines, _, _ := RenderMessagesEx(msgs, width, now, st, RenderOpts{Selected: -1})
 	return lines
 }
 
-// RenderMessagesEx is RenderMessages with attachments drawn by mediaFn
-// (nil shows placeholders). It also returns where each attachment landed.
-func RenderMessagesEx(msgs []meta.Message, width int, now time.Time, st Styles, mediaFn MediaFunc) ([]string, []MediaSpan) {
-	if width < 8 {
-		width = 8
+// RenderMessagesEx is RenderMessages with attachments drawn by opts.Media.
+// It also returns where each attachment landed and the first line of each
+// message (for scrolling to a selection).
+func RenderMessagesEx(msgs []meta.Message, width int, now time.Time, st Styles, opts RenderOpts) ([]string, []MediaSpan, []int) {
+	if width < 12 {
+		width = 12
 	}
+	maxBubble := max(16, width*3/4)
 	var lines []string
 	var spans []MediaSpan
+	starts := make([]int, len(msgs))
 	var prev *meta.Message
 	for i := range msgs {
 		m := &msgs[i]
@@ -130,54 +153,106 @@ func RenderMessagesEx(msgs []meta.Message, width int, now time.Time, st Styles, 
 			}
 			lines = append(lines, dateSeparator(DayLabel(m.Time, now), width, st))
 		}
-		if newDay || prev.SenderID != m.SenderID || prev.FromMe != m.FromMe || m.Time.Sub(prev.Time) > groupGap {
+		newGroup := newDay || prev.SenderID != m.SenderID || prev.FromMe != m.FromMe || m.Time.Sub(prev.Time) > groupGap
+		if newGroup {
 			if !newDay {
 				lines = append(lines, "")
 			}
-			lines = append(lines, header(m, width, st))
+			lines = append(lines, header(m, width, now, st))
 		}
+		starts[i] = len(lines)
+		selected := opts.Selected == i
+
 		text := m.Text
-		if mediaFn != nil && len(m.Media) > 0 {
+		if opts.Media != nil && len(m.Media) > 0 {
 			text = m.Body
 		}
-		textStyle := lipgloss.NewStyle()
-		if m.FromMe {
-			textStyle = st.MyText
-		}
-		if isPlaceholder(text) {
-			textStyle = st.Placeholder
-		}
-		if mediaFn != nil {
+		if opts.Media != nil {
 			for a, md := range m.Media {
-				ml := mediaFn(i, a, md, width)
-				spans = append(spans, MediaSpan{Msg: i, Att: a, StartLine: len(lines), Lines: len(ml)})
-				lines = append(lines, ml...)
-			}
-		}
-		if text != "" {
-			for _, para := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-				wrapped := ansi.Wrap(sanitize(para), width-2, "")
-				for _, l := range strings.Split(wrapped, "\n") {
-					lines = append(lines, "  "+textStyle.Render(l))
+				ml := opts.Media(i, a, md, width)
+				col := 0
+				if m.FromMe {
+					w := 0
+					for _, l := range ml {
+						w = max(w, ansi.StringWidth(l))
+					}
+					col = max(0, width-w)
+				}
+				spans = append(spans, MediaSpan{Msg: i, Att: a, StartLine: len(lines), Lines: len(ml), Col: col})
+				for _, l := range ml {
+					lines = append(lines, strings.Repeat(" ", col)+l)
 				}
 			}
 		}
+		if text != "" {
+			lines = append(lines, bubble(text, m.FromMe, selected, width, maxBubble, st)...)
+		} else if selected && (opts.Media == nil || len(m.Media) == 0) {
+			lines = append(lines, bubble(" ", m.FromMe, selected, width, maxBubble, st)...)
+		}
 		prev = m
 	}
-	return lines, spans
+	return lines, spans, starts
 }
 
-func header(m *meta.Message, width int, st Styles) string {
-	name, style := m.SenderName, st.Sender
-	if m.FromMe {
-		name, style = "You", st.Me
+// bubble wraps text into a padded, colored block: own messages on the
+// right, others on the left. A selected bubble gets an accent marker.
+func bubble(text string, mine, selected bool, width, maxW int, st Styles) []string {
+	style := st.TheirBubble
+	if mine {
+		style = st.MyBubble
 	}
+	if isPlaceholder(text) {
+		style = style.Italic(true)
+	}
+	var body []string
+	for _, para := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		body = append(body, strings.Split(ansi.Wrap(sanitize(para), maxW-2, ""), "\n")...)
+	}
+	inner := 0
+	for _, l := range body {
+		inner = max(inner, ansi.StringWidth(l))
+	}
+	marker := "  "
+	if selected {
+		marker = st.FocusBorder.Render("▌ ")
+		if mine {
+			marker = st.FocusBorder.Render(" ▐")
+		}
+	}
+	out := make([]string, len(body))
+	for i, l := range body {
+		cell := style.Render(" " + l + strings.Repeat(" ", inner-ansi.StringWidth(l)) + " ")
+		if mine {
+			pad := max(0, width-(inner+2)-2)
+			out[i] = strings.Repeat(" ", pad) + cell + marker
+		} else {
+			out[i] = marker + cell
+		}
+	}
+	return out
+}
+
+// headerTime is "now"/"12m" within the last hour, else the clock time (the
+// date separator above already names the day).
+func headerTime(t, now time.Time) string {
+	if d := now.Sub(t); d < time.Hour && d > -time.Minute {
+		return RelTime(t, now)
+	}
+	return t.Local().Format("15:04")
+}
+
+func header(m *meta.Message, width int, now time.Time, st Styles) string {
+	ts := headerTime(m.Time, now)
+	if m.FromMe {
+		label := st.Time.Render(ts)
+		return strings.Repeat(" ", max(0, width-ansi.StringWidth(ts)-2)) + label
+	}
+	name := m.SenderName
 	if name == "" {
 		name = "Unknown"
 	}
-	ts := m.Time.Local().Format("15:04")
-	name = ansi.Truncate(name, max(1, width-len(ts)-2), "…")
-	return style.Render(name) + "  " + st.Time.Render(ts)
+	name = ansi.Truncate(name, max(1, width-len(ts)-5), "…")
+	return "  " + st.PersonStyle(m.SenderID, m.SenderName).Render(name) + st.Time.Render(" · "+ts)
 }
 
 func dateSeparator(label string, width int, st Styles) string {
@@ -212,6 +287,16 @@ func fit(s string, w int) string {
 	}
 	if pad := w - ansi.StringWidth(s); pad > 0 {
 		s += strings.Repeat(" ", pad)
+	}
+	return s
+}
+
+// fitRight pads s on the left to exactly w cells.
+func fitRight(s string, w int) string {
+	if sw := ansi.StringWidth(s); sw > w {
+		return ansi.Truncate(s, w, "…")
+	} else if sw < w {
+		return strings.Repeat(" ", w-sw) + s
 	}
 	return s
 }

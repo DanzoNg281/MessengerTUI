@@ -174,6 +174,15 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 			return true
 		}
 		c.emitEncrypted(evt.Info, "[couldn't decrypt this message]", "[couldn't decrypt this message]", nil)
+	case *events.ChatPresence:
+		chatID, _ := strconv.ParseInt(evt.Chat.User, 10, 64)
+		senderID, _ := strconv.ParseInt(evt.Sender.User, 10, 64)
+		if senderID != c.me.FBID {
+			c.mu.Lock()
+			name := c.nameLocked(senderID)
+			c.mu.Unlock()
+			c.emit(TypingEvent{ChatID: chatID, SenderID: senderID, Name: name, Typing: evt.State == waTypes.ChatPresenceComposing})
+		}
 	case *events.Connected:
 		c.e2eeReady.Set()
 		c.emit(StatusEvent{Component: "encrypted", Connected: true})

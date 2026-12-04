@@ -376,3 +376,40 @@ func OpenExternal(path string) error {
 	go func() { _ = cmd.Wait() }()
 	return nil
 }
+
+// TailLevel returns the loudness (0-1) of roughly the last tenth of a
+// second of a WAV file that is still being recorded.
+func TailLevel(path string) float64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || st.Size() <= 44 {
+		return 0
+	}
+	const window = 9600 // 0.1 s of 48 kHz 16-bit mono
+	start := max(44, st.Size()-window)
+	start -= (start - 44) % 2
+	buf := make([]byte, st.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+		return 0
+	}
+	n := len(buf) / 2
+	if n == 0 {
+		return 0
+	}
+	var sum float64
+	for i := 0; i < n; i++ {
+		v := float64(int16(binary.LittleEndian.Uint16(buf[2*i:])))
+		sum += v * v
+	}
+	rms := math.Sqrt(sum/float64(n)) / 32768
+	if rms <= 0 {
+		return 0
+	}
+	// Map -50 dBFS..0 dBFS to 0..1 so quiet speech still moves the meter.
+	db := 20 * math.Log10(rms)
+	return math.Max(0, math.Min(1, (db+50)/50))
+}

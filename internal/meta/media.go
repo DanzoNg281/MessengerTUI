@@ -290,6 +290,47 @@ func (c *Client) SendVoice(ctx context.Context, chat Chat, path string, duration
 	return c.sendMedia(ctx, chat, data, att)
 }
 
+// SendGIF sends an animated GIF from a local file.
+func (c *Client) SendGIF(ctx context.Context, chat Chat, path string) (Message, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Message{}, err
+	}
+	if mime := http.DetectContentType(data); mime != "image/gif" {
+		return Message{}, fmt.Errorf("%s isn't a GIF (%s)", filepath.Base(path), mime)
+	}
+	cfg, _, _ := image.DecodeConfig(bytes.NewReader(data))
+	return c.sendMedia(ctx, chat, data, Media{Kind: MediaGIF, MimeType: "image/gif", Width: cfg.Width, Height: cfg.Height, FileName: filepath.Base(path)})
+}
+
+// SendFile sends any file as a document attachment.
+func (c *Client) SendFile(ctx context.Context, chat Chat, path string) (Message, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Message{}, err
+	}
+	mime := http.DetectContentType(data)
+	if ext := media.ExtFor(mime); ext == ".bin" && strings.HasPrefix(mime, "text/plain") {
+		mime = "text/plain"
+	}
+	return c.sendMedia(ctx, chat, data, Media{Kind: MediaFile, MimeType: mime, FileName: filepath.Base(path)})
+}
+
+// FetchURL downloads a GIF or image link (for example a GIPHY link) into
+// the cache so it can be sent like a local file.
+func FetchURL(ctx context.Context, url string) (string, error) {
+	data, err := downloadURL(ctx, url, "image/gif")
+	if err != nil {
+		return "", err
+	}
+	dir, err := media.CacheDir()
+	if err != nil {
+		return "", err
+	}
+	path := media.CachePath(dir, "link:"+url, media.ExtFor(http.DetectContentType(data)))
+	return path, media.WriteFileAtomic(path, data)
+}
+
 func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Media) (Message, error) {
 	m := Message{ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Time: time.Now(), Encrypted: chat.Encrypted, Text: att.Kind.Label()}
 	if chat.Encrypted {
@@ -379,8 +420,13 @@ func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att 
 		return "", fmt.Errorf("not connected to encrypted chats: %w", err)
 	}
 	waType := whatsmeow.MediaImage
-	if att.Kind == MediaVoice {
+	switch att.Kind {
+	case MediaVoice:
 		waType = whatsmeow.MediaAudio
+	case MediaGIF:
+		waType = whatsmeow.MediaVideo // Messenger sends GIFs as looping "videos"
+	case MediaFile:
+		waType = whatsmeow.MediaDocument
 	}
 	up, err := c.e2ee.Upload(ctx, data, waType)
 	if err != nil {
@@ -427,6 +473,25 @@ func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att 
 			},
 		})
 		content.Content = &waConsumerApplication.ConsumerApplication_Content_AudioMessage{AudioMessage: audio}
+	case MediaGIF:
+		video := &waConsumerApplication.ConsumerApplication_VideoMessage{Caption: &waCommon.MessageText{}}
+		err = video.Set(&waMediaTransport.VideoTransport{
+			Integral: &waMediaTransport.VideoTransport_Integral{Transport: transport},
+			Ancillary: &waMediaTransport.VideoTransport_Ancillary{
+				Width:       proto.Uint32(uint32(att.Width)),
+				Height:      proto.Uint32(uint32(att.Height)),
+				GifPlayback: proto.Bool(true),
+				IsHd:        proto.Bool(false),
+			},
+		})
+		content.Content = &waConsumerApplication.ConsumerApplication_Content_VideoMessage{VideoMessage: video}
+	case MediaFile:
+		doc := &waConsumerApplication.ConsumerApplication_DocumentMessage{FileName: proto.String(att.FileName)}
+		err = doc.Set(&waMediaTransport.DocumentTransport{
+			Integral:  &waMediaTransport.DocumentTransport_Integral{Transport: transport},
+			Ancillary: &waMediaTransport.DocumentTransport_Ancillary{},
+		})
+		content.Content = &waConsumerApplication.ConsumerApplication_Content_DocumentMessage{DocumentMessage: doc}
 	default:
 		img := &waConsumerApplication.ConsumerApplication_ImageMessage{Caption: &waCommon.MessageText{}}
 		err = img.Set(&waMediaTransport.ImageTransport{

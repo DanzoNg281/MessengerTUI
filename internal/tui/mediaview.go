@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -60,10 +59,15 @@ type gfx struct {
 	transmitted map[uint32]bool
 	sig         string // placements currently on screen
 	seq         int
+	previews    map[string]*mediaEntry // file picker previews by path
+	spinning    bool
 }
 
+// resetRendered forces pictures to be placed again after a restyle.
+func (g *gfx) resetRendered() { g.sig = "" }
+
 func newGfx(caps termimg.Caps) *gfx {
-	return &gfx{caps: caps, entries: map[string]*mediaEntry{}, transmitted: map[uint32]bool{}}
+	return &gfx{caps: caps, entries: map[string]*mediaEntry{}, transmitted: map[uint32]bool{}, previews: map[string]*mediaEntry{}}
 }
 
 func (g *gfx) entry(key string) *mediaEntry {
@@ -325,7 +329,7 @@ type visibleSpan struct {
 // visibleMedia lists attachments currently on screen in the open chat.
 func (m Model) visibleMedia() []visibleSpan {
 	ch, ok := m.openChat()
-	if !ok || m.showHelp || m.fatal != "" || m.viewer != "" || m.width == 0 {
+	if !ok || m.showHelp || m.showManual || m.fatal != "" || m.viewer != "" || m.width == 0 {
 		return nil
 	}
 	st := m.states[ch.ID]
@@ -391,13 +395,16 @@ func (m Model) afterUpdate() tea.Cmd {
 }
 
 func (m Model) placements(vis []visibleSpan) []placement {
+	if m.pal != nil || m.picker != nil || m.vrec != nil || m.showHelp || m.showManual || m.fatal != "" {
+		return nil
+	}
 	if m.viewer != "" {
 		e := m.gfx.entries[m.viewer]
-		if e == nil || e.img == nil || m.showHelp {
+		if e == nil || e.img == nil {
 			return nil
 		}
 		cols, rows := m.viewerSize(e)
-		return []placement{{key: m.viewer, row: 3, col: m.sidebarWidth() + 3, cols: cols, rows: rows}}
+		return []placement{{key: m.viewer, row: m.msgOriginRow(), col: m.msgOriginCol(), cols: cols, rows: rows}}
 	}
 	var out []placement
 	for _, v := range vis {
@@ -408,8 +415,8 @@ func (m Model) placements(vis []visibleSpan) []placement {
 		if e == nil || e.img == nil {
 			continue
 		}
-		cols, rows := m.imageSize(v.md, e, m.rightWidth()-1)
-		out = append(out, placement{key: v.md.Key(), row: v.firstRow, col: m.sidebarWidth() + 5, cols: cols, rows: rows})
+		cols, rows := m.imageSize(v.md, e, m.contentWidth())
+		out = append(out, placement{key: v.md.Key(), row: v.firstRow, col: m.msgOriginCol() + v.span.Col + 2, cols: cols, rows: rows})
 	}
 	return out
 }
@@ -483,17 +490,13 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 
 func (m Model) viewerSize(e *mediaEntry) (cols, rows int) {
 	b := e.img.Bounds()
-	return termimg.Fit(b.Dx(), b.Dy(), max(m.rightWidth()-3, 4), max(m.bodyHeight()-3, 2), m.gfx.caps.CellW, m.gfx.caps.CellH)
+	return termimg.Fit(b.Dx(), b.Dy(), max(m.contentWidth(), 4), max(m.bodyHeight()-2, 2), m.gfx.caps.CellW, m.gfx.caps.CellH)
 }
 
-func (m Model) renderViewer(w, h int) []string {
-	lines := []string{
-		fit(m.st.FocusBorder.Render("▌")+m.st.Title.Render("Photo")+"  "+m.st.Dim.Render("Esc close · O open in image viewer"), w),
-		m.st.Border.Render(strings.Repeat("─", w)),
-	}
+func (m Model) viewerBody(w, h int) []string {
 	e := m.gfx.entries[m.viewer]
 	if e == nil || e.img == nil {
-		return padLines(append(lines, fit("  Loading…", w)), w, h)
+		return []string{"", m.st.Dim.Render("  Loading…")}
 	}
 	cols, rows := m.viewerSize(e)
 	if m.gfx.caps.Mode == termimg.ModeBlocks || m.gfx.caps.Mode == termimg.ModeOff {
@@ -503,11 +506,9 @@ func (m Model) renderViewer(w, h int) []string {
 			bl = termimg.HalfBlocks(e.img, cols, rows)
 			e.blocks[size] = bl
 		}
-		for _, l := range bl {
-			lines = append(lines, fit(" "+l, w))
-		}
+		return bl
 	}
-	return padLines(lines, w, h)
+	return nil // kitty/sixel draw over the empty area
 }
 
 // --- attachments in the open chat ---
@@ -650,65 +651,6 @@ func tick() tea.Cmd {
 	return tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return tickMsg{} })
 }
 
-// --- recording ---
-
-func (m *Model) startRecording() tea.Cmd {
-	ch, ok := m.openChat()
-	if !ok {
-		m.errText = "Open a chat first"
-		return nil
-	}
-	if ch.Encrypted && m.enc != connUp {
-		m.errText = "Encrypted chats aren't connected yet"
-		return nil
-	}
-	dir, err := media.CacheDir()
-	if err != nil {
-		m.errText = err.Error()
-		return nil
-	}
-	path := filepath.Join(dir, "recording-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".wav")
-	cmd, err := media.Record(path)
-	if err != nil {
-		m.errText = err.Error()
-		return nil
-	}
-	m.rec = &recording{cmd: cmd, path: path, started: time.Now(), chat: ch}
-	m.errText = ""
-	return tick()
-}
-
-func (m *Model) finishRecording(send bool) tea.Cmd {
-	r := m.rec
-	m.rec = nil
-	if r == nil {
-		return nil
-	}
-	media.Stop(r.cmd)
-	if !send {
-		_ = os.Remove(r.path)
-		m.notice = "Recording discarded"
-		return nil
-	}
-	if time.Since(r.started) < time.Second {
-		_ = os.Remove(r.path)
-		m.errText = "Recording too short"
-		return nil
-	}
-	m.sending++
-	c, ctx := m.client, m.ctx
-	return func() tea.Msg {
-		clip, err := media.PrepareVoiceClip(ctx, r.path)
-		_ = os.Remove(r.path)
-		if err != nil {
-			return sentMsg{chat: r.chat, err: err}
-		}
-		msg, err := c.SendVoice(ctx, r.chat, clip.Path, clip.Duration, clip.Waveform)
-		_ = os.Remove(clip.Path)
-		return sentMsg{chat: r.chat, msg: msg, err: err}
-	}
-}
-
 // --- attaching a photo ---
 
 func (m *Model) sendImageCmd(path string) tea.Cmd {
@@ -803,9 +745,12 @@ func (m Model) quit() tea.Cmd {
 	if m.player != nil {
 		media.Stop(m.player.cmd)
 	}
-	if m.rec != nil {
-		media.Stop(m.rec.cmd)
-		_ = os.Remove(m.rec.path)
+	if m.vrec != nil {
+		media.Stop(m.vrec.cmd)
+		if m.vrec.player != nil {
+			media.Stop(m.vrec.player)
+		}
+		_ = os.Remove(m.vrec.path)
 	}
 	if m.gfx.caps.Mode == termimg.ModeKitty {
 		return tea.Sequence(tea.Raw(termimg.KittyFreeAll), tea.Quit)
