@@ -37,10 +37,12 @@ both plain and end-to-end encrypted chats.
 cmd/messenger-tui/   CLI entry point and subcommands (no args = full-screen TUI)
 internal/session/    browser sign-in (chromedp) and session.json storage
 internal/meta/       the ONLY package importing messagix/whatsmeow: chats, history,
-                     live events, sending, E2EE, media download/upload, typing events
+                     live events, sending, E2EE, read receipts, media download/upload,
+                     typing events, and 1:1 E2EE sent-message history backup
+internal/giphy/      live GIPHY search, trending, keyless oEmbed resolution, preview/GIF cache
 internal/media/      cache dir, audio play/record via system tools, WAV/waveform, AAC convert
 internal/termimg/    terminal graphics: kitty, sixel, half-blocks, detection
-internal/tui/        Bubble Tea UI (model/view, themes, palette, picker, bubbles, config)
+internal/tui/        Bubble Tea UI (model/view, themes, icons, palette, picker, GIF search, config)
 ```
 
 Keep all messagix/whatsmeow usage inside `internal/meta`. The TUI uses only its types
@@ -58,7 +60,7 @@ go vet ./... && go test ./...
 
 Environment variables: `MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off`,
 `MESSENGER_TUI_DEBUG=1` (logs go to `~/.config/messenger-tui/debug.log` in the TUI),
-`MESSENGER_TUI_BROWSER` (Chrome path), `NO_COLOR`.
+`MESSENGER_TUI_BROWSER` (Chrome path), `GIPHY_API_KEY` (overrides `giphy_api_key`), `NO_COLOR`.
 
 To check the TUI visually, run it in tmux and grab the screen with `capture-pane -p`
 at a few sizes (80×24, 130×40). tmux only shows half-block images.
@@ -70,6 +72,7 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
   `config.toml`, `browser-profile/`, `debug.log`.
 - `~/.cache/messenger-tui/media` (0700): downloaded attachments. `logout` clears it.
 - `config.toml` keys: `theme` ("messenger", "light", "dracula"), `recent_count`,
+  `giphy_api_key` (optional free key from `developers.giphy.com`),
   and `[[category]]` with `name` and `chats` (names or IDs). A commented example is
   created on first run. Ctrl+Space t writes `theme`.
 
@@ -87,6 +90,13 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
 5. Themes, chat bubbles, initials badges, rounded panes, **Ctrl+Space command palette**,
    attach menu (photo/GIF/file browser with preview, voice recorder with level meter),
    copy message, typing indicator, shortcuts sheet and built-in manual.
+6. UI review and bug fixes (kitty/sixel popup clearing, distinct kitty placement IDs,
+   long URL hardwrapping, overlay paste/wheel isolation, voice retry, 80×24/60×16 layouts),
+   cohesive 1-cell monochrome icon refresh with CJK-safe group initials and blended avatar
+   selection edges, mouse click support (photos/media, sidebar rows, panes, attach bar),
+   live GIPHY search popup (`Ctrl+G` / `Ctrl+Space g`) with keyless `giphy.com` oEmbed,
+   real startup unread counts, seen/read receipts (`MarkRead` + `ReadEvent`/`ChatsEvent`),
+   and 1:1 E2EE sent-message history backup.
 
 ## Key map (TUI)
 
@@ -95,7 +105,11 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
 - Tab/Shift+Tab switch panes. Chat list: j/k, Enter open + type, Space open, h/l collapse.
 - Messages: `[` `]` select message, `{` `}` jump between attachments, y copy,
   Enter/o view or play, p play/stop, O open externally, g/G top/bottom.
-- Compose: Enter sends, Alt+Enter new line, Esc back. Ctrl+F photo, Ctrl+R voice.
+- Compose: Enter sends, Alt+Enter new line, Esc back. Ctrl+F photo, Ctrl+G GIF search,
+  Ctrl+R voice.
+- Mouse: click photos/GIFs/voice/files to view or play, click sidebar chats and section
+  headers to open or collapse, click the attach bar actions (`+ ^Space`, photo, voice, GIF,
+  file), click panes to switch focus, and use the wheel to scroll panes and overlays.
 - Palette keys live in `internal/tui/palette.go` (`Commands`). A test checks there are no duplicate keys.
 
 ## Gotchas
@@ -117,17 +131,17 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
   in `view.go`/`format.go`, so keep these in sync when the layout changes. Popups hide
   kitty placements.
 - Copy uses OSC 52 plus Klipper over D-Bus (`qdbus6`). wl-copy/xclip are used if installed.
-- There's no GIF search: Messenger's GraphQL query isn't in mautrix-meta, and GIPHY/Tenor
-  need an API key. Local .gif files and pasted GIF links (downloaded, then sent) work.
-  Sending stickers and calls aren't supported.
+- Live GIPHY search and trending need a free API key from `developers.giphy.com`
+  (`GIPHY_API_KEY` or `giphy_api_key` in `config.toml`). Without a key, pasting any
+  `giphy.com` or `gph.is` link still resolves via keyless oEmbed, and local `.gif` files
+  and direct GIF links also work. Sending stickers and calls aren't supported.
+- Sent 1:1 E2EE messages are uploaded to Messenger's encrypted history backup in the
+  background when enrolled. E2EE group backup upload isn't supported by `mautrix-meta`'s
+  `labyrinth_1_1` endpoint and is skipped cleanly.
 - The TUI hasn't been checked in real Konsole by an agent. Graphics and colors were only
   seen through tmux.
 
 ## Backlog ideas
 
-- Seen/read receipts, so opening a chat clears unread on the phone too.
-- Real unread counts at startup.
-- Click a photo with the mouse to open it.
-- GIF search if Truong gets an API key.
-- Uploading sent encrypted messages to Messenger's encrypted history backup.
 - Move to a tagged mautrix-meta release.
+- E2EE group sent-message history backup if `mautrix-meta` adds support.
