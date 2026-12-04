@@ -202,13 +202,20 @@ func (c *Client) MarkRead(ctx context.Context, chat Chat) error {
 
 	target := chat
 	var hasUnread bool
+	var wasUnread bool
 	var watermarkMs int64
+	var prevReadMs int64
+	var snapUnread int
 	if ch != nil {
 		target = *ch
-		hasUnread = ch.Unread || ch.UnreadCount > 0 || (ch.lastActMs > 0 && ch.lastReadMs < ch.lastActMs) || len(pending) > 0
+		prevReadMs = ch.lastReadMs
+		snapUnread = ch.UnreadCount
+		wasUnread = ch.Unread || ch.UnreadCount > 0 || (ch.lastActMs > 0 && ch.lastReadMs < ch.lastActMs)
+		hasUnread = wasUnread || len(pending) > 0
 		watermarkMs = max(ch.lastActMs, ch.LastActivity.UnixMilli(), chat.LastActivity.UnixMilli())
 	} else {
-		hasUnread = chat.Unread || chat.UnreadCount > 0 || len(pending) > 0
+		wasUnread = chat.Unread || chat.UnreadCount > 0
+		hasUnread = wasUnread || len(pending) > 0
 		watermarkMs = chat.LastActivity.UnixMilli()
 	}
 	c.mu.Unlock()
@@ -234,7 +241,7 @@ func (c *Client) MarkRead(ctx context.Context, chat Chat) error {
 		}
 		sentAny = true
 	} else {
-		if openKey != 0 && watermarkMs > 0 && c.plainConnected() {
+		if openKey != 0 && watermarkMs > prevReadMs && c.plainConnected() {
 			if err := c.sendPlainMarkRead(ctx, openKey, watermarkMs, 95); err != nil {
 				return fmt.Errorf("marking encrypted chat read: %w", err)
 			}
@@ -291,6 +298,7 @@ func (c *Client) MarkRead(ctx context.Context, chat Chat) error {
 	if watermarkMs > 0 {
 		readAt = time.UnixMilli(watermarkMs)
 	}
+	emitRead := wasUnread
 	c.mu.Lock()
 	c.removeUnreadE2EELocked(target.ID, sentIDs)
 	if ch := c.chats[target.ID]; ch != nil {
@@ -300,9 +308,16 @@ func (c *Client) MarkRead(ctx context.Context, chat Chat) error {
 		if ch.lastActMs == 0 || ch.lastActMs <= ch.lastReadMs {
 			ch.Unread = false
 			ch.UnreadCount = 0
+		} else {
+			emitRead = false
+			if ch.UnreadCount > 0 {
+				ch.UnreadCount = max(1, ch.UnreadCount-max(snapUnread, len(sentIDs)))
+			}
 		}
 	}
 	c.mu.Unlock()
-	c.emit(ReadEvent{ChatID: target.ID, ReadAt: readAt})
+	if emitRead {
+		c.emit(ReadEvent{ChatID: target.ID, ReadAt: readAt})
+	}
 	return nil
 }

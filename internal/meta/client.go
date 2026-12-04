@@ -294,7 +294,6 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 			readMs:         t.LastReadWatermarkTimestampMs,
 			hasUnreadCount: true,
 			unreadCount:    int(t.UnreadMessageCount),
-			authoritative:  true,
 		})
 		if t.UnreadMessageCount > 0 {
 			serverCountSet[key] = true
@@ -303,13 +302,12 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	}
 	for _, t := range tbl.LSUpdateOrInsertThread {
 		c.upsertChatLocked(threadUpdate{
-			key:           c.chatKeyLocked(t.ThreadKey),
-			threadType:    t.ThreadType,
-			name:          t.ThreadName,
-			snippet:       t.Snippet,
-			lastActMs:     t.LastActivityTimestampMs,
-			readMs:        t.LastReadWatermarkTimestampMs,
-			authoritative: true,
+			key:        c.chatKeyLocked(t.ThreadKey),
+			threadType: t.ThreadType,
+			name:       t.ThreadName,
+			snippet:    t.Snippet,
+			lastActMs:  t.LastActivityTimestampMs,
+			readMs:     t.LastReadWatermarkTimestampMs,
 		})
 		chatsChanged = true
 	}
@@ -438,7 +436,6 @@ type threadUpdate struct {
 	readMs         int64
 	hasUnreadCount bool
 	unreadCount    int
-	authoritative  bool
 }
 
 func (c *Client) upsertChatLocked(u threadUpdate) {
@@ -461,38 +458,26 @@ func (c *Client) upsertChatLocked(u threadUpdate) {
 	if u.snippet != "" {
 		ch.Snippet = u.snippet
 	}
-	if u.authoritative {
-		if u.lastActMs > 0 && u.lastActMs >= ch.lastActMs {
-			ch.lastActMs = u.lastActMs
-			ch.LastActivity = time.UnixMilli(u.lastActMs)
-			if u.readMs > 0 {
-				ch.lastReadMs = u.readMs
-			}
-		} else if u.readMs > ch.lastReadMs {
-			ch.lastReadMs = u.readMs
-		}
-	} else {
-		if u.lastActMs > ch.lastActMs {
-			ch.lastActMs = u.lastActMs
-			ch.LastActivity = time.UnixMilli(u.lastActMs)
-		}
-		if u.readMs > ch.lastReadMs {
-			ch.lastReadMs = u.readMs
-		}
+	if u.lastActMs > ch.lastActMs {
+		ch.lastActMs = u.lastActMs
+		ch.LastActivity = time.UnixMilli(u.lastActMs)
+	}
+	if u.readMs > ch.lastReadMs {
+		ch.lastReadMs = u.readMs
+	}
+	if ch.lastActMs > 0 && ch.lastReadMs >= ch.lastActMs {
+		ch.Unread = false
+		ch.UnreadCount = 0
+		delete(c.unreadE2EE, u.key)
+		return
 	}
 	if u.hasUnreadCount && u.unreadCount > 0 {
 		ch.Unread = true
 		ch.UnreadCount = u.unreadCount
 		return
 	}
-	if ch.lastActMs > 0 {
-		if ch.lastReadMs < ch.lastActMs {
-			ch.Unread = true
-		} else {
-			ch.Unread = false
-			ch.UnreadCount = 0
-			delete(c.unreadE2EE, u.key)
-		}
+	if ch.lastActMs > 0 && ch.lastReadMs < ch.lastActMs {
+		ch.Unread = true
 	}
 }
 

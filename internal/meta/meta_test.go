@@ -442,7 +442,7 @@ func TestMarkReadPreservesNewerInFlightMessage(t *testing.T) {
 				ThreadType:                   table.ONE_TO_ONE,
 				LastActivityTimestampMs:      5000,
 				LastReadWatermarkTimestampMs: 2000,
-				UnreadMessageCount:           1,
+				UnreadMessageCount:           2,
 			},
 		},
 	}, true)
@@ -459,8 +459,119 @@ func TestMarkReadPreservesNewerInFlightMessage(t *testing.T) {
 		t.Fatalf("MarkRead error: %v", err)
 	}
 	ch := findChat(t, c, 750)
-	if !ch.Unread {
-		t.Fatalf("expected chat to remain unread for newer in-flight message, got %+v", ch)
+	if !ch.Unread || ch.UnreadCount != 1 {
+		t.Fatalf("expected chat to remain unread with UnreadCount=1 for newer in-flight message, got %+v", ch)
+	}
+	for _, evt := range drainEvents(c) {
+		if _, ok := evt.(ReadEvent); ok {
+			t.Fatalf("unexpected ReadEvent emitted when newer message arrived in flight: %#v", evt)
+		}
+	}
+}
+
+func TestStaleThreadSyncDoesNotRegressReadState(t *testing.T) {
+	c := newTestClient(100)
+	c.plainReady.Set()
+	c.markReadPlain = func(_ context.Context, _, _, _ int64) error { return nil }
+
+	c.applyTable(&table.LSTable{
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+			{
+				ThreadKey:                    760,
+				ThreadType:                   table.ONE_TO_ONE,
+				LastActivityTimestampMs:      5000,
+				LastReadWatermarkTimestampMs: 2000,
+				UnreadMessageCount:           3,
+			},
+		},
+	}, true)
+
+	if err := c.MarkRead(context.Background(), findChat(t, c, 760)); err != nil {
+		t.Fatalf("MarkRead error: %v", err)
+	}
+	drainEvents(c)
+
+	// Stale server snapshot echoing the same LastActivityTimestampMs with older watermark.
+	c.applyTable(&table.LSTable{
+		LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+			{
+				ThreadKey:                    760,
+				ThreadType:                   table.ONE_TO_ONE,
+				LastActivityTimestampMs:      5000,
+				LastReadWatermarkTimestampMs: 2000,
+				UnreadMessageCount:           3,
+			},
+		},
+		LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{
+			{
+				ThreadKey:                    760,
+				ThreadType:                   table.ONE_TO_ONE,
+				LastActivityTimestampMs:      5000,
+				LastReadWatermarkTimestampMs: 2000,
+			},
+		},
+	}, false)
+
+	ch := findChat(t, c, 760)
+	if ch.Unread || ch.UnreadCount != 0 {
+		t.Fatalf("stale sync resurrected unread state: %+v", ch)
+	}
+}
+
+func TestMarkReadE2EESkipsRedundantSyncGroup95OnFlush(t *testing.T) {
+	c := newTestClient(100)
+	plainCount := 0
+	e2eeCount := 0
+	c.markReadPlain = func(_ context.Context, _, _, _ int64) error {
+		plainCount++
+		return nil
+	}
+	c.markReadE2EE = func(_ context.Context, _ []string, _ time.Time, _, _ waTypes.JID) error {
+		e2eeCount++
+		return nil
+	}
+	c.plainReady.Set() // only plain connected initially
+
+	c.applyTable(&table.LSTable{
+		LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{
+			{
+				ThreadKey:                    9200,
+				ThreadJID:                    820,
+				ThreadType:                   table.ENCRYPTED_OVER_WA_ONE_TO_ONE,
+				LastActivityTimestampMS:      10000,
+				LastReadWatermarkTimestampMS: 5000,
+			},
+		},
+	}, false)
+	c.emitEncrypted(waTypes.MessageInfo{
+		MessageSource: waTypes.MessageSource{
+			Chat:   waTypes.NewJID("820", waTypes.MessengerServer),
+			Sender: waTypes.NewJID("820", waTypes.MessengerServer),
+		},
+		ID:        "pending-wa-1",
+		Timestamp: time.Unix(10, 0),
+	}, "hey", "hey", nil)
+	drainEvents(c)
+
+	// First MarkRead sends sync group 95 only (E2EE not connected yet).
+	if err := c.MarkRead(context.Background(), findChat(t, c, 820)); err != nil {
+		t.Fatalf("first MarkRead error: %v", err)
+	}
+	if plainCount != 1 || e2eeCount != 0 {
+		t.Fatalf("after first MarkRead: plain=%d e2ee=%d, want 1/0", plainCount, e2eeCount)
+	}
+	drainEvents(c)
+
+	// Once E2EE connects, follow-up MarkRead flushes WA receipt without resending sync group 95.
+	c.e2eeReady.Set()
+	if err := c.MarkRead(context.Background(), findChat(t, c, 820)); err != nil {
+		t.Fatalf("second MarkRead error: %v", err)
+	}
+	if plainCount != 1 || e2eeCount != 1 {
+		t.Fatalf("after second MarkRead: plain=%d e2ee=%d, want 1/1", plainCount, e2eeCount)
+	}
+	if evts := drainEvents(c); len(evts) != 0 {
+		t.Fatalf("expected no duplicate ReadEvent on WA receipt flush, got %#v", evts)
 	}
 }
 
