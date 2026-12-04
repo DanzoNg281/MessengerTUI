@@ -261,9 +261,13 @@ func KittyTransmit(id uint32, img image.Image) (string, error) {
 }
 
 // KittyPlace shows image id at 1-based screen row/col scaled to cols x rows
-// cells, without moving the cursor.
-func KittyPlace(id uint32, row, col, cols, rows int) string {
-	return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,p=1,c=%d,r=%d,C=1,q=2\x1b\\\x1b8", row, col, id, cols, rows)
+// cells, without moving the cursor. placementID distinguishes multiple
+// placements of the same image on screen (0 omits p= for an anonymous placement).
+func KittyPlace(id, placementID uint32, row, col, cols, rows int) string {
+	if placementID > 0 {
+		return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,p=%d,c=%d,r=%d,C=1,q=2\x1b\\\x1b8", row, col, id, placementID, cols, rows)
+	}
+	return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,c=%d,r=%d,C=1,q=2\x1b\\\x1b8", row, col, id, cols, rows)
 }
 
 // KittyClear removes all placements but keeps uploaded images.

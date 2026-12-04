@@ -327,7 +327,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			e.sixel[msg.size] = msg.seq
 			delete(e.sixing, msg.size)
 		}
-		m.gfx.sig = "" // force a redraw with the new picture
+		m.gfx.dirty = true // force a redraw with the new picture
 		return m, nil
 	case gfxSyncMsg:
 		return m, m.syncGraphics(msg.seq)
@@ -376,7 +376,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
-		m.gfx.sig = "" // pictures must be placed again
+		m.gfx.dirty = true // pictures must be placed again
 		return m, nil
 
 	case openedMsg:
@@ -471,7 +471,41 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.MouseWheelMsg:
 		return m.handleWheel(msg)
 
+	case tea.MouseClickMsg:
+		return m.handleClick(msg)
+
 	case tea.PasteMsg:
+		if m.fatal != "" || m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" {
+			return m, nil
+		}
+		if m.pal != nil {
+			text := sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " "))
+			if text != "" {
+				m.pal.searching = true
+				m.pal.query += text
+				m.pal.sel, m.pal.top = 0, 0
+			}
+			return m, nil
+		}
+		if m.picker != nil {
+			text := strings.TrimSpace(sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")))
+			if text != "" {
+				if m.picker.typing {
+					m.picker.input += text
+					m.picker.err = ""
+				} else if strings.HasPrefix(text, "http://") || strings.HasPrefix(text, "https://") || strings.HasPrefix(text, "/") || strings.HasPrefix(text, "~/") {
+					m.picker.typing = true
+					m.picker.input = text
+					m.picker.err = ""
+				} else {
+					m.picker.filter += text
+					m.picker.sel = 0
+					m.picker.err = ""
+					return m, m.previewCmd()
+				}
+			}
+			return m, nil
+		}
 		if m.focus == focusCompose {
 			var cmd tea.Cmd
 			m.compose, cmd = m.compose.Update(msg)
@@ -636,6 +670,10 @@ func (m *Model) loadOlder() tea.Cmd {
 }
 
 func (m *Model) activate(ch meta.Chat) tea.Cmd {
+	if m.openID != ch.ID {
+		m.selMsg = ""
+		m.selAtt = ""
+	}
 	m.openID = ch.ID
 	m.unread[ch.ID] = 0
 	m.readHere[ch.ID] = true
@@ -764,7 +802,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		c, closePal := m.pal.key(k)
 		if closePal {
 			m.pal = nil
-			m.gfx.sig = ""
 		}
 		if c != nil {
 			return m.runCommand(c.ID)
@@ -778,19 +815,22 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleRecorderKey(k)
 	}
 	if m.showHelp || m.showManual {
+		page := max(m.bodyHeight()-4, 1)
 		switch k {
 		case "esc", "q", "?", "enter":
 			m.showHelp, m.showManual = false, false
 		case "j", "down":
-			m.docTop++
+			m.docTop = min(m.docTop+1, m.maxDocTop())
 		case "k", "up":
 			m.docTop = max(m.docTop-1, 0)
 		case "pgdown", "space", " ", "f":
-			m.docTop += m.bodyHeight() - 4
+			m.docTop = min(m.docTop+page, m.maxDocTop())
 		case "pgup", "b":
-			m.docTop = max(m.docTop-(m.bodyHeight()-4), 0)
+			m.docTop = max(m.docTop-page, 0)
 		case "g", "home":
 			m.docTop = 0
+		case "G", "end":
+			m.docTop = m.maxDocTop()
 		case "m":
 			m.showHelp, m.showManual, m.docTop = false, true, 0
 		}
@@ -869,6 +909,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
+				if ch.Encrypted && m.enc != connUp {
+					m.errText = "Encrypted chats aren't connected yet; try again in a moment."
+					return m, nil
+				}
 				m.compose.Reset()
 				return m, m.sendImageCmd(path)
 			}
@@ -989,7 +1033,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.copySelected()
 	case "enter", "o":
 		if msg, ok := m.selectedMessage(); ok && len(msg.Media) > 0 {
-			m.selAtt = msg.Media[0].Key()
+			m.selAtt = mediaKey(msg.Media[0])
 			return m, m.openSelected(false)
 		}
 		if k == "o" && len(m.chatMedia()) > 0 {
@@ -1004,7 +1048,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.openSelected(true)
 	case "p", "space", " ":
 		if md, ok := m.selectedMedia(); ok && md.Kind == meta.MediaVoice {
-			m.selAtt = md.Key()
+			m.selAtt = mediaKey(md)
 			return m, m.togglePlay(md)
 		}
 		if m.player != nil {
@@ -1030,27 +1074,153 @@ func (m *Model) maybeLoadOlder() tea.Cmd {
 	return nil
 }
 
-// handleWheel scrolls whichever pane is under the pointer, so the wheel
-// works without first moving focus there with Tab.
+func (m Model) maxDocTop() int {
+	cw := m.contentWidth()
+	area := max(m.bodyHeight()-2, 1)
+	var lines []string
+	switch {
+	case m.showHelp:
+		lines = m.helpLines(cw)
+	case m.showManual:
+		lines = m.manualLines(cw)
+	default:
+		return 0
+	}
+	return max(len(lines)-area, 0)
+}
+
+// handleWheel scrolls whichever pane or overlay is active.
 func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	if m.showHelp || m.fatal != "" {
+	if m.fatal != "" || m.vrec != nil || m.viewer != "" {
 		return m, nil
 	}
 	const step = 3
-	d := 0
+	up := false
 	switch msg.Button {
 	case tea.MouseWheelUp:
-		d = step
+		up = true
 	case tea.MouseWheelDown:
-		d = -step
+		up = false
 	default:
 		return m, nil
+	}
+	if m.pal != nil {
+		items := m.pal.items()
+		if up {
+			m.pal.sel = max(m.pal.sel-1, 0)
+		} else {
+			m.pal.sel = min(m.pal.sel+1, max(len(items)-1, 0))
+		}
+		return m, nil
+	}
+	if m.picker != nil {
+		if !m.picker.typing {
+			v := m.picker.visible()
+			if up {
+				m.picker.sel = max(m.picker.sel-step, 0)
+			} else {
+				m.picker.sel = min(m.picker.sel+step, max(len(v)-1, 0))
+			}
+			return m, m.previewCmd()
+		}
+		return m, nil
+	}
+	if m.showHelp || m.showManual {
+		if up {
+			m.docTop = max(m.docTop-step, 0)
+		} else {
+			m.docTop = min(m.docTop+step, m.maxDocTop())
+		}
+		return m, nil
+	}
+	d := -step
+	if up {
+		d = step
 	}
 	if msg.X < m.sidebarWidth() {
 		m.moveSel(-d)
 		return m, nil
 	}
 	return m, m.scroll(d)
+}
+
+// handleClick handles left mouse clicks on sidebar items, attachments, and panes.
+func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if msg.Button != tea.MouseLeft || m.fatal != "" || m.overlayOpen() {
+		return m, nil
+	}
+	if msg.Y < 1 || msg.Y > m.bodyHeight() {
+		return m, nil
+	}
+	// Sidebar click.
+	if msg.X < m.sidebarWidth() {
+		if msg.Y == 2 {
+			m.filtering = true
+			m.focus = focusSidebar
+			m.compose.Blur()
+			m.rebuildRows()
+			return m, m.filter.Focus()
+		}
+		if msg.Y >= 3 && msg.Y < 3+m.sidebarRowsHeight() {
+			relY := msg.Y - 3
+			y := 0
+			for i := m.sideTop; i < len(m.rows) && y < m.sidebarRowsHeight(); i++ {
+				h := rowLines(m.rows[i])
+				if relY >= y && relY < y+h {
+					m.sel = i
+					m.clampSidebar()
+					r := m.rows[i]
+					if r.header {
+						m.collapsed[r.section.Key] = !m.collapsed[r.section.Key]
+						m.rebuildRows()
+						return m, m.setFocus(focusSidebar)
+					}
+					if m.filtering {
+						m.filtering = false
+						m.filter.SetValue("")
+						m.filter.Blur()
+					}
+					cmd := m.activate(r.chat)
+					return m, tea.Batch(cmd, m.setFocus(focusSidebar))
+				}
+				y += h
+			}
+		}
+		return m, m.setFocus(focusSidebar)
+	}
+
+	// Right pane click.
+	msgTopY := m.msgOriginRow() - 1
+	msgBotY := msgTopY + m.msgAreaHeight() - 1
+	if msg.Y >= msgTopY && msg.Y <= msgBotY {
+		if ch, ok := m.openChat(); ok {
+			row := msg.Y + 1
+			col := msg.X + 1
+			minRow := m.msgOriginRow()
+			maxRow := m.msgOriginRow() + m.msgAreaHeight() - 1
+			for _, v := range m.visibleMedia() {
+				r0 := max(v.firstRow, minRow)
+				r1 := min(v.firstRow+v.span.Lines-1, maxRow)
+				c0 := m.msgOriginCol() + v.span.Col
+				c1 := c0 + max(v.span.Width, 1) - 1
+				if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
+					focusCmd := m.setFocus(focusMessages)
+					if st := m.states[ch.ID]; st != nil && v.span.Msg < len(st.msgs) {
+						m.selMsg = messageKey(st.msgs[v.span.Msg])
+					}
+					m.selAtt = mediaKey(v.md)
+					return m, tea.Batch(focusCmd, m.openSelected(false))
+				}
+			}
+		}
+		return m, m.setFocus(focusMessages)
+	}
+	if msg.Y > msgBotY {
+		if _, ok := m.openChat(); ok {
+			return m, m.setFocus(focusCompose)
+		}
+	}
+	return m, m.setFocus(focusMessages)
 }
 
 func (m *Model) selectKey(k string) {

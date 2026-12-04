@@ -7,7 +7,83 @@ import (
 	"unicode"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
+
+// IconSet holds every UI glyph. Every icon is strictly 1 display cell wide so
+// alignment stays consistent across Konsole, kitty, tmux, and NO_COLOR.
+type IconSet struct {
+	Brand     string
+	Search    string
+	Encrypted string
+	Group     string
+	Plus      string
+	Photo     string
+	Voice     string
+	GIF       string
+	File      string
+	Video     string
+	Folder    string
+	Item      string
+	Command   string
+	Play      string
+	Stop      string
+	Dot       string
+	DotHollow string
+	Expanded  string
+	Collapsed string
+	Close     string
+}
+
+// Icons is the cohesive 1-cell monochrome glyph set used throughout the TUI.
+var Icons = IconSet{
+	Brand:     "✦",
+	Search:    "⌕",
+	Encrypted: "◈",
+	Group:     "≡",
+	Plus:      "+",
+	Photo:     "▣",
+	Voice:     "♪",
+	GIF:       "✦",
+	File:      "▤",
+	Video:     "▶",
+	Folder:    "▸",
+	Item:      "▫",
+	Command:   "⌘",
+	Play:      "▶",
+	Stop:      "■",
+	Dot:       "●",
+	DotHollow: "○",
+	Expanded:  "▾",
+	Collapsed: "▸",
+	Close:     "✕",
+}
+
+// All returns every named icon in the set (used by width tests).
+func (i IconSet) All() map[string]string {
+	return map[string]string{
+		"Brand":     i.Brand,
+		"Search":    i.Search,
+		"Encrypted": i.Encrypted,
+		"Group":     i.Group,
+		"Plus":      i.Plus,
+		"Photo":     i.Photo,
+		"Voice":     i.Voice,
+		"GIF":       i.GIF,
+		"File":      i.File,
+		"Video":     i.Video,
+		"Folder":    i.Folder,
+		"Item":      i.Item,
+		"Command":   i.Command,
+		"Play":      i.Play,
+		"Stop":      i.Stop,
+		"Dot":       i.Dot,
+		"DotHollow": i.DotHollow,
+		"Expanded":  i.Expanded,
+		"Collapsed": i.Collapsed,
+		"Close":     i.Close,
+	}
+}
 
 // Theme is a named color scheme.
 type Theme struct {
@@ -97,8 +173,9 @@ func personIndex(id int64, name string, n int) int {
 	return int(h.Sum32() % uint32(n))
 }
 
-// Initials returns up to two letters for an avatar: first letters of the
-// first and last words ("Nguyễn Thị Mỹ" -> "NM").
+// Initials returns up to two display cells of letters for an avatar: first
+// letters of the first and last words ("Nguyễn Thị Mỹ" -> "NM"). Wide CJK
+// characters are clamped to a single rune so the badge stays 2 cells wide.
 func Initials(name string) string {
 	words := strings.FieldsFunc(name, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
 	switch len(words) {
@@ -106,13 +183,21 @@ func Initials(name string) string {
 		return "?"
 	case 1:
 		r := []rune(words[0])
-		if len(r) >= 2 {
-			return strings.ToUpper(string(r[:2]))
+		a := strings.ToUpper(string(r[0]))
+		if len(r) >= 2 && ansi.StringWidth(a) == 1 {
+			b := strings.ToUpper(string(r[1]))
+			if ansi.StringWidth(b) == 1 {
+				return a + b
+			}
 		}
-		return strings.ToUpper(string(r))
+		return a
 	}
 	first, last := []rune(words[0]), []rune(words[len(words)-1])
-	return strings.ToUpper(string(first[0]) + string(last[0]))
+	a, b := strings.ToUpper(string(first[0])), strings.ToUpper(string(last[0]))
+	if ansi.StringWidth(a)+ansi.StringWidth(b) <= 2 {
+		return a + b
+	}
+	return a
 }
 
 // styles builds Styles for a theme (or monochrome under NO_COLOR).
@@ -187,18 +272,28 @@ func (s Styles) PersonStyle(id int64, name string) lipgloss.Style {
 
 // Avatar draws a pill-shaped initials badge, 4 cells wide.
 func (s Styles) Avatar(id int64, name string, group bool) string {
+	return s.AvatarOn(id, name, group, lipgloss.Style{}, false)
+}
+
+// AvatarOn draws Avatar with its outer half-block edges blended onto rowBg
+// when selected so selected sidebar rows have no dark background gaps.
+func (s Styles) AvatarOn(id int64, name string, group bool, rowBg lipgloss.Style, selected bool) string {
 	ini := Initials(name)
-	if group {
-		ini = "👥"
-	}
-	if len([]rune(ini)) == 1 && !group {
-		ini += " "
+	if w := ansi.StringWidth(ini); w < 2 {
+		ini += strings.Repeat(" ", 2-w)
 	}
 	if s.mono {
-		return "[" + ini + "]"
+		pill := "[" + ini + "]"
+		if selected {
+			return lipgloss.NewStyle().Reverse(true).Render(pill)
+		}
+		return pill
 	}
 	col := lipgloss.Color(s.Theme.People[personIndex(id, name, len(s.Theme.People))])
 	edge := lipgloss.NewStyle().Foreground(col)
+	if selected {
+		edge = edge.Background(rowBg.GetBackground())
+	}
 	mid := lipgloss.NewStyle().Background(col).Foreground(lipgloss.Color("#FFFFFF")).Bold(true)
 	return edge.Render("▐") + mid.Render(ini) + edge.Render("▌")
 }

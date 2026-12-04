@@ -60,22 +60,29 @@ func filepathExt(p string) string { return filepath.Ext(p) }
 
 // busy reports whether a spinner should animate.
 func (m Model) busy() bool {
-	if m.phase != "" || m.sending > 0 || m.loadingMore || m.client == nil || m.vrec != nil {
+	if m.phase != "" || m.sending > 0 || m.loadingMore || m.client == nil {
 		return true
 	}
-	if m.plain == connPending || m.enc == connPending {
+	if m.vrec != nil && (m.vrec.state == recRecording || m.vrec.state == recSending) {
+		return true
+	}
+	if m.plain == connPending || (m.plain == connUp && m.enc == connPending) {
 		return true
 	}
 	if ch, ok := m.openChat(); ok {
-		if st := m.states[ch.ID]; st == nil || st.loading {
+		if st := m.states[ch.ID]; st != nil && st.loading {
 			return true
 		}
 		if t, ok := m.typing[ch.ID]; ok && time.Now().Before(t.until) {
 			return true
 		}
 	}
-	if m.picker != nil {
-		return true
+	if m.picker != nil && m.picker.kind != pickFile {
+		if path := m.picker.currentPath(); path != "" && photoExts[strings.ToLower(filepathExt(path))] {
+			if e := m.gfx.previews[path]; e != nil && e.img == nil && e.err == nil {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -88,7 +95,6 @@ func spinTick() tea.Cmd {
 
 func (m Model) openPalette() (Model, tea.Cmd) {
 	m.pal = &palette{}
-	m.gfx.sig = ""
 	return m, nil
 }
 
@@ -137,6 +143,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		old := m.gfx.caps.Mode
 		m.gfx.caps.Mode = next[old]
 		m.gfx.sig = ""
+		m.gfx.dirty = true
 		m.notice = "Images: " + m.gfx.caps.Mode.String()
 		if old == termimg.ModeKitty {
 			return m, tea.Batch(tea.Raw(termimg.KittyClear), tea.ClearScreen)
@@ -241,7 +248,7 @@ func (m *Model) moveMessageSelection(d int, mediaOnly bool) {
 	m.selMsg = messageKey(msg)
 	m.selAtt = ""
 	if len(msg.Media) > 0 {
-		m.selAtt = msg.Media[0].Key()
+		m.selAtt = mediaKey(msg.Media[0])
 	}
 	m.scrollToMessage(idx[next])
 }
@@ -288,7 +295,6 @@ func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
 		dir = defaultPickDir(kind)
 	}
 	m.picker = newPicker(kind, dir)
-	m.gfx.sig = ""
 	return m, m.previewCmd()
 }
 
@@ -316,7 +322,6 @@ func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
 	chosen, cancel := m.picker.key(k, page)
 	if cancel {
 		m.picker = nil
-		m.gfx.sig = ""
 		return m, nil
 	}
 	if chosen == "" {
@@ -325,7 +330,6 @@ func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
 	kind := m.picker.kind
 	m.lastDir[kind] = m.picker.dir
 	m.picker = nil
-	m.gfx.sig = ""
 	return m, m.sendFileCmd(kind, chosen)
 }
 
@@ -386,7 +390,6 @@ func (m *Model) startVoice() tea.Cmd {
 		return nil
 	}
 	m.vrec = &voiceRec{state: recRecording, chat: ch, cmd: cmd, path: path, started: time.Now()}
-	m.gfx.sig = ""
 	m.errText = ""
 	return nil
 }
@@ -426,9 +429,7 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 				media.Stop(r.player)
 			}
 			_ = os.Remove(r.path)
-			chat := r.chat
 			m.vrec = nil
-			_ = chat
 			return m, m.startVoice()
 		case "esc":
 			if r.playing {
@@ -456,15 +457,20 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
 	m.sending++
 	c, ctx := m.client, m.ctx
+	srcPath, chat := r.path, r.chat
 	return func() tea.Msg {
-		clip, err := media.PrepareVoiceClip(ctx, r.path)
-		_ = os.Remove(r.path)
+		clip, err := media.PrepareVoiceClip(ctx, srcPath)
 		if err != nil {
-			return sentMsg{chat: r.chat, err: err, voice: true}
+			return sentMsg{chat: chat, err: err, voice: true}
 		}
-		msg, err := c.SendVoice(ctx, r.chat, clip.Path, clip.Duration, clip.Waveform)
-		_ = os.Remove(clip.Path)
-		return sentMsg{chat: r.chat, msg: msg, err: err, voice: true}
+		msg, err := c.SendVoice(ctx, chat, clip.Path, clip.Duration, clip.Waveform)
+		if clip.Path != "" && clip.Path != srcPath {
+			_ = os.Remove(clip.Path)
+		}
+		if err == nil {
+			_ = os.Remove(srcPath)
+		}
+		return sentMsg{chat: chat, msg: msg, err: err, voice: true}
 	}
 }
 

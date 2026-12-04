@@ -172,7 +172,7 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 	if p.typing {
 		switch k {
 		case "esc":
-			p.typing, p.input, p.complete = false, "", nil
+			p.typing, p.input, p.complete, p.err = false, "", nil, ""
 		case "enter":
 			in := strings.TrimSpace(p.input)
 			if strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://") {
@@ -181,7 +181,7 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 			in = expandHome(in)
 			if st, err := os.Stat(in); err == nil {
 				if st.IsDir() {
-					p.typing, p.input = false, ""
+					p.typing, p.input, p.err = false, "", ""
 					p.cd(in)
 					return "", false
 				}
@@ -189,8 +189,10 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 			}
 			p.err = "no such file: " + in
 		case "tab":
+			p.err = ""
 			p.input, p.complete = CompletePath(p.input)
 		case "backspace":
+			p.err = ""
 			if r := []rune(p.input); len(r) > 0 {
 				p.input = string(r[:len(r)-1])
 			}
@@ -199,11 +201,13 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 				k = " "
 			}
 			if len([]rune(k)) == 1 {
+				p.err = ""
 				p.input += k
 			}
 		}
 		return "", false
 	}
+	p.err = ""
 	v := p.visible()
 	switch k {
 	case "esc":
@@ -231,7 +235,7 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 			p.cd(home)
 		}
 	case "ctrl+l", ":", "tab":
-		p.typing, p.input = true, p.dir+"/"
+		p.typing, p.input, p.err = true, p.dir+"/", ""
 		if p.kind == pickGIF {
 			p.input = ""
 		}

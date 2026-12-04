@@ -88,8 +88,14 @@ func TestKittyTransmitChunks(t *testing.T) {
 	if !strings.HasSuffix(s, "\x1b\\") || !strings.Contains(s, "\x1b_Gm=0,q=2;") {
 		t.Fatal("last chunk must have m=0")
 	}
-	if p := KittyPlace(7, 3, 5, 10, 4); p != "\x1b7\x1b[3;5H\x1b_Ga=p,i=7,p=1,c=10,r=4,C=1,q=2\x1b\\\x1b8" {
+	if p := KittyPlace(7, 1, 3, 5, 10, 4); p != "\x1b7\x1b[3;5H\x1b_Ga=p,i=7,p=1,c=10,r=4,C=1,q=2\x1b\\\x1b8" {
 		t.Fatalf("place = %q", p)
+	}
+	if p := KittyPlace(7, 2, 10, 5, 10, 4); p != "\x1b7\x1b[10;5H\x1b_Ga=p,i=7,p=2,c=10,r=4,C=1,q=2\x1b\\\x1b8" {
+		t.Fatalf("second place = %q", p)
+	}
+	if p := KittyPlace(7, 0, 3, 5, 10, 4); p != "\x1b7\x1b[3;5H\x1b_Ga=p,i=7,c=10,r=4,C=1,q=2\x1b\\\x1b8" {
+		t.Fatalf("anonymous place = %q", p)
 	}
 }
 

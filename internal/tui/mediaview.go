@@ -58,13 +58,14 @@ type gfx struct {
 	nextID      uint32
 	transmitted map[uint32]bool
 	sig         string // placements currently on screen
+	dirty       bool   // force a redraw even when sig is unchanged
 	seq         int
 	previews    map[string]*mediaEntry // file picker previews by path
 	spinning    bool
 }
 
 // resetRendered forces pictures to be placed again after a restyle.
-func (g *gfx) resetRendered() { g.sig = "" }
+func (g *gfx) resetRendered() { g.dirty = true }
 
 func newGfx(caps termimg.Caps) *gfx {
 	return &gfx{caps: caps, entries: map[string]*mediaEntry{}, transmitted: map[uint32]bool{}, previews: map[string]*mediaEntry{}}
@@ -84,13 +85,6 @@ type playback struct {
 	key     string
 	started time.Time
 	dur     time.Duration
-}
-
-type recording struct {
-	cmd     *exec.Cmd
-	path    string
-	started time.Time
-	chat    meta.Chat
 }
 
 // placement is one image drawn with kitty/sixel graphics.
@@ -120,10 +114,15 @@ type playStartedMsg struct {
 }
 type playDoneMsg struct{ key string }
 type tickMsg struct{}
-type voiceReadyMsg struct {
-	chat meta.Chat
-	clip media.VoiceClip
-	err  error
+
+func mediaKey(md meta.Media) string {
+	if k := md.Key(); k != "" {
+		return k
+	}
+	if md.FileName != "" {
+		return "file:" + md.FileName
+	}
+	return ""
 }
 
 func isVisual(md meta.Media) bool {
@@ -138,7 +137,7 @@ func (m Model) mediaCmd(md meta.Media, then string) tea.Cmd {
 	c, ctx := m.client, m.ctx
 	return func() tea.Msg {
 		path, err := c.MediaPath(ctx, md)
-		res := mediaReadyMsg{key: md.Key(), path: path, err: err, then: then}
+		res := mediaReadyMsg{key: mediaKey(md), path: path, err: err, then: then}
 		if err == nil && isVisual(md) {
 			res.img, res.err = decodeImage(path)
 		}
@@ -161,22 +160,23 @@ func decodeImage(path string) (image.Image, error) {
 
 // requestMedia starts a download unless one is running or done.
 func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
-	if m.client == nil || !md.Downloadable() {
-		return nil
-	}
-	e := m.gfx.entry(md.Key())
+	key := mediaKey(md)
+	e := m.gfx.entry(key)
 	switch e.state {
 	case mediaLoading:
 		return nil
 	case mediaReady:
 		if then != "" {
-			return func() tea.Msg { return mediaReadyMsg{key: md.Key(), path: e.path, img: e.img, then: then} }
+			return func() tea.Msg { return mediaReadyMsg{key: key, path: e.path, img: e.img, then: then} }
 		}
 		return nil
 	case mediaFailed:
 		if then == "" {
 			return nil
 		}
+	}
+	if m.client == nil || !md.Downloadable() {
+		return nil
 	}
 	if then == "" && m.gfx.loading >= maxDownloads {
 		return nil
@@ -224,12 +224,13 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 // --- inline rendering ---
 
 func (m Model) mediaLines(md meta.Media, width int) []string {
-	selected := m.selAtt == md.Key()
+	key := mediaKey(md)
+	selected := m.selAtt != "" && m.selAtt == key
 	prefix := "  "
 	if selected {
-		prefix = m.st.FocusBorder.Render("▶ ")
+		prefix = m.st.FocusBorder.Render(Icons.Play + " ")
 	}
-	e := m.gfx.entries[md.Key()]
+	e := m.gfx.entries[key]
 	switch {
 	case isVisual(md):
 		return m.imageLines(md, e, width, prefix)
@@ -237,9 +238,9 @@ func (m Model) mediaLines(md meta.Media, width int) []string {
 		return []string{prefix + m.voiceLine(md, max(width-2, 10))}
 	default:
 		label := strings.Trim(md.Kind.Label(), "[]")
-		icon := "📎"
+		icon := m.st.Dim.Render(Icons.File)
 		if md.Kind == meta.MediaVideo || md.Kind == meta.MediaGIF {
-			icon = "🎬"
+			icon = m.st.Accent.Render(Icons.Video)
 		}
 		if md.FileName != "" && md.Kind == meta.MediaFile {
 			label = md.FileName
@@ -296,25 +297,26 @@ func (m Model) imageLines(md meta.Media, e *mediaEntry, width int, prefix string
 
 func (m Model) voiceLine(md meta.Media, width int) string {
 	dur := md.Duration
-	icon, timeText := "▶", media.FormatDuration(dur)
+	icon, timeText := Icons.Play, media.FormatDuration(dur)
 	played := 0.0
-	if p := m.player; p != nil && p.key == md.Key() {
+	if p := m.player; p != nil && p.key == mediaKey(md) {
 		el := time.Since(p.started)
-		icon = "■"
+		icon = Icons.Stop
 		if dur > 0 {
 			el = min(el, dur)
 			played = el.Seconds() / dur.Seconds()
 		}
 		timeText = media.FormatDuration(el) + " / " + media.FormatDuration(dur)
 	}
+	lead := m.st.Accent.Render(Icons.Voice) + " " + m.st.Title.Render(icon) + " " + timeText
 	if len(md.Waveform) == 0 {
-		return "🎤 " + m.st.Title.Render(icon) + " " + timeText + m.st.Dim.Render("  voice message")
+		return lead + m.st.Dim.Render("  voice message")
 	}
-	barW := max(min(width-len(timeText)-8, 32), 4)
+	barW := max(min(width-len(timeText)-7, 32), 4)
 	bars := []rune(media.WaveBars(md.Waveform, barW))
 	cut := int(played * float64(len(bars)))
 	wave := m.st.Me.Render(string(bars[:cut])) + m.st.Dim.Render(string(bars[cut:]))
-	return "🎤 " + m.st.Title.Render(icon) + " " + timeText + "  " + wave
+	return lead + "  " + wave
 }
 
 // --- visible media, lazy loading and graphics placement ---
@@ -352,7 +354,7 @@ func (m Model) visibleMedia() []visibleSpan {
 		out = append(out, visibleSpan{
 			span:     sp,
 			md:       md,
-			firstRow: 3 + pad + (s - start),
+			firstRow: m.msgOriginRow() + pad + (s - start),
 			complete: s >= start && e <= end,
 		})
 	}
@@ -374,7 +376,7 @@ func (m Model) afterUpdate() tea.Cmd {
 	if mode := m.gfx.caps.Mode; mode == termimg.ModeKitty || mode == termimg.ModeSixel {
 		places := m.placements(vis)
 		sig := placementSig(places)
-		if sig != m.gfx.sig {
+		if sig != m.gfx.sig || m.gfx.dirty {
 			m.gfx.seq++
 			seq := m.gfx.seq
 			if mode == termimg.ModeSixel {
@@ -403,20 +405,21 @@ func (m Model) placements(vis []visibleSpan) []placement {
 		if e == nil || e.img == nil {
 			return nil
 		}
-		cols, rows := m.viewerSize(e)
-		return []placement{{key: m.viewer, row: m.msgOriginRow(), col: m.msgOriginCol(), cols: cols, rows: rows}}
+		rowOff, colOff, cols, rows := m.viewerRect(e)
+		return []placement{{key: m.viewer, row: m.msgOriginRow() + rowOff, col: m.msgOriginCol() + colOff, cols: cols, rows: rows}}
 	}
 	var out []placement
 	for _, v := range vis {
 		if !v.complete || !isVisual(v.md) {
 			continue
 		}
-		e := m.gfx.entries[v.md.Key()]
+		key := mediaKey(v.md)
+		e := m.gfx.entries[key]
 		if e == nil || e.img == nil {
 			continue
 		}
 		cols, rows := m.imageSize(v.md, e, m.contentWidth())
-		out = append(out, placement{key: v.md.Key(), row: v.firstRow, col: m.msgOriginCol() + v.span.Col + 2, cols: cols, rows: rows})
+		out = append(out, placement{key: key, row: v.firstRow, col: m.msgOriginCol() + v.span.Col + 2, cols: cols, rows: rows})
 	}
 	return out
 }
@@ -453,7 +456,7 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 	switch m.gfx.caps.Mode {
 	case termimg.ModeKitty:
 		b.WriteString(termimg.KittyClear)
-		for _, p := range places {
+		for i, p := range places {
 			e := m.gfx.entries[p.key]
 			if e.kitty == 0 {
 				m.gfx.nextID++
@@ -467,9 +470,10 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 				b.WriteString(tx)
 				m.gfx.transmitted[e.kitty] = true
 			}
-			b.WriteString(termimg.KittyPlace(e.kitty, p.row, p.col, p.cols, p.rows))
+			b.WriteString(termimg.KittyPlace(e.kitty, uint32(i+1), p.row, p.col, p.cols, p.rows))
 		}
 		m.gfx.sig = placementSig(places)
+		m.gfx.dirty = false
 	case termimg.ModeSixel:
 		drawn := places[:0:0]
 		for _, p := range places {
@@ -479,6 +483,7 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 			}
 		}
 		m.gfx.sig = placementSig(drawn)
+		m.gfx.dirty = false
 	}
 	if b.Len() == 0 {
 		return nil
@@ -493,12 +498,21 @@ func (m Model) viewerSize(e *mediaEntry) (cols, rows int) {
 	return termimg.Fit(b.Dx(), b.Dy(), max(m.contentWidth(), 4), max(m.bodyHeight()-2, 2), m.gfx.caps.CellW, m.gfx.caps.CellH)
 }
 
+func (m Model) viewerRect(e *mediaEntry) (rowOff, colOff, cols, rows int) {
+	cw := max(m.contentWidth(), 4)
+	ch := max(m.bodyHeight()-2, 2)
+	cols, rows = m.viewerSize(e)
+	rowOff = max((ch-rows)/2, 0)
+	colOff = max((cw-cols)/2, 0)
+	return
+}
+
 func (m Model) viewerBody(w, h int) []string {
 	e := m.gfx.entries[m.viewer]
 	if e == nil || e.img == nil {
-		return []string{"", m.st.Dim.Render("  Loading…")}
+		return centerLines([]string{m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " Loading…")}, w, h)
 	}
-	cols, rows := m.viewerSize(e)
+	rowOff, colOff, cols, rows := m.viewerRect(e)
 	if m.gfx.caps.Mode == termimg.ModeBlocks || m.gfx.caps.Mode == termimg.ModeOff {
 		size := [2]int{cols, rows}
 		bl, ok := e.blocks[size]
@@ -506,7 +520,15 @@ func (m Model) viewerBody(w, h int) []string {
 			bl = termimg.HalfBlocks(e.img, cols, rows)
 			e.blocks[size] = bl
 		}
-		return bl
+		out := make([]string, 0, rowOff+len(bl))
+		for i := 0; i < rowOff; i++ {
+			out = append(out, "")
+		}
+		pad := strings.Repeat(" ", colOff)
+		for _, l := range bl {
+			out = append(out, pad+l)
+		}
+		return out
 	}
 	return nil // kitty/sixel draw over the empty area
 }
@@ -532,7 +554,7 @@ func (m Model) chatMedia() []meta.Media {
 func (m Model) selectedMedia() (meta.Media, bool) {
 	all := m.chatMedia()
 	for _, md := range all {
-		if md.Key() == m.selAtt {
+		if m.selAtt != "" && mediaKey(md) == m.selAtt {
 			return md, true
 		}
 	}
@@ -547,64 +569,6 @@ func (m Model) selectedMedia() (meta.Media, bool) {
 	return meta.Media{}, false
 }
 
-// moveMediaSelection selects the previous (-1) or next (+1) attachment and
-// scrolls it into view.
-func (m *Model) moveMediaSelection(d int) tea.Cmd {
-	all := m.chatMedia()
-	if len(all) == 0 {
-		m.notice = "No photos or voice messages in this chat yet"
-		return nil
-	}
-	cur := -1
-	for i, md := range all {
-		if md.Key() == m.selAtt {
-			cur = i
-		}
-	}
-	if cur == -1 {
-		if vis := m.visibleMedia(); len(vis) > 0 {
-			for i, md := range all {
-				if md.Key() == vis[len(vis)-1].md.Key() {
-					cur = i
-				}
-			}
-			if d < 0 {
-				d = 0
-			}
-		} else {
-			cur = len(all)
-		}
-	}
-	next := min(max(cur+d, 0), len(all)-1)
-	m.selAtt = all[next].Key()
-	m.scrollToMedia(m.selAtt)
-	return nil
-}
-
-func (m *Model) scrollToMedia(key string) {
-	ch, ok := m.openChat()
-	if !ok {
-		return
-	}
-	st := m.state(ch.ID)
-	all, spans, prefix := m.messageLinesEx(ch, st)
-	msgH := m.msgAreaHeight()
-	for _, sp := range spans {
-		if st.msgs[sp.Msg].Media[sp.Att].Key() != key {
-			continue
-		}
-		s, e := sp.StartLine+prefix, sp.StartLine+prefix+sp.Lines
-		end := len(all) - st.offset
-		start := end - msgH
-		if s < start {
-			st.offset = max(0, len(all)-s-msgH)
-		} else if e > end {
-			st.offset = max(0, len(all)-e)
-		}
-		st.offset = min(st.offset, max(0, len(all)-msgH))
-	}
-}
-
 // --- voice playback ---
 
 func (m *Model) togglePlay(md meta.Media) tea.Cmd {
@@ -612,7 +576,7 @@ func (m *Model) togglePlay(md meta.Media) tea.Cmd {
 		key := m.player.key
 		media.Stop(m.player.cmd)
 		m.player = nil
-		if key == md.Key() {
+		if key == mediaKey(md) {
 			return nil
 		}
 	}
@@ -626,7 +590,7 @@ func (m *Model) togglePlay(md meta.Media) tea.Cmd {
 func (m *Model) startPlay(key, path string) tea.Cmd {
 	var dur time.Duration
 	for _, md := range m.chatMedia() {
-		if md.Key() == key {
+		if mediaKey(md) == key {
 			dur = md.Duration
 		}
 	}
@@ -656,6 +620,10 @@ func tick() tea.Cmd {
 func (m *Model) sendImageCmd(path string) tea.Cmd {
 	ch, ok := m.openChat()
 	if !ok || m.client == nil {
+		return nil
+	}
+	if ch.Encrypted && m.enc != connUp {
+		m.errText = "Encrypted chats aren't connected yet"
 		return nil
 	}
 	path = expandHome(strings.TrimSpace(path))
@@ -726,7 +694,7 @@ func (m *Model) openSelected(external bool) tea.Cmd {
 		m.errText = errNoMedia.Error()
 		return nil
 	}
-	m.selAtt = md.Key()
+	m.selAtt = mediaKey(md)
 	switch {
 	case external:
 		m.notice = "Opening…"

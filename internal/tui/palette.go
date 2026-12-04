@@ -74,6 +74,7 @@ type palette struct {
 	query     string
 	searching bool // letters edit the query instead of running shortcuts
 	sel       int
+	top       int
 }
 
 func (p *palette) items() []Command { return FilterCommands(p.query) }
@@ -111,7 +112,7 @@ func (p *palette) key(k string) (cmd *Command, closePalette bool) {
 		if p.query == "" {
 			p.searching = false
 		}
-		p.sel = 0
+		p.sel, p.top = 0, 0
 		return nil, false
 	}
 	if !p.searching && p.query == "" {
@@ -125,7 +126,7 @@ func (p *palette) key(k string) (cmd *Command, closePalette bool) {
 	if len([]rune(k)) == 1 {
 		p.searching = true
 		p.query += k
-		p.sel = 0
+		p.sel, p.top = 0, 0
 	}
 	return nil, false
 }

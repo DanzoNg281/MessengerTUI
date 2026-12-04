@@ -114,6 +114,7 @@ type MediaSpan struct {
 	StartLine int // first output line of the attachment
 	Lines     int
 	Col       int // cells from the left edge where its lines start
+	Width     int // display width of the attachment lines
 }
 
 // MediaFunc renders one attachment as display lines (no wider than width).
@@ -170,15 +171,15 @@ func RenderMessagesEx(msgs []meta.Message, width int, now time.Time, st Styles, 
 		if opts.Media != nil {
 			for a, md := range m.Media {
 				ml := opts.Media(i, a, md, width)
+				w := 0
+				for _, l := range ml {
+					w = max(w, ansi.StringWidth(l))
+				}
 				col := 0
 				if m.FromMe {
-					w := 0
-					for _, l := range ml {
-						w = max(w, ansi.StringWidth(l))
-					}
 					col = max(0, width-w)
 				}
-				spans = append(spans, MediaSpan{Msg: i, Att: a, StartLine: len(lines), Lines: len(ml), Col: col})
+				spans = append(spans, MediaSpan{Msg: i, Att: a, StartLine: len(lines), Lines: len(ml), Col: col, Width: w})
 				for _, l := range ml {
 					lines = append(lines, strings.Repeat(" ", col)+l)
 				}
@@ -204,9 +205,17 @@ func bubble(text string, mine, selected bool, width, maxW int, st Styles) []stri
 	if isPlaceholder(text) {
 		style = style.Italic(true)
 	}
+	limit := max(min(maxW-2, width-4), 4)
 	var body []string
 	for _, para := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		body = append(body, strings.Split(ansi.Wrap(sanitize(para), maxW-2, ""), "\n")...)
+		wrapped := ansi.Wrap(sanitize(para), limit, "")
+		for _, line := range strings.Split(wrapped, "\n") {
+			if ansi.StringWidth(line) > limit {
+				body = append(body, strings.Split(ansi.Hardwrap(line, limit, false), "\n")...)
+			} else {
+				body = append(body, line)
+			}
+		}
 	}
 	inner := 0
 	for _, l := range body {
@@ -247,7 +256,7 @@ func header(m *meta.Message, width int, now time.Time, st Styles) string {
 		label := st.Time.Render(ts)
 		return strings.Repeat(" ", max(0, width-ansi.StringWidth(ts)-2)) + label
 	}
-	name := m.SenderName
+	name := sanitize(m.SenderName)
 	if name == "" {
 		name = "Unknown"
 	}
