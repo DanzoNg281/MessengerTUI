@@ -1,0 +1,105 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+// Category is a user-defined sidebar group.
+type Category struct {
+	Name  string   `toml:"name"`
+	Chats []string `toml:"chats"` // chat IDs or exact chat names (case-insensitive)
+}
+
+// Config is ~/.config/messenger-tui/config.toml.
+type Config struct {
+	RecentCount int        `toml:"recent_count"`
+	Categories  []Category `toml:"category"`
+}
+
+// DefaultConfig is used when the file is missing or a key is left out.
+func DefaultConfig() Config { return Config{RecentCount: 10} }
+
+const exampleConfig = `# messenger-tui configuration
+#
+# Lines starting with # are comments. Remove the # to use a setting.
+
+# How many chats the "Recent" section shows (0 hides it). Default: 10.
+# recent_count = 10
+
+# Custom sidebar categories. Match chats by their numeric ID (see
+# "messenger-tui chats") or by their exact name (not case-sensitive).
+# A chat listed here moves out of "People"/"Groups" into this category.
+# Categories appear in the order written here.
+#
+# [[category]]
+# name = "Family"
+# chats = ["Mom", "Dad", "100001234567890"]
+#
+# [[category]]
+# name = "Work"
+# chats = ["Project team"]
+`
+
+// ParseConfig parses config.toml contents.
+func ParseConfig(data []byte) (Config, error) {
+	cfg := DefaultConfig()
+	md, err := toml.Decode(string(data), &cfg)
+	if err != nil {
+		return DefaultConfig(), err
+	}
+	if undec := md.Undecoded(); len(undec) > 0 {
+		keys := make([]string, len(undec))
+		for i, k := range undec {
+			keys[i] = k.String()
+		}
+		sort.Strings(keys)
+		return DefaultConfig(), fmt.Errorf("unknown setting(s): %s", strings.Join(keys, ", "))
+	}
+	if cfg.RecentCount < 0 {
+		cfg.RecentCount = 0
+	}
+	for i := range cfg.Categories {
+		cat := &cfg.Categories[i]
+		cat.Name = strings.TrimSpace(cat.Name)
+		if cat.Name == "" {
+			return DefaultConfig(), fmt.Errorf("category #%d has no name", i+1)
+		}
+		refs := cat.Chats[:0]
+		for _, r := range cat.Chats {
+			if r = strings.TrimSpace(r); r != "" {
+				refs = append(refs, r)
+			}
+		}
+		cat.Chats = refs
+	}
+	return cfg, nil
+}
+
+// LoadConfig reads the config file, creating a commented example the first
+// time. created reports whether the example was just written.
+func LoadConfig(path string) (cfg Config, created bool, err error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return DefaultConfig(), false, err
+		}
+		if err := os.WriteFile(path, []byte(exampleConfig), 0o600); err != nil {
+			return DefaultConfig(), false, err
+		}
+		return DefaultConfig(), true, nil
+	} else if err != nil {
+		return DefaultConfig(), false, err
+	}
+	cfg, err = ParseConfig(data)
+	if err != nil {
+		return cfg, false, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, false, nil
+}

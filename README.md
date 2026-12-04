@@ -2,7 +2,7 @@
 
 A terminal client for your personal Facebook Messenger chats, written in Go.
 
-**Status:** step 2 of 4. Chats, history, live messages and sending work from the command line, including end-to-end encrypted chats. The full-screen TUI is next.
+**Status:** step 3 of 4. Full-screen chat app with live messages and sending, including end-to-end encrypted chats. Polish is next.
 
 > **Warning:** Meta has no official API for personal Messenger chats. This app
 > uses the unofficial, reverse-engineered protocol from
@@ -19,6 +19,47 @@ go build -o messenger-tui ./cmd/messenger-tui
 ```
 
 ## Use
+
+Run `messenger-tui` with no arguments for the full-screen app (after `login`).
+
+```
+┌ Chats ─────────────┬ Book club  group ───────────────────────┐
+│ ▾ Recent (10)      │ ──────────── Today ────────────          │
+│ ▶ 🔒 Alex        2 │ Alex  09:12                              │
+│      Book club     │   see you at 7?                          │
+│ ▾ Family (3)       │ You  09:14                               │
+│ ▾ People (25)      │   yes 👍                                 │
+│ ▾ Groups (8)       ├──────────────────────────────────────────┤
+│                    │ Type a message…                          │
+└ ● Messenger ● Encrypted ──────────────────────── ? help q quit ┘
+```
+
+| Key | Action |
+| --- | --- |
+| Tab / Shift+Tab | switch between chat list, messages, compose box |
+| j/k or ↑/↓, PgUp/PgDn | move / scroll (scrolling to the top loads older messages) |
+| Enter | open chat and start typing; in the compose box: send |
+| Alt+Enter (or Shift+Enter) | new line in the compose box |
+| Space | open chat but stay in the list |
+| Enter on a category, h/l | collapse/expand categories |
+| / | filter chats by name (accents optional, "tuan" finds "Tuấn") |
+| Ctrl+N | load more (older) chats |
+| Esc | leave the compose box / clear the filter |
+| ? | help |
+| q / Ctrl+C | quit (q only when not typing) |
+
+Custom sidebar categories go in `~/.config/messenger-tui/config.toml`
+(a commented example is created on first run):
+
+```toml
+recent_count = 10
+
+[[category]]
+name = "Family"
+chats = ["Mom", "100001234567890"]   # chat names or IDs from `messenger-tui chats`
+```
+
+The same features are available as commands, handy for scripts and testing:
 
 ```sh
 ./messenger-tui login                    # Chrome window opens, sign in to Facebook (2FA works)
@@ -59,11 +100,11 @@ All under your user config dir (e.g. `~/.config/messenger-tui/`, folder 0700):
 `logout` deletes all of them. messenger-tui may still be listed as a device in
 Messenger's settings, and you can remove it there.
 
-Set `MESSENGER_TUI_DEBUG=1` to see library logs on stderr.
+Set `MESSENGER_TUI_DEBUG=1` to see library logs (on stderr for commands, in `debug.log` for the full-screen app).
 
 ## Roadmap
 
 1. Browser sign-in with saved session
-2. Chats, history, live messages and sending, including end-to-end encrypted chats ← you are here
-3. Bubble Tea TUI: categorized chat sidebar, message pane, compose box
+2. Chats, history, live messages and sending, including end-to-end encrypted chats
+3. Bubble Tea TUI: categorized chat sidebar, message pane, compose box ← you are here
 4. Polish: unread markers, notifications, config, single-binary install

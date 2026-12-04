@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -14,11 +15,13 @@ import (
 
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/session"
+	"github.com/truong/messenger-tui/internal/tui"
 )
 
 const usage = `messenger-tui: Facebook Messenger in your terminal (unofficial)
 
 Usage:
+  messenger-tui                            open the full-screen chat app
   messenger-tui login                      sign in to Facebook in a browser window (2FA supported)
   messenger-tui whoami                     show the signed-in user and how many chats loaded
   messenger-tui chats [--more N]           list chats; --more loads N extra pages of older chats
@@ -33,20 +36,20 @@ Usage:
 
 Environment:
   MESSENGER_TUI_BROWSER  path to Chrome/Chromium if it isn't found automatically
-  MESSENGER_TUI_DEBUG    set to 1 to print library logs to stderr
+  MESSENGER_TUI_DEBUG    set to 1 to print library logs (to debug.log in the TUI)
 `
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
 	paths, err := session.DefaultPaths()
 	if err != nil {
 		fatal(err)
+	}
+	if len(os.Args) < 2 {
+		runTUI(ctx, paths)
+		return
 	}
 	args := os.Args[2:]
 
@@ -85,6 +88,21 @@ func main() {
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
+	}
+}
+
+func runTUI(ctx context.Context, paths session.Paths) {
+	opts := meta.Options{}
+	if os.Getenv("MESSENGER_TUI_DEBUG") != "" {
+		f, err := os.OpenFile(filepath.Join(paths.Dir, "debug.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			fatal(err)
+		}
+		defer f.Close()
+		opts.LogOutput = f
+	}
+	if err := tui.Run(ctx, paths, opts); err != nil {
+		fatal(err)
 	}
 }
 

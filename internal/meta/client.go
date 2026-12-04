@@ -39,6 +39,9 @@ var ConnectTimeout = 45 * time.Second
 type Options struct {
 	// Status receives short human-readable progress lines. Optional.
 	Status func(string)
+	// LogOutput receives library logs when MESSENGER_TUI_DEBUG is set.
+	// Defaults to stderr; the TUI points it at a file.
+	LogOutput io.Writer
 }
 
 // Client is one signed-in Messenger account.
@@ -73,7 +76,7 @@ type Client struct {
 // current user, the most recent chats and their latest messages, but does not
 // open a live connection; call Connect for that.
 func Open(ctx context.Context, sess *session.Session, paths session.Paths, opts Options) (*Client, error) {
-	log := logger()
+	log := logger(opts.LogOutput)
 	// messagix's table decoder logs through the global zerolog logger.
 	zlog.Logger = log
 
@@ -112,9 +115,12 @@ func Open(ctx context.Context, sess *session.Session, paths session.Paths, opts 
 	return c, nil
 }
 
-func logger() zerolog.Logger {
+func logger(out io.Writer) zerolog.Logger {
 	if os.Getenv("MESSENGER_TUI_DEBUG") != "" {
-		return zerolog.New(zerolog.ConsoleWriter{Out: os.Stderr}).With().Timestamp().Logger()
+		if out == nil {
+			out = os.Stderr
+		}
+		return zerolog.New(zerolog.ConsoleWriter{Out: out, NoColor: out != os.Stderr}).With().Timestamp().Logger()
 	}
 	return zerolog.New(io.Discard)
 }
@@ -169,6 +175,16 @@ func (c *Client) Connect(ctx context.Context, withEncryption bool) error {
 		if err := c.connectE2EE(ctx); err != nil {
 			return fmt.Errorf("connecting to encrypted chats: %w", err)
 		}
+	}
+	return nil
+}
+
+// ConnectEncryption opens the end-to-end encrypted socket after Connect.
+// Keeping it separate lets a UI use plain chats while this is still in
+// progress or if it fails.
+func (c *Client) ConnectEncryption(ctx context.Context) error {
+	if err := c.connectE2EE(ctx); err != nil {
+		return fmt.Errorf("connecting to encrypted chats: %w", err)
 	}
 	return nil
 }
