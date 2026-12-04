@@ -378,7 +378,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case mediaReadyMsg:
 		return m.handleMediaReady(msg)
 	case sixelReadyMsg:
-		if e := m.gfx.entries[msg.key]; e != nil {
+		if e := m.lookupPlacementEntry(msg.key); e != nil {
 			if e.sixel == nil {
 				e.sixel = map[[3]int]string{}
 			}

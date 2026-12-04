@@ -13,7 +13,6 @@ import (
 
 	"github.com/truong/messenger-tui/internal/giphy"
 	"github.com/truong/messenger-tui/internal/media"
-	"github.com/truong/messenger-tui/internal/termimg"
 )
 
 const (
@@ -103,19 +102,27 @@ func gifAnimPreviewKey(g giphy.GIF) string {
 	return "giphy:anim:" + g.ID + ":" + g.AnimPreviewURL
 }
 
-func (m Model) gifActivePreview(g giphy.GIF) *mediaEntry {
+func (m Model) gifActivePreviewEntry(g giphy.GIF) (string, *mediaEntry) {
 	if strings.TrimSpace(g.AnimPreviewURL) != "" {
-		if ae := m.gfx.previews[gifAnimPreviewKey(g)]; ae != nil && ae.img != nil && ae.err == nil {
-			return ae
+		k := gifAnimPreviewKey(g)
+		if ae := m.gfx.previews[k]; ae != nil && ae.img != nil && ae.err == nil {
+			return k, ae
 		}
 	}
 	if strings.TrimSpace(g.PreviewURL) != "" {
-		return m.gfx.previews[gifPreviewKey(g)]
+		k := gifPreviewKey(g)
+		return k, m.gfx.previews[k]
 	}
 	if strings.TrimSpace(g.AnimPreviewURL) != "" {
-		return m.gfx.previews[gifAnimPreviewKey(g)]
+		k := gifAnimPreviewKey(g)
+		return k, m.gfx.previews[k]
 	}
-	return nil
+	return "", nil
+}
+
+func (m Model) gifActivePreview(g giphy.GIF) *mediaEntry {
+	_, e := m.gifActivePreviewEntry(g)
+	return e
 }
 
 func (m *Model) giphyClient() *giphy.Client {
@@ -137,6 +144,7 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 
 	cleanup := m.closeVideo()
 	m.closeGifSearch()
+	m.picker = nil
 	gc := m.giphyClient()
 	gs := &gifSearch{input: ti}
 	m.gif = gs
@@ -379,6 +387,12 @@ func (m Model) handleGifResults(msg gifResultsMsg) (Model, tea.Cmd) {
 	m.gif.loading = false
 	m.gif.loadingMore = false
 	if msg.err != nil {
+		if !msg.append {
+			m.gif.cancelAnim()
+			m.gif.items = nil
+			m.gif.sel, m.gif.top = 0, 0
+			m.gif.hasMore = false
+		}
 		if errors.Is(msg.err, giphy.ErrMissingAPIKey) {
 			m.gif.missingKey = true
 			m.gif.err = ""
@@ -445,7 +459,13 @@ func (m Model) onGifInputChanged() (Model, tea.Cmd) {
 		gs.hasMore = false
 		return m, nil
 	}
+	gs.cancelAnim()
 	gs.missingKey = false
+	gs.loading = true
+	gs.loadingMore = false
+	gs.items = nil
+	gs.sel, gs.top = 0, 0
+	gs.hasMore = false
 	gs.seq++
 	return m, m.gifDebounceCmd(gs.seq, q)
 }
@@ -500,7 +520,8 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			m.closeGifSearch()
 			return m, m.sendFileCmd(pickGIF, in)
 		}
-		if !giphy.IsPageURL(in) && in != gs.query && m.giphyClient().HasAPIKey() {
+		if !giphy.IsPageURL(in) && (in != gs.query || (gs.loading && len(gs.items) == 0)) && m.giphyClient().HasAPIKey() {
+			gs.cancelAnim()
 			gs.lastQuery = in
 			gs.seq++
 			gs.loading = true
@@ -587,6 +608,10 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 	left = append(left, " "+gs.input.View())
 
 	// Subtitle line
+	displayQuery := gs.query
+	if gs.loading && len(gs.items) == 0 {
+		displayQuery = gs.lastQuery
+	}
 	switch {
 	case gs.missingKey && len(gs.items) == 0 && !gs.loading:
 		left = append(left, " "+m.st.Accent.Render(Icons.GIF+" GIPHY API key needed"))
@@ -596,7 +621,7 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 			sub = spinnerFrames[m.spin%len(spinnerFrames)] + " Resolving GIPHY link…"
 		}
 		left = append(left, " "+m.st.Dim.Render(sub))
-	case gs.query == "":
+	case displayQuery == "":
 		sub := "Trending"
 		if gs.loading {
 			sub = spinnerFrames[m.spin%len(spinnerFrames)] + " Loading trending…"
@@ -605,7 +630,7 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 		}
 		left = append(left, " "+m.st.Dim.Render(sub))
 	default:
-		sub := fmt.Sprintf("Results for %q", sanitize(gs.query))
+		sub := fmt.Sprintf("Results for %q", sanitize(displayQuery))
 		if gs.loading {
 			sub = spinnerFrames[m.spin%len(spinnerFrames)] + " Searching…"
 		} else if len(gs.items) > 0 {
@@ -717,6 +742,41 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 	return box(m.st.Accent.Render(Icons.GIF+" Send a GIF")+m.st.Dim.Render(" · Ctrl+G"), body, w, h, m.st, true), w, h
 }
 
+func (m Model) gifPopupPreview() (popupPreview, bool) {
+	gs := m.gif
+	if gs == nil {
+		return popupPreview{}, false
+	}
+	x, y, w, _, listW, rows, _, showPreview := m.gifBoxGeometry()
+	if !showPreview || (gs.missingKey && len(gs.items) == 0 && !gs.loading) {
+		return popupPreview{}, false
+	}
+	g, ok := gs.current()
+	if !ok {
+		return popupPreview{}, false
+	}
+	if strings.TrimSpace(g.PreviewURL) == "" && strings.TrimSpace(g.AnimPreviewURL) == "" {
+		return popupPreview{}, false
+	}
+	key, e := m.gifActivePreviewEntry(g)
+	if key == "" || e == nil || e.img == nil {
+		return popupPreview{}, false
+	}
+	paneRow, paneCol, paneW := popupPaneOrigin(x, y, w, listW)
+	b := e.img.Bounds()
+	var meta []string
+	meta = append(meta, m.st.Title.Render(ansi.Truncate(sanitize(g.DisplayTitle()), max(paneW-1, 1), "…")))
+	dims := fmt.Sprintf("%d×%d", b.Dx(), b.Dy())
+	if g.Width > 0 && g.Height > 0 {
+		dims = fmt.Sprintf("%d×%d", g.Width, g.Height)
+	}
+	if g.SendSize > 0 {
+		dims += " · " + humanSize(g.SendSize)
+	}
+	meta = append(meta, m.st.Dim.Render(ansi.Truncate(dims, max(paneW-1, 1), "…")))
+	return m.layoutPopupPreview(key, e, paneRow, paneCol, paneW, rows, meta), true
+}
+
 func (m Model) gifPreviewPane(w, h int) []string {
 	gs := m.gif
 	if gs.missingKey && len(gs.items) == 0 && !gs.loading {
@@ -733,42 +793,15 @@ func (m Model) gifPreviewPane(w, h int) []string {
 	if strings.TrimSpace(g.PreviewURL) == "" && strings.TrimSpace(g.AnimPreviewURL) == "" {
 		return centerLines([]string{m.st.Dim.Render("no preview")}, w, h)
 	}
-	e := m.gifActivePreview(g)
+	_, e := m.gifActivePreviewEntry(g)
 	if e == nil || e.img == nil {
 		if e != nil && e.err != nil {
 			return centerLines([]string{m.st.Err.Render("can't preview")}, w, h)
 		}
 		return centerLines([]string{m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " preview…")}, w, h)
 	}
-	b := e.img.Bounds()
-	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(w-1, 1), max(h-3, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
-	imgLines := e.halfBlocks(cols, rows)
-
-	var meta []string
-	meta = append(meta, m.st.Title.Render(ansi.Truncate(sanitize(g.DisplayTitle()), max(w-1, 1), "…")))
-	dims := fmt.Sprintf("%d×%d", b.Dx(), b.Dy())
-	if g.Width > 0 && g.Height > 0 {
-		dims = fmt.Sprintf("%d×%d", g.Width, g.Height)
+	if pp, ok := m.gifPopupPreview(); ok {
+		return m.renderPopupPreview(pp)
 	}
-	if g.SendSize > 0 {
-		dims += " · " + humanSize(g.SendSize)
-	}
-	meta = append(meta, m.st.Dim.Render(dims))
-
-	totalH := len(imgLines) + 1 + len(meta)
-	topPad := max((h-totalH)/2, 0)
-	leftPad := strings.Repeat(" ", max((w-cols)/2, 0))
-	out := make([]string, 0, h)
-	for i := 0; i < topPad; i++ {
-		out = append(out, "")
-	}
-	for _, l := range imgLines {
-		out = append(out, leftPad+l)
-	}
-	out = append(out, "")
-	for _, ml := range meta {
-		pad := strings.Repeat(" ", max((w-ansi.StringWidth(ml))/2, 0))
-		out = append(out, pad+ml)
-	}
-	return out
+	return nil
 }

@@ -290,6 +290,35 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 	return "", false
 }
 
+func (m Model) pickerBoxGeometry() (x, y, w, h, listW, rows, listLimit int, showPreview bool) {
+	w = min(96, m.width-4)
+	h = min(26, m.height-2)
+	x = max((m.width-w)/2, 0)
+	y = max((m.height-h)/2, 1)
+	listW = w - 2
+	showPreview = m.picker != nil && m.picker.kind != pickFile && w >= 70
+	if showPreview {
+		listW = (w - 2) * 5 / 9
+	}
+	rows = max(h-4, 2)
+	listLimit = rows
+	if m.picker != nil && m.picker.err != "" {
+		listLimit = max(rows-1, 1)
+	}
+	return
+}
+
+// popupPaneOrigin returns the 1-based screen (row, col) and cell width of the
+// right-hand preview pane inside a split-pane box overlaid at 0-based (popupX, popupY).
+//
+// Inside overlay(base, box(..., popupW, popupH), popupX, popupY):
+//   - Row popupY is the top border, so body row 0 is at 0-based popupY+1 -> 1-based popupY+2.
+//   - Col popupX is the left border "│" (1 cell), followed by left[i] (listW cells),
+//     divider "│" (1 cell), and " " (1 cell) -> 0-based popupX+listW+3 -> 1-based popupX+listW+4.
+func popupPaneOrigin(popupX, popupY, popupW, listW int) (paneRow, paneCol, paneW int) {
+	return popupY + 2, popupX + listW + 4, popupW - 2 - listW - 2
+}
+
 // --- overlay drawing helpers ---
 
 // box draws a rounded box of exactly w x h cells around content lines.

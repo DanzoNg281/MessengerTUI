@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -21,6 +22,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/truong/messenger-tui/internal/giphy"
+	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/termimg"
 )
@@ -913,5 +915,269 @@ func TestGifSearchCancelsInFlightAnimDownloadOnMoveAndEsc(t *testing.T) {
 	}
 	if gam, ok := (<-done2).(gifAnimPreviewMsg); !ok || !gam.canceled {
 		t.Fatalf("expected canceled gifAnimPreviewMsg on Esc, got %#v", gam)
+	}
+}
+
+func TestPickerPopupKittySixelAndAnimatedGIF(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	dir := t.TempDir()
+	// 1. Static photo (landscape 96x64).
+	var photoBuf bytes.Buffer
+	if err := png.Encode(&photoBuf, testImg(96, 64)); err != nil {
+		t.Fatal(err)
+	}
+	photoPath := filepath.Join(dir, "a-photo.png")
+	if err := os.WriteFile(photoPath, photoBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Multi-frame animated GIF (portrait 48x72, 3 frames).
+	gifBytes := makeTestAnimGIF(t, 48, 72, []color.RGBA{
+		{R: 250, G: 20, B: 20, A: 255},
+		{R: 20, G: 240, B: 30, A: 255},
+		{R: 20, G: 40, B: 250, A: 255},
+	}, []int{10, 10, 10})
+	gifPath := filepath.Join(dir, "b-party.gif")
+	if err := os.WriteFile(gifPath, gifBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Video clip + extracted poster PNG (128x72).
+	vidPath := filepath.Join(dir, "c-clip.mp4")
+	if err := os.WriteFile(vidPath, []byte("fake-mp4-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	posterPath := filepath.Join(t.TempDir(), "poster.png")
+	var posterBuf bytes.Buffer
+	if err := png.Encode(&posterBuf, testImg(128, 72)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(posterPath, posterBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sz := range [][2]int{{80, 24}, {130, 40}} {
+		t.Run(fmt.Sprintf("%dx%d", sz[0], sz[1]), func(t *testing.T) {
+			w, h := sz[0], sz[1]
+			now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+			m := testModel(w, h, termimg.ModeKitty)
+			m.gfx.nowFn = func() time.Time { return now }
+			m.videoHooks = &videoHooks{
+				probe: func(ctx context.Context, path string) (media.VideoInfo, error) {
+					return media.VideoInfo{Width: 1920, Height: 1080, Duration: 65 * time.Second}, nil
+				},
+				extractPoster: func(ctx context.Context, videoPath, cacheDir, cacheKey string) (string, error) {
+					return posterPath, nil
+				},
+			}
+
+			ch := m.chats[0]
+			m.openID = ch.ID
+			bgMD := meta.Media{FileName: "bg.png", Kind: meta.MediaImage, MimeType: "image/png", Width: 80, Height: 80}
+			st := m.state(ch.ID)
+			st.loaded = true
+			st.msgs = []meta.Message{{ID: "m1", SenderID: 2, SenderName: "Mẹ", Media: []meta.Media{bgMD}, Time: ts("2026-12-04 10:00")}}
+			bgEntry := m.gfx.entry(mediaKey(bgMD))
+			bgEntry.state = mediaReady
+			bgEntry.img = testImg(80, 80)
+			_ = m.afterUpdate()
+			_ = m.syncGraphics(m.gfx.seq)
+
+			m.lastDir[pickPhoto] = dir
+			m.lastDir[pickGIF] = dir
+			m.lastDir[pickVideo] = dir
+
+			// --- A. pickPhoto in ModeKitty & ModeSixel ---
+			var openCmd tea.Cmd
+			m, openCmd = m.openPicker(pickPhoto)
+			for _, msg := range collectImmediateMsgs(openCmd) {
+				if pm, ok := msg.(previewMsg); ok {
+					res, _ := m.Update(pm)
+					m = res.(Model)
+				}
+			}
+			if m.picker.currentPath() != photoPath {
+				t.Fatalf("expected highlighted photo %q, got %q", photoPath, m.picker.currentPath())
+			}
+
+			px, py, pw, ph, _, _, _, showPrev := m.pickerBoxGeometry()
+			if !showPrev {
+				t.Fatal("expected picker showPreview=true")
+			}
+			mBlocks := m
+			mBlocksGfx := *m.gfx
+			mBlocksGfx.caps.Mode = termimg.ModeBlocks
+			mBlocks.gfx = &mBlocksGfx
+			wantRow, wantCol, wantCols, wantRows := findPopupBlockRect(t, mBlocks.render(), px, py, pw, ph)
+
+			places := m.placements(m.visibleMedia())
+			if len(places) != 1 || places[0].key != photoPath {
+				t.Fatalf("pickPhoto placements = %+v", places)
+			}
+			p := places[0]
+			if p.row != wantRow || p.col != wantCol || p.cols != wantCols || p.rows != wantRows {
+				t.Fatalf("pickPhoto placement (%d,%d %dx%d) != HalfBlocks rect (%d,%d %dx%d)",
+					p.row, p.col, p.cols, p.rows, wantRow, wantCol, wantCols, wantRows)
+			}
+			photoLines := strings.Split(m.render(), "\n")
+			for r1 := p.row; r1 < p.row+p.rows; r1++ {
+				if got := cellSlice(ansi.Strip(photoLines[r1-1]), p.col, p.cols); got != strings.Repeat(" ", p.cols) {
+					t.Fatalf("pickPhoto row %d not blank: %q", r1, got)
+				}
+			}
+			belowPhoto := ansi.Strip(strings.Join(photoLines[p.row+p.rows:], "\n"))
+			if !strings.Contains(belowPhoto, "a-photo.png") || !strings.Contains(belowPhoto, "96×64") {
+				t.Fatalf("pickPhoto metadata missing below image:\n%s", belowPhoto)
+			}
+			photoEntry := m.gfx.previews[photoPath]
+			rawPhoto := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(rawPhoto, termimg.KittyPlace(photoEntry.kitty, 1, p.row, p.col, p.cols, p.rows)) {
+				t.Fatalf("pickPhoto KittyPlace mismatch: %q", rawPhoto)
+			}
+			if strings.Contains(rawPhoto, fmt.Sprintf("i=%d,", bgEntry.kitty)) {
+				t.Fatal("background chat image leaked while pickPhoto popup open")
+			}
+
+			// --- B. pickGIF multi-frame animation in ModeKitty, ModeSixel, and ModeBlocks ---
+			m, openCmd = m.openPicker(pickGIF)
+			for _, msg := range collectImmediateMsgs(openCmd) {
+				if pm, ok := msg.(previewMsg); ok {
+					res, _ := m.Update(pm)
+					m = res.(Model)
+				}
+			}
+			gifEntry := m.gfx.previews[gifPath]
+			if gifEntry == nil || !gifEntry.animated() || len(gifEntry.frames) != 3 {
+				t.Fatalf("pickGIF should decode 3-frame animated GIF: %+v", gifEntry)
+			}
+			if !m.gfx.animScheduled {
+				t.Fatal("pickGIF should schedule animation timer for multi-frame .gif")
+			}
+
+			mBlocks = m
+			mBlocksGfx = *m.gfx
+			mBlocksGfx.caps.Mode = termimg.ModeBlocks
+			mBlocks.gfx = &mBlocksGfx
+			blocksFrame0 := mBlocks.render()
+			if !strings.Contains(blocksFrame0, "250;20;20") {
+				t.Fatal("pickGIF ModeBlocks frame 0 should render red half-blocks")
+			}
+			gRow, gCol, gCols, gRows := findPopupBlockRect(t, blocksFrame0, px, py, pw, ph)
+
+			gPlaces := m.placements(m.visibleMedia())
+			if len(gPlaces) != 1 || gPlaces[0].row != gRow || gPlaces[0].col != gCol || gPlaces[0].cols != gCols || gPlaces[0].rows != gRows {
+				t.Fatalf("pickGIF placement %+v != (%d,%d %dx%d)", gPlaces, gRow, gCol, gCols, gRows)
+			}
+			rawGIF0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			gid0 := gifEntry.kittyIDs[0]
+			if gid0 == 0 || !strings.Contains(rawGIF0, termimg.KittyPlace(gid0, 1, gRow, gCol, gCols, gRows)) {
+				t.Fatalf("pickGIF frame 0 KittyPlace mismatch: %q", rawGIF0)
+			}
+
+			// Tick frame 0 -> frame 1 in ModeKitty: swaps in place without KittyClear.
+			now = now.Add(120 * time.Millisecond)
+			res, tickCmd := m.Update(animTickMsg{seq: m.gfx.animSeq, at: now})
+			m = res.(Model)
+			if gifEntry.frameIdx != 1 {
+				t.Fatalf("pickGIF frameIdx = %d, want 1", gifEntry.frameIdx)
+			}
+			gid1 := gifEntry.kittyIDs[1]
+			var gifSwap strings.Builder
+			for _, msg := range collectImmediateMsgs(tickCmd) {
+				if s := fmt.Sprint(msg); strings.Contains(s, "\x1b_G") {
+					gifSwap.WriteString(s)
+				}
+			}
+			if strings.Contains(gifSwap.String(), termimg.KittyClear) || !strings.Contains(gifSwap.String(), termimg.KittyPlace(gid1, 1, gRow, gCol, gCols, gRows)) {
+				t.Fatalf("pickGIF Kitty frame swap failed: %q", gifSwap.String())
+			}
+
+			// ModeBlocks also reflects advanced frame 1 (green).
+			mBlocks = m
+			mBlocksGfx = *m.gfx
+			mBlocksGfx.caps.Mode = termimg.ModeBlocks
+			mBlocks.gfx = &mBlocksGfx
+			if !strings.Contains(mBlocks.render(), "20;240;30") {
+				t.Fatal("pickGIF ModeBlocks frame 1 should render green half-blocks")
+			}
+
+			// Pressing Tab in pickGIF enters link/path typing mode, clearing placement and pausing timer.
+			prevSeq := m.gfx.seq
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+			m = res.(Model)
+			if !m.picker.typing || len(m.placements(m.visibleMedia())) != 0 || m.gfx.animScheduled || m.gfx.seq == prevSeq {
+				t.Fatalf("Tab in pickGIF should enter typing mode, clear placement, and stop timer: typing=%v scheduled=%v", m.picker.typing, m.gfx.animScheduled)
+			}
+			if clearTyping := fmt.Sprint(m.syncGraphics(m.gfx.seq)()); !strings.Contains(clearTyping, termimg.KittyClear) || strings.Contains(clearTyping, "a=p,") {
+				t.Fatalf("expected KittyClear on picker typing mode, got %q", clearTyping)
+			}
+			// Esc exits typing mode and restores animated GIF preview.
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			m = res.(Model)
+			if m.picker == nil || m.picker.typing || len(m.placements(m.visibleMedia())) != 1 || !m.gfx.animScheduled {
+				t.Fatal("Esc from typing mode should restore pickGIF preview and animation timer")
+			}
+
+			// --- C. pickVideo poster preview in ModeKitty & ModeSixel ---
+			m, openCmd = m.openPicker(pickVideo)
+			for _, msg := range collectImmediateMsgs(openCmd) {
+				if pm, ok := msg.(previewMsg); ok {
+					res, _ = m.Update(pm)
+					m = res.(Model)
+				}
+			}
+			mBlocks = m
+			mBlocksGfx = *m.gfx
+			mBlocksGfx.caps.Mode = termimg.ModeBlocks
+			mBlocks.gfx = &mBlocksGfx
+			vRow, vCol, vCols, vRows := findPopupBlockRect(t, mBlocks.render(), px, py, pw, ph)
+
+			vPlaces := m.placements(m.visibleMedia())
+			if len(vPlaces) != 1 || vPlaces[0].key != vidPath || vPlaces[0].row != vRow || vPlaces[0].col != vCol || vPlaces[0].cols != vCols || vPlaces[0].rows != vRows {
+				t.Fatalf("pickVideo placement %+v != (%d,%d %dx%d)", vPlaces, vRow, vCol, vCols, vRows)
+			}
+			vidLines := strings.Split(m.render(), "\n")
+			belowVid := ansi.Strip(strings.Join(vidLines[vRow+vRows:], "\n"))
+			for _, tok := range []string{"c-clip.mp4", "1920×1080", "1:05"} {
+				if !strings.Contains(belowVid, tok) {
+					t.Fatalf("pickVideo metadata %q missing below poster:\n%s", tok, belowVid)
+				}
+			}
+			vidEntry := m.gfx.previews[vidPath]
+			rawVid := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(rawVid, termimg.KittyPlace(vidEntry.kitty, 1, vRow, vCol, vCols, vRows)) {
+				t.Fatalf("pickVideo KittyPlace mismatch: %q", rawVid)
+			}
+
+			// Switch to ModeSixel for pickVideo and verify exact SixelAt coordinates.
+			m.gfx.caps.Mode = termimg.ModeSixel
+			m.gfx.sig, m.gfx.layoutSig, m.gfx.placedFrames, m.gfx.dirty = "", "", nil, true
+			sc := m.sixelCmd(vPlaces[0], 0)
+			if sc == nil {
+				t.Fatal("pickVideo sixelCmd returned nil")
+			}
+			res, _ = m.Update(sc())
+			m = res.(Model)
+			sixelVid := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(sixelVid, fmt.Sprintf("\x1b7\x1b[%d;%dH\x1bP0;1;0q", vRow, vCol)) {
+				t.Fatalf("pickVideo ModeSixel missing SixelAt(%d,%d)", vRow, vCol)
+			}
+
+			// Esc closes picker and restores background chat placement.
+			m.gfx.caps.Mode = termimg.ModeKitty
+			m.gfx.sig, m.gfx.layoutSig, m.gfx.placedIDs, m.gfx.dirty = "", "", nil, true
+			_ = m.afterUpdate()
+			_ = m.syncGraphics(m.gfx.seq)
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			m = res.(Model)
+			if m.picker != nil {
+				t.Fatal("Esc should close pickVideo")
+			}
+			restoreVid := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(restoreVid, termimg.KittyClear) || !strings.Contains(restoreVid, fmt.Sprintf("i=%d,", bgEntry.kitty)) {
+				t.Fatalf("closing picker should restore background chat placement, got %q", restoreVid)
+			}
+		})
 	}
 }

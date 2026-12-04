@@ -645,32 +645,113 @@ func (m Model) visibleMedia() []visibleSpan {
 	return out
 }
 
+func (m Model) lookupPlacementEntry(key string) *mediaEntry {
+	if m.gfx == nil || key == "" {
+		return nil
+	}
+	if m.picker != nil || m.gif != nil {
+		if e := m.gfx.previews[key]; e != nil {
+			return e
+		}
+	}
+	if e := m.gfx.entries[key]; e != nil {
+		return e
+	}
+	return m.gfx.previews[key]
+}
+
+// popupPreview describes the active preview image and its exact 1-based screen
+// placement inside a split-pane popup (GIPHY search or file picker).
+type popupPreview struct {
+	key    string
+	entry  *mediaEntry
+	paneW  int
+	paneH  int
+	rowOff int      // 0-based row offset of image inside preview pane
+	colOff int      // 0-based col offset of image inside preview pane
+	row    int      // 1-based screen row of image top-left cell
+	col    int      // 1-based screen col of image top-left cell
+	cols   int      // image width in cells
+	rows   int      // image height in cells
+	meta   []string // styled metadata lines rendered below a 1-row gap
+}
+
+func (m Model) layoutPopupPreview(key string, e *mediaEntry, paneRow, paneCol, paneW, paneH int, meta []string) popupPreview {
+	b := e.img.Bounds()
+	reserved := 0
+	if len(meta) > 0 {
+		reserved = 1 + len(meta)
+	}
+	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(paneW-1, 1), max(paneH-reserved, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
+	totalH := rows + reserved
+	rowOff := max((paneH-totalH)/2, 0)
+	colOff := max((paneW-cols)/2, 0)
+	return popupPreview{
+		key:    key,
+		entry:  e,
+		paneW:  paneW,
+		paneH:  paneH,
+		rowOff: rowOff,
+		colOff: colOff,
+		row:    paneRow + rowOff,
+		col:    paneCol + colOff,
+		cols:   cols,
+		rows:   rows,
+		meta:   meta,
+	}
+}
+
+func (m Model) renderPopupPreview(pp popupPreview) []string {
+	leftPad := strings.Repeat(" ", pp.colOff)
+	out := make([]string, 0, pp.paneH)
+	for i := 0; i < pp.rowOff; i++ {
+		out = append(out, "")
+	}
+	if m.gfx.caps.Mode == termimg.ModeKitty || m.gfx.caps.Mode == termimg.ModeSixel {
+		blank := leftPad + strings.Repeat(" ", pp.cols)
+		for i := 0; i < pp.rows; i++ {
+			out = append(out, blank)
+		}
+	} else {
+		for _, l := range pp.entry.halfBlocks(pp.cols, pp.rows) {
+			out = append(out, leftPad+l)
+		}
+	}
+	if len(pp.meta) > 0 && len(out) < pp.paneH {
+		out = append(out, "")
+		for _, ml := range pp.meta {
+			if len(out) >= pp.paneH {
+				break
+			}
+			pad := strings.Repeat(" ", max((pp.paneW-ansi.StringWidth(ml))/2, 0))
+			out = append(out, pad+ml)
+		}
+	}
+	return out
+}
+
+func (m Model) activePopupPreview() (popupPreview, bool) {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil || m.vrec != nil || m.video != nil || m.showHelp || m.showManual {
+		return popupPreview{}, false
+	}
+	switch {
+	case m.picker != nil:
+		return m.pickerPopupPreview()
+	case m.gif != nil:
+		return m.gifPopupPreview()
+	}
+	return popupPreview{}, false
+}
+
 // activeAnimatedEntries returns the deduplicated set of multi-frame GIF entries
 // currently visible on screen (in chat, full-size viewer, GIPHY search, or file picker).
 func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
 	if m.width < 60 || m.height < 16 || m.fatal != "" || m.showHelp || m.showManual || m.pal != nil || m.vrec != nil || m.video != nil {
 		return nil
 	}
-	if m.gif != nil {
-		_, _, _, _, _, _, _, showPreview := m.gifBoxGeometry()
-		if !showPreview {
-			return nil
-		}
-		if g, ok := m.gif.current(); ok {
-			if e := m.gifActivePreview(g); e != nil && e.animated() {
-				return []*mediaEntry{e}
-			}
-		}
-		return nil
-	}
-	if m.picker != nil {
-		w := min(96, m.width-4)
-		if m.picker.kind != pickFile && w >= 70 {
-			if path := m.picker.currentPath(); path != "" {
-				if e := m.gfx.previews[path]; e != nil && e.animated() {
-					return []*mediaEntry{e}
-				}
-			}
+	if m.picker != nil || m.gif != nil {
+		if pp, ok := m.activePopupPreview(); ok && pp.entry.animated() {
+			return []*mediaEntry{pp.entry}
 		}
 		return nil
 	}
@@ -812,7 +893,7 @@ func (m Model) afterUpdate() tea.Cmd {
 				if c := m.sixelCmd(p, p.frame); c != nil {
 					cmds = append(cmds, c)
 				}
-				if e := m.gfx.entries[p.key]; e != nil && e.animated() {
+				if e := m.lookupPlacementEntry(p.key); e != nil && e.animated() {
 					nextFrame := (p.frame + 1) % len(e.frames)
 					if c := m.sixelCmd(p, nextFrame); c != nil {
 						cmds = append(cmds, c)
@@ -828,7 +909,23 @@ func (m Model) afterUpdate() tea.Cmd {
 }
 
 func (m Model) placements(vis []visibleSpan) []placement {
-	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.video != nil || m.showHelp || m.showManual || m.fatal != "" {
+	if m.gfx == nil || (m.gfx.caps.Mode != termimg.ModeKitty && m.gfx.caps.Mode != termimg.ModeSixel) {
+		return nil
+	}
+	if m.width < 60 || m.height < 16 || m.pal != nil || m.vrec != nil || m.video != nil || m.showHelp || m.showManual || m.fatal != "" {
+		return nil
+	}
+	if m.picker != nil || m.gif != nil {
+		if pp, ok := m.activePopupPreview(); ok {
+			return []placement{{
+				key:   pp.key,
+				frame: pp.entry.currentFrameIdx(),
+				row:   pp.row,
+				col:   pp.col,
+				cols:  pp.cols,
+				rows:  pp.rows,
+			}}
+		}
 		return nil
 	}
 	if m.viewer != "" {
@@ -886,7 +983,7 @@ func placementSig(ps []placement) string {
 }
 
 func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
-	e := m.gfx.entries[p.key]
+	e := m.lookupPlacementEntry(p.key)
 	if e == nil {
 		return nil
 	}
@@ -918,7 +1015,7 @@ func (m Model) kittyFrameSync(places []placement) tea.Cmd {
 	ids := make([]uint32, len(places))
 	copy(ids, m.gfx.placedIDs)
 	for i, p := range places {
-		e := m.gfx.entries[p.key]
+		e := m.lookupPlacementEntry(p.key)
 		if e == nil || e.currentImage() == nil {
 			continue
 		}
@@ -968,7 +1065,7 @@ func (m Model) sixelFrameSync(places []placement) tea.Cmd {
 		if frames[i] == p.frame {
 			continue
 		}
-		e := m.gfx.entries[p.key]
+		e := m.lookupPlacementEntry(p.key)
 		if e != nil && e.sixel != nil {
 			if s := e.sixel[[3]int{p.frame, p.cols, p.rows}]; s != "" {
 				b.WriteString(termimg.SixelAt(s, p.row, p.col))
@@ -999,7 +1096,7 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 		b.WriteString(termimg.KittyClear)
 		ids := make([]uint32, len(places))
 		for i, p := range places {
-			e := m.gfx.entries[p.key]
+			e := m.lookupPlacementEntry(p.key)
 			if e == nil || e.currentImage() == nil {
 				continue
 			}
@@ -1023,7 +1120,7 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 		drawn := places[:0:0]
 		var frames []int
 		for _, p := range places {
-			e := m.gfx.entries[p.key]
+			e := m.lookupPlacementEntry(p.key)
 			if e != nil && e.sixel != nil {
 				if s := e.sixel[[3]int{p.frame, p.cols, p.rows}]; s != "" {
 					b.WriteString(termimg.SixelAt(s, p.row, p.col))

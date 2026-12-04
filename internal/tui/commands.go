@@ -82,7 +82,7 @@ func (m Model) busy() bool {
 	if m.video != nil && m.video.loading {
 		return true
 	}
-	if m.picker != nil && m.picker.kind != pickFile {
+	if m.picker != nil && m.picker.kind != pickFile && !m.picker.typing {
 		if path := m.picker.currentPath(); path != "" {
 			ext := strings.ToLower(filepathExt(path))
 			if photoExts[ext] || videoExts[ext] {
@@ -343,6 +343,7 @@ func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
 		return m, nil
 	}
 	cleanup := m.closeVideo()
+	m.closeGifSearch()
 	dir := m.lastDir[kind]
 	if dir == "" {
 		dir = defaultPickDir(kind)
@@ -363,7 +364,10 @@ func (m Model) previewCmd() tea.Cmd {
 	if path == "" || (!isPhoto && !isVid) {
 		return nil
 	}
-	if _, ok := m.gfx.previews[path]; ok {
+	if e, ok := m.gfx.previews[path]; ok {
+		if e != nil && e.animated() {
+			e.nextFrame = time.Time{}
+		}
 		return nil
 	}
 	m.gfx.previews[path] = newMediaEntry()
@@ -388,7 +392,10 @@ func (m Model) previewCmd() tea.Cmd {
 				}
 			}
 			if e.img == nil && e.videoInfo == nil && probeErr != nil {
+				e.state = mediaFailed
 				e.err = probeErr
+			} else {
+				e.state = mediaReady
 			}
 			return previewMsg{path: path, e: e}
 		}
@@ -396,10 +403,13 @@ func (m Model) previewCmd() tea.Cmd {
 	return func() tea.Msg {
 		img, frames, err := decodeImage(path)
 		e := newMediaEntry()
+		e.state = mediaReady
 		e.path = path
 		e.img = img
 		e.err = err
-		if len(frames) > 1 {
+		if err != nil {
+			e.state = mediaFailed
+		} else if len(frames) > 1 {
 			e.frames = frames
 			e.kittyIDs = make([]uint32, len(frames))
 		}
@@ -408,6 +418,10 @@ func (m Model) previewCmd() tea.Cmd {
 }
 
 func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
+	if k == "ctrl+g" {
+		m.picker = nil
+		return m.openGifSearch()
+	}
 	page := max(min(26, m.height-2)-7, 1)
 	chosen, cancel := m.picker.key(k, page)
 	if cancel {

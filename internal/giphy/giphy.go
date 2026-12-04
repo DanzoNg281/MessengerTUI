@@ -129,10 +129,10 @@ func (e *APIError) Unwrap() error {
 type GIF struct {
 	ID              string
 	Title           string
-	PreviewURL      string // small still or small GIF suitable for TUI thumbnail
+	PreviewURL      string // still or GIF suitable for TUI thumbnail
 	PreviewWidth    int
 	PreviewHeight   int
-	AnimPreviewURL  string // small animated .gif URL suitable for TUI search previews
+	AnimPreviewURL  string // animated .gif URL suitable for TUI search previews
 	AnimPreviewSize int64  // byte size of AnimPreviewURL when reported by GIPHY
 	SendURL         string // appropriately sized .gif URL for Messenger upload
 	SendSize        int64  // byte size of SendURL when reported by GIPHY
@@ -668,27 +668,31 @@ type oEmbedResponse struct {
 // --- rendition selection ---
 
 var previewOrder = []string{
+	"downsized_still",
 	"fixed_width_still",
 	"fixed_height_still",
-	"downsized_still",
-	"fixed_width_small_still",
 	"original_still",
-	"fixed_width_downsampled",
-	"fixed_width_small",
+	"fixed_width_small_still",
+	"fixed_height_small_still",
 	"fixed_width",
-	"fixed_height_downsampled",
-	"fixed_height_small",
 	"fixed_height",
 	"downsized",
+	"fixed_width_downsampled",
+	"fixed_height_downsampled",
+	"fixed_width_small",
+	"fixed_height_small",
 	"original",
 }
 
 var animPreviewOrder = []string{
-	"fixed_width_small",
-	"preview_gif",
-	"fixed_width_downsampled",
-	"fixed_height_small",
 	"fixed_width",
+	"fixed_height",
+	"downsized",
+	"fixed_width_downsampled",
+	"fixed_height_downsampled",
+	"fixed_width_small",
+	"fixed_height_small",
+	"preview_gif",
 }
 
 var sendOrder = []string{
@@ -752,7 +756,7 @@ func convertGIF(item apiGIF) (GIF, bool) {
 	}, true
 }
 
-// pickAnimPreview chooses a small animated GIF rendition for TUI previews,
+// pickAnimPreview chooses an animated GIF rendition for TUI previews,
 // capping reported byte size at DefaultMaxAnimPreviewBytes and falling back to
 // sendURL when it fits within that limit.
 func pickAnimPreview(images map[string]rendition, sendURL string, sendSize int64) (string, int64) {

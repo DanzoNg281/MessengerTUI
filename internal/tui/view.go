@@ -11,7 +11,6 @@ import (
 
 	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
-	"github.com/truong/messenger-tui/internal/termimg"
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -898,18 +897,7 @@ func (m Model) renderPalette() ([]string, int, int) {
 
 func (m Model) renderPicker() ([]string, int, int) {
 	p := m.picker
-	w := min(96, m.width-4)
-	h := min(26, m.height-2)
-	listW := w - 2
-	showPreview := p.kind != pickFile && w >= 70
-	if showPreview {
-		listW = (w - 2) * 5 / 9
-	}
-	rows := max(h-4, 2)
-	listLimit := rows
-	if p.err != "" {
-		listLimit = max(rows-1, 1)
-	}
+	_, _, w, h, listW, rows, listLimit, showPreview := m.pickerBoxGeometry()
 	var left []string
 	if p.typing {
 		label := "Path"
@@ -1000,53 +988,102 @@ func (m Model) renderPicker() ([]string, int, int) {
 	return box(m.st.Accent.Render(p.kind.title()), body, w, h, m.st, true), w, h
 }
 
+func (m Model) pickerVideoMetaLine(e *mediaEntry, paneW int) string {
+	var metaParts []string
+	if e != nil && e.videoInfo != nil {
+		if e.videoInfo.Width > 0 && e.videoInfo.Height > 0 {
+			metaParts = append(metaParts, fmt.Sprintf("%d×%d", e.videoInfo.Width, e.videoInfo.Height))
+		}
+		if e.videoInfo.Duration > 0 {
+			metaParts = append(metaParts, media.FormatDuration(e.videoInfo.Duration))
+		}
+	}
+	if len(metaParts) == 0 && e != nil && e.img != nil {
+		b := e.img.Bounds()
+		metaParts = append(metaParts, fmt.Sprintf("%d×%d", b.Dx(), b.Dy()))
+	}
+	line := m.st.Accent.Render(Icons.Video)
+	if len(metaParts) > 0 {
+		line += " " + m.st.Dim.Render(strings.Join(metaParts, " · "))
+	}
+	return ansi.Truncate(line, max(paneW-1, 1), "…")
+}
+
+func (m Model) pickerPopupPreview() (popupPreview, bool) {
+	p := m.picker
+	if p == nil || p.typing {
+		return popupPreview{}, false
+	}
+	x, y, w, _, listW, rows, _, showPreview := m.pickerBoxGeometry()
+	if !showPreview {
+		return popupPreview{}, false
+	}
+	path := p.currentPath()
+	ext := strings.ToLower(filepathExt(path))
+	isPhoto := photoExts[ext]
+	isVid := videoExts[ext]
+	if path == "" || (!isPhoto && !isVid) {
+		return popupPreview{}, false
+	}
+	e := m.gfx.previews[path]
+	if e == nil || e.img == nil {
+		return popupPreview{}, false
+	}
+	paneRow, paneCol, paneW := popupPaneOrigin(x, y, w, listW)
+	var meta []string
+	if cur, ok := p.current(); ok && !cur.dir && cur.name != "" {
+		meta = append(meta, m.st.Title.Render(ansi.Truncate(sanitize(cur.name), max(paneW-1, 1), "…")))
+	}
+	if isVid {
+		meta = append(meta, m.pickerVideoMetaLine(e, paneW))
+	} else {
+		b := e.img.Bounds()
+		dims := fmt.Sprintf("%d×%d", b.Dx(), b.Dy())
+		if cur, ok := p.current(); ok && !cur.dir && cur.size > 0 {
+			dims += " · " + humanSize(cur.size)
+		}
+		meta = append(meta, m.st.Dim.Render(ansi.Truncate(dims, max(paneW-1, 1), "…")))
+	}
+	return m.layoutPopupPreview(path, e, paneRow, paneCol, paneW, rows, meta), true
+}
+
 func (m Model) pickerPreview(w, h int) []string {
+	if m.picker == nil || m.picker.typing {
+		return centerLines([]string{m.st.Dim.Render("no preview")}, w, h)
+	}
 	path := m.picker.currentPath()
 	ext := strings.ToLower(filepathExt(path))
 	isPhoto := photoExts[ext]
 	isVid := videoExts[ext]
 	if path == "" || (!isPhoto && !isVid) {
-		return []string{"", m.st.Dim.Render("  no preview")}
+		return centerLines([]string{m.st.Dim.Render("no preview")}, w, h)
 	}
 	e := m.gfx.previews[path]
 	if isVid {
 		if e == nil || (e.img == nil && e.videoInfo == nil && e.err == nil) {
-			return []string{"", m.st.Dim.Render("  " + spinnerFrames[m.spin%len(spinnerFrames)] + " preview…")}
+			return centerLines([]string{m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " preview…")}, w, h)
 		}
 		if e.img == nil && e.videoInfo == nil && e.err != nil {
-			return []string{"", m.st.Err.Render("  can't preview")}
+			return centerLines([]string{m.st.Err.Render("can't preview")}, w, h)
 		}
-		var metaParts []string
-		if e.videoInfo != nil {
-			if e.videoInfo.Width > 0 && e.videoInfo.Height > 0 {
-				metaParts = append(metaParts, fmt.Sprintf("%d×%d", e.videoInfo.Width, e.videoInfo.Height))
+		if e.img == nil {
+			var lines []string
+			if cur, ok := m.picker.current(); ok && !cur.dir && cur.name != "" {
+				lines = append(lines, m.st.Title.Render(ansi.Truncate(sanitize(cur.name), max(w-1, 1), "…")))
 			}
-			if e.videoInfo.Duration > 0 {
-				metaParts = append(metaParts, media.FormatDuration(e.videoInfo.Duration))
-			}
+			lines = append(lines, m.pickerVideoMetaLine(e, w))
+			return centerLines(lines, w, h)
 		}
-		metaLine := m.st.Accent.Render(Icons.Video) + " " + m.st.Dim.Render(strings.Join(metaParts, " · "))
-		if e.img != nil {
-			b := e.img.Bounds()
-			if len(metaParts) == 0 {
-				metaLine = m.st.Accent.Render(Icons.Video) + " " + m.st.Dim.Render(fmt.Sprintf("%d×%d", b.Dx(), b.Dy()))
-			}
-			cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(w-1, 1), max(h-2, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
-			out := e.halfBlocks(cols, rows)
-			return append(out, metaLine)
-		}
-		return []string{"", "  " + metaLine}
-	}
-	if e == nil || e.img == nil {
+	} else if e == nil || e.img == nil {
 		if e != nil && e.err != nil {
-			return []string{"", m.st.Err.Render("  can't preview")}
+			return centerLines([]string{m.st.Err.Render("can't preview")}, w, h)
 		}
-		return []string{"", m.st.Dim.Render("  " + spinnerFrames[m.spin%len(spinnerFrames)] + " preview…")}
+		return centerLines([]string{m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " preview…")}, w, h)
 	}
-	b := e.img.Bounds()
-	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(w-1, 1), max(h-2, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
-	out := e.halfBlocks(cols, rows)
-	return append(out, m.st.Dim.Render(fmt.Sprintf("%d×%d", b.Dx(), b.Dy())))
+	if pp, ok := m.pickerPopupPreview(); ok {
+		return m.renderPopupPreview(pp)
+	}
+	return nil
 }
 
 func (m Model) renderRecorder() ([]string, int, int) {

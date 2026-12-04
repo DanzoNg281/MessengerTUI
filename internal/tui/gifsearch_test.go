@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -537,5 +538,341 @@ func TestAttachBarClicksAndFilterExit(t *testing.T) {
 		if m.gif == nil {
 			t.Fatalf("%dx%d: clicking GIF at (%d,%d) in attach bar should open gifSearch", sz[0], sz[1], clickX, attachY)
 		}
+	}
+}
+
+// cellSlice extracts width terminal display cells starting at 1-based col1 from a plain line.
+func cellSlice(plainLine string, col1, width int) string {
+	return ansi.Truncate(ansi.TruncateLeft(plainLine, max(col1-1, 0), ""), width, "")
+}
+
+// findPopupBlockRect locates the 1-based bounding rectangle of '▀' half-block cells
+// rendered inside a popup box at 0-based (popupX, popupY) of size popupW x popupH.
+func findPopupBlockRect(t *testing.T, rendered string, popupX, popupY, popupW, popupH int) (row1, col1, cols, rows int) {
+	t.Helper()
+	lines := strings.Split(rendered, "\n")
+	minR, maxR := 1<<30, -1
+	minC, maxC := 1<<30, -1
+	count := 0
+	for y0 := popupY + 1; y0 < popupY+popupH-1 && y0 < len(lines); y0++ {
+		plain := ansi.Strip(lines[y0])
+		for x0 := popupX + 1; x0 < popupX+popupW-1; x0++ {
+			if cellSlice(plain, x0+1, 1) == "▀" {
+				r1, c1 := y0+1, x0+1
+				minR = min(minR, r1)
+				maxR = max(maxR, r1)
+				minC = min(minC, c1)
+				maxC = max(maxC, c1)
+				count++
+			}
+		}
+	}
+	if maxR < minR || maxC < minC {
+		t.Fatalf("no half-block cells found inside popup (%d,%d %dx%d)", popupX, popupY, popupW, popupH)
+	}
+	cols = maxC - minC + 1
+	rows = maxR - minR + 1
+	if count != cols*rows {
+		t.Fatalf("half-block cells did not form a solid rectangle: count=%d, rect=%dx%d (%d)", count, cols, rows, cols*rows)
+	}
+	return minR, minC, cols, rows
+}
+
+func TestGifSearchPopupKittyAndSixelPlacements(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv(giphy.EnvAPIKey, "")
+
+	for _, sz := range [][2]int{{80, 24}, {130, 40}} {
+		t.Run(fmt.Sprintf("%dx%d", sz[0], sz[1]), func(t *testing.T) {
+			w, h := sz[0], sz[1]
+			now := ts("2026-12-04 12:00")
+			m := testModel(w, h, termimg.ModeKitty)
+			m.gfx.nowFn = func() time.Time { return now }
+			ch := m.chats[0]
+			m.openID = ch.ID
+
+			// Ready background chat image must be placed before popup opens and hidden while popup is open.
+			bgMD := meta.Media{FileName: "bg-chat.png", Kind: meta.MediaImage, MimeType: "image/png", Width: 120, Height: 90}
+			st := m.state(ch.ID)
+			st.loaded = true
+			st.msgs = []meta.Message{{ID: "m-bg", SenderID: 2, SenderName: "Mẹ", Media: []meta.Media{bgMD}, Time: ts("2026-12-04 10:00")}}
+			bgKey := mediaKey(bgMD)
+			bgEntry := m.gfx.entry(bgKey)
+			bgEntry.state = mediaReady
+			bgEntry.img = testImg(120, 90)
+
+			_ = m.afterUpdate()
+			bgRaw := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(bgRaw, "a=p,") || !strings.Contains(m.gfx.sig, bgKey) {
+				t.Fatalf("expected background chat placement before opening popup, sig=%q", m.gfx.sig)
+			}
+
+			// Open GIPHY search and populate items (item 0 has both still and animated previews, item 1 has none cached yet).
+			m, _ = m.openGifSearch()
+			m.gif.loading = false
+			m.gif.missingKey = false
+			g0 := giphy.GIF{
+				ID:             "hd-0",
+				Title:          "Crisp Cat",
+				PreviewURL:     "https://media1.giphy.com/media/hd-0/200w_s.gif",
+				AnimPreviewURL: "https://media1.giphy.com/media/hd-0/200w.gif",
+				Width:          200,
+				Height:         150,
+				SendSize:       380 * 1024,
+			}
+			g1 := giphy.GIF{
+				ID:         "hd-1",
+				Title:      "Pending Dog",
+				PreviewURL: "https://media1.giphy.com/media/hd-1/200w_s.gif",
+			}
+			m.gif.items = []giphy.GIF{g0, g1}
+
+			// 1. Static preview arrives first.
+			stillEntry := newMediaEntry()
+			stillEntry.state = mediaReady
+			stillEntry.img = testImg(200, 150)
+			m.gfx.previews[gifPreviewKey(g0)] = stillEntry
+
+			// Measure exact '▀' cell rectangle in ModeBlocks on identical layout.
+			mBlocks := m
+			mBlocksGfx := *m.gfx
+			mBlocksGfx.caps.Mode = termimg.ModeBlocks
+			mBlocks.gfx = &mBlocksGfx
+			blocksOut := mBlocks.render()
+			px, py, pw, ph, listW, paneRows, _, showPrev := m.gifBoxGeometry()
+			if !showPrev {
+				t.Fatal("expected showPreview=true")
+			}
+			wantRow, wantCol, wantCols, wantRows := findPopupBlockRect(t, blocksOut, px, py, pw, ph)
+
+			// Verify ModeOff keeps friendly HalfBlocks in the explicit preview pane and emits zero placements.
+			mOff := m
+			mOffGfx := *m.gfx
+			mOffGfx.caps.Mode = termimg.ModeOff
+			mOff.gfx = &mOffGfx
+			if len(mOff.placements(mOff.visibleMedia())) != 0 || !strings.Contains(mOff.render(), "▀") {
+				t.Fatal("ModeOff should render HalfBlocks in explicit popup preview without Kitty/Sixel placements")
+			}
+
+			// Verify ModeKitty placement matches the exact 1-based cell rectangle and hides background chat placement.
+			places := m.placements(m.visibleMedia())
+			if len(places) != 1 {
+				t.Fatalf("want 1 popup placement (background hidden), got %+v", places)
+			}
+			p := places[0]
+			if p.key != gifPreviewKey(g0) {
+				t.Fatalf("placement key = %q, want %q", p.key, gifPreviewKey(g0))
+			}
+			if p.row != wantRow || p.col != wantCol || p.cols != wantCols || p.rows != wantRows {
+				t.Fatalf("placement (%d,%d %dx%d) != rendered HalfBlocks rect (%d,%d %dx%d)",
+					p.row, p.col, p.cols, p.rows, wantRow, wantCol, wantCols, wantRows)
+			}
+			if p.row < py+2 || p.row+p.rows-1 > py+1+paneRows || p.col < px+listW+4 || p.col+p.cols-1 > px+pw-1 {
+				t.Fatalf("placement (%d,%d %dx%d) outside preview pane bounds", p.row, p.col, p.cols, p.rows)
+			}
+
+			// Rendered ModeKitty screen must have blank spaces across the entire placement rect and uncovered metadata below.
+			kittyOut := m.render()
+			kittyLines := strings.Split(kittyOut, "\n")
+			if len(kittyLines) != h {
+				t.Fatalf("got %d lines, want %d", len(kittyLines), h)
+			}
+			for i, l := range kittyLines {
+				if lw := ansi.StringWidth(l); lw != w {
+					t.Fatalf("line %d width %d != %d", i, lw, w)
+				}
+			}
+			for r1 := p.row; r1 < p.row+p.rows; r1++ {
+				plain := ansi.Strip(kittyLines[r1-1])
+				gotCells := cellSlice(plain, p.col, p.cols)
+				if gotCells != strings.Repeat(" ", p.cols) {
+					t.Fatalf("row %d placement cells not blank: %q", r1, gotCells)
+				}
+			}
+			belowPlain := ansi.Strip(strings.Join(kittyLines[p.row+p.rows:], "\n"))
+			for _, metaTok := range []string{"Crisp Cat", "200×150", "380 KB"} {
+				if !strings.Contains(belowPlain, metaTok) {
+					t.Fatalf("metadata %q missing or covered below image placement:\n%s", metaTok, belowPlain)
+				}
+			}
+
+			// Sync Kitty graphics for static preview.
+			_ = m.afterUpdate()
+			rawStill := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			wantPlaceStill := termimg.KittyPlace(stillEntry.kitty, 1, p.row, p.col, p.cols, p.rows)
+			if !strings.Contains(rawStill, termimg.KittyClear) || !strings.Contains(rawStill, wantPlaceStill) {
+				t.Fatalf("expected KittyClear + KittyPlace(%d,%d,%d,%d), got %q", p.row, p.col, p.cols, p.rows, rawStill)
+			}
+			if strings.Contains(rawStill, fmt.Sprintf("i=%d,", bgEntry.kitty)) {
+				t.Fatalf("background chat image %d leaked into popup sync", bgEntry.kitty)
+			}
+
+			// 2. Animated 3-frame preview arrives: upgrades placement key and swaps frames in place without KittyClear!
+			frames := testAnimFrames(200, 150, 100_000_000) // 100ms
+			animEntry := newMediaEntry()
+			animEntry.state = mediaReady
+			animEntry.img = frames[0].Image
+			animEntry.frames = frames
+			animEntry.kittyIDs = make([]uint32, len(frames))
+			res, _ := m.Update(gifAnimPreviewMsg{seq: m.gif.previewSeq, key: gifAnimPreviewKey(g0), e: animEntry})
+			m = res.(Model)
+
+			rawAnim0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			id0 := animEntry.kittyIDs[0]
+			if id0 == 0 || !strings.Contains(rawAnim0, termimg.KittyPlace(id0, 1, p.row, p.col, p.cols, p.rows)) {
+				t.Fatalf("animated frame 0 not placed at popup rect: id0=%d raw=%q", id0, rawAnim0)
+			}
+
+			// Advance animation tick: frame 0 -> frame 1 swaps in place at p=1 without KittyClear.
+			now = now.Add(150_000_000)
+			res, tickCmd := m.Update(animTickMsg{seq: m.gfx.animSeq, at: now})
+			m = res.(Model)
+			if animEntry.frameIdx != 1 {
+				t.Fatalf("animEntry.frameIdx = %d, want 1", animEntry.frameIdx)
+			}
+			id1 := animEntry.kittyIDs[1]
+			var swapRaw strings.Builder
+			for _, msg := range collectImmediateMsgs(tickCmd) {
+				if s := fmt.Sprint(msg); strings.Contains(s, "\x1b_G") {
+					swapRaw.WriteString(s)
+				}
+			}
+			if strings.Contains(swapRaw.String(), termimg.KittyClear) {
+				t.Fatalf("in-place popup GIF swap must not emit KittyClear: %q", swapRaw.String())
+			}
+			if !strings.Contains(swapRaw.String(), termimg.KittyPlace(id1, 1, p.row, p.col, p.cols, p.rows)) {
+				t.Fatalf("frame 1 not placed at exact popup coordinates: %q", swapRaw.String())
+			}
+			if !strings.Contains(swapRaw.String(), fmt.Sprintf("a=d,d=i,i=%d,p=1,", id0)) {
+				t.Fatalf("old frame 0 placement not deleted on swap: %q", swapRaw.String())
+			}
+
+			// 3. Selection change to unloaded item 1 clears popup placement immediately.
+			prevSeq := m.gfx.seq
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+			m = res.(Model)
+			if len(m.placements(m.visibleMedia())) != 0 || m.gfx.seq == prevSeq {
+				t.Fatal("moving to unloaded GIF must clear popup placements and bump gfx.seq")
+			}
+			clearMove := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(clearMove, termimg.KittyClear) || strings.Contains(clearMove, "a=p,") {
+				t.Fatalf("expected pure KittyClear on selection move, got %q", clearMove)
+			}
+
+			// Move back up to item 0 -> restores popup placement, then test query change clearing.
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+			m = res.(Model)
+			_ = m.syncGraphics(m.gfx.seq)
+			if len(m.placements(m.visibleMedia())) != 1 {
+				t.Fatal("moving back to cached item 0 should restore popup placement")
+			}
+
+			// 4. Query change clears stale items and popup placement immediately.
+			m.giphy = &giphy.Client{APIKey: "test-key"}
+			prevSeq = m.gfx.seq
+			res, _ = m.Update(tea.KeyPressMsg{Code: 'c', Text: "c"})
+			m = res.(Model)
+			if len(m.placements(m.visibleMedia())) != 0 || m.gfx.seq == prevSeq {
+				t.Fatal("typing a new search query must clear old popup placement immediately")
+			}
+			clearQuery := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(clearQuery, termimg.KittyClear) || strings.Contains(clearQuery, "a=p,") {
+				t.Fatalf("expected pure KittyClear on query change, got %q", clearQuery)
+			}
+
+			// Restore item 0, sync, then test Tab (gif -> picker) and Ctrl+G (picker -> gif).
+			m.gif.loading = false
+			m.gif.items = []giphy.GIF{g0}
+			m.gif.query = "c"
+			_ = m.afterUpdate()
+			_ = m.syncGraphics(m.gfx.seq)
+			m.lastDir[pickGIF] = t.TempDir()
+			prevSeq = m.gfx.seq
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+			m = res.(Model)
+			if m.gif != nil || m.picker == nil || m.picker.kind != pickGIF {
+				t.Fatalf("Tab should switch to pickGIF: gif=%v picker=%v", m.gif, m.picker)
+			}
+			if len(m.placements(m.visibleMedia())) != 0 || m.gfx.seq == prevSeq {
+				t.Fatal("switching Tab to empty picker must clear GIPHY placement")
+			}
+			clearTab := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(clearTab, termimg.KittyClear) || strings.Contains(clearTab, "a=p,") {
+				t.Fatalf("expected pure KittyClear on Tab to empty picker, got %q", clearTab)
+			}
+
+			// Ctrl+G inside picker switches cleanly back to GIPHY search without leaving picker open.
+			res, _ = m.Update(tea.KeyPressMsg{Code: 'g', Mod: tea.ModCtrl})
+			m = res.(Model)
+			if m.picker != nil || m.gif == nil {
+				t.Fatalf("Ctrl+G in picker should switch back to gifSearch: picker=%v gif=%v", m.picker, m.gif)
+			}
+			m.gif.loading = false
+			m.gif.items = []giphy.GIF{g0}
+			_ = m.afterUpdate()
+			_ = m.syncGraphics(m.gfx.seq)
+
+			// 5. ModeSixel renders Sixel at exact 1-based popup coordinates and updates frames in place.
+			m.gfx.caps.Mode = termimg.ModeSixel
+			m.gfx.sig, m.gfx.layoutSig, m.gfx.placedFrames, m.gfx.dirty = "", "", nil, true
+			*animEntry = mediaEntry{
+				state:    mediaReady,
+				img:      frames[0].Image,
+				frames:   frames,
+				kittyIDs: animEntry.kittyIDs,
+			}
+			sPlaces := m.placements(m.visibleMedia())
+			if len(sPlaces) != 1 || sPlaces[0].row != wantRow || sPlaces[0].col != wantCol {
+				t.Fatalf("ModeSixel placement mismatch: %+v", sPlaces)
+			}
+			sc0 := m.sixelCmd(sPlaces[0], 0)
+			if sc0 == nil {
+				t.Fatal("sixelCmd frame 0 returned nil")
+			}
+			res, prefetchCmd := m.Update(sc0())
+			m = res.(Model)
+			for _, msg := range collectImmediateMsgs(prefetchCmd) {
+				if sr, ok := msg.(sixelReadyMsg); ok {
+					res, _ = m.Update(sr)
+					m = res.(Model)
+				}
+			}
+			if animEntry.sixel[[3]int{0, wantCols, wantRows}] == "" || animEntry.sixel[[3]int{1, wantCols, wantRows}] == "" {
+				t.Fatal("expected frame 0 and prefetched frame 1 sixels to be cached")
+			}
+			sixelRaw0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			wantSixelPrefix := fmt.Sprintf("\x1b7\x1b[%d;%dH\x1bP0;1;0q", wantRow, wantCol)
+			if !strings.Contains(sixelRaw0, wantSixelPrefix) {
+				t.Fatalf("ModeSixel sync missing SixelAt(%d,%d): %q", wantRow, wantCol, sixelRaw0[:min(len(sixelRaw0), 80)])
+			}
+			now = now.Add(150_000_000)
+			res, sixelTickCmd := m.Update(animTickMsg{seq: m.gfx.animSeq, at: now})
+			m = res.(Model)
+			foundSixelSwap := false
+			for _, msg := range collectImmediateMsgs(sixelTickCmd) {
+				if strings.Contains(fmt.Sprint(msg), wantSixelPrefix) {
+					foundSixelSwap = true
+				}
+			}
+			if !foundSixelSwap {
+				t.Fatal("ModeSixel animTickMsg should draw next frame in place at popup coordinates")
+			}
+
+			// 6. Esc closes GIPHY popup in ModeKitty and restores background chat placement cleanly.
+			m.gfx.caps.Mode = termimg.ModeKitty
+			m.gfx.sig, m.gfx.layoutSig, m.gfx.placedIDs, m.gfx.dirty = "", "", nil, true
+			_ = m.afterUpdate()
+			_ = m.syncGraphics(m.gfx.seq)
+			prevSeq = m.gfx.seq
+			res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+			m = res.(Model)
+			if m.gif != nil || m.gfx.seq == prevSeq {
+				t.Fatal("Esc must close gifSearch and schedule graphics sync")
+			}
+			restoreRaw := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
+			if !strings.Contains(restoreRaw, termimg.KittyClear) || !strings.Contains(restoreRaw, fmt.Sprintf("i=%d,", bgEntry.kitty)) {
+				t.Fatalf("closing popup should clear popup placement and restore background chat image, got %q", restoreRaw)
+			}
+		})
 	}
 }
