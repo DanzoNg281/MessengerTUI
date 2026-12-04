@@ -301,6 +301,26 @@ func (m *Model) closeVideo() tea.Cmd {
 	return nil
 }
 
+func mergeVideoInfo(base, probed media.VideoInfo) media.VideoInfo {
+	out := base
+	if probed.Width > 0 {
+		out.Width = probed.Width
+	}
+	if probed.Height > 0 {
+		out.Height = probed.Height
+	}
+	if probed.Duration > 0 {
+		out.Duration = probed.Duration
+	}
+	if probed.FPS > 0 {
+		out.FPS = probed.FPS
+	}
+	if probed.HasAudio {
+		out.HasAudio = true
+	}
+	return out
+}
+
 func (m Model) openVideoPlayer(key, path string) (Model, tea.Cmd) {
 	cleanupCmd := m.closeVideo()
 	if m.player != nil {
@@ -326,7 +346,7 @@ func (m Model) openVideoPlayer(key, path string) (Model, tea.Cmd) {
 	}
 	hasProbed := false
 	if e := m.gfx.entries[key]; e != nil && e.videoInfo != nil {
-		vp.info = *e.videoInfo
+		vp.info = mergeVideoInfo(vp.info, *e.videoInfo)
 		hasProbed = true
 	}
 
@@ -375,9 +395,9 @@ func (m Model) handleVideoProbed(msg videoProbedMsg) (Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.err == nil {
-		m.video.info = msg.info
+		m.video.info = mergeVideoInfo(m.video.info, msg.info)
 		if e := m.gfx.entries[msg.key]; e != nil {
-			infoCopy := msg.info
+			infoCopy := m.video.info
 			e.videoInfo = &infoCopy
 		}
 	}

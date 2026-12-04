@@ -944,3 +944,91 @@ func TestRealFFmpegPosterAndStreamHeadless(t *testing.T) {
 		t.Fatal("Esc should close real ffmpeg video stream cleanly")
 	}
 }
+
+func TestVideoLoadingPendingThenAndProbeFallback(t *testing.T) {
+	m := testModel(100, 30, termimg.ModeBlocks)
+	m.videoHooks = &videoHooks{
+		probe: func(ctx context.Context, path string) (media.VideoInfo, error) {
+			// Simulate a WebM where ffprobe reports dimensions and audio, but N/A (0) duration.
+			return media.VideoInfo{Width: 640, Height: 360, Duration: 0, HasAudio: true}, nil
+		},
+		startStream: func(ctx context.Context, path string, w, h, fps int, startAt time.Duration) (videoFrameStream, error) {
+			return newFakeVideoStream(w, h, [][3]byte{{40, 180, 90}}), nil
+		},
+		playAudioAt: func(ctx context.Context, path string, startAt time.Duration) (*exec.Cmd, error) {
+			return nil, nil
+		},
+	}
+
+	ch := m.chats[0]
+	m.openID = ch.ID
+	md := meta.Media{FileName: "big.webm", Kind: meta.MediaVideo, MimeType: "video/webm", Width: 320, Height: 180, Duration: 22 * time.Second}
+	key := mediaKey(md)
+	st := m.state(ch.ID)
+	st.loaded = true
+	st.msgs = []meta.Message{{ID: "m1", SenderID: 2, SenderName: "Mẹ", Media: []meta.Media{md}, Time: ts("2026-12-04 10:00")}}
+
+	// 1. Simulate in-flight auto-download from afterUpdate (state == mediaLoading, then == "").
+	e := m.gfx.entry(key)
+	e.state = mediaLoading
+	m.gfx.loading = 1
+
+	// User clicks / presses o while still downloading -> queues pendingThen without dropping the click.
+	m.focus = focusMessages
+	m.selAtt = key
+	res, _ := m.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	m = res.(Model)
+	if e.pendingThen != "video" || e.pendingChatID != ch.ID || m.notice != "Loading video…" {
+		t.Fatalf("expected queued pendingThen=video while loading: pending=%q chat=%d notice=%q", e.pendingThen, e.pendingChatID, m.notice)
+	}
+
+	// Auto-download completes with then == "" -> consumes pendingThen, opens player, clears notice,
+	// and preserves md.Duration (22s) when probed videoInfo has Duration == 0!
+	probed := media.VideoInfo{Width: 640, Height: 360, Duration: 0, HasAudio: true}
+	res, cmd := m.Update(mediaReadyMsg{key: key, path: "/tmp/big.webm", img: testImg(640, 360), videoInfo: &probed})
+	m = res.(Model)
+	t.Cleanup(func() { _ = m.closeVideo() })
+	if m.video == nil || m.video.key != key {
+		t.Fatalf("pendingThen should have opened video player on mediaReadyMsg: video=%+v", m.video)
+	}
+	if e.pendingThen != "" || m.notice != "" {
+		t.Fatalf("pendingThen and loading notice must clear after launch: pending=%q notice=%q", e.pendingThen, m.notice)
+	}
+	if m.video.info.Duration != 22*time.Second || m.video.info.Width != 640 || m.video.info.Height != 360 || !m.video.info.HasAudio {
+		t.Fatalf("merged VideoInfo = %+v, want 640x360 22s HasAudio=true", m.video.info)
+	}
+	// Verify handleVideoProbed also preserves non-zero md.Duration when probing during open.
+	m.video.info = media.VideoInfo{Width: 320, Height: 180, Duration: 22 * time.Second}
+	m, _ = m.handleVideoProbed(videoProbedMsg{gen: m.video.gen, key: key, info: probed})
+	if m.video.info.Duration != 22*time.Second || m.video.info.Width != 640 {
+		t.Fatalf("handleVideoProbed dropped fallback duration: %+v", m.video.info)
+	}
+	_ = cmd
+	_ = m.closeVideo()
+
+	// 2. Download failure while pendingThen is queued surfaces errText and clears "Loading video…".
+	e.state = mediaLoading
+	e.pendingThen = ""
+	m.gfx.loading = 1
+	res, _ = m.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	m = res.(Model)
+	res, _ = m.Update(mediaReadyMsg{key: key, err: errors.New("network dropped")})
+	m = res.(Model)
+	if !strings.Contains(m.errText, "network dropped") || m.notice != "" || e.pendingThen != "" {
+		t.Fatalf("error during pendingThen: err=%q notice=%q pending=%q", m.errText, m.notice, e.pendingThen)
+	}
+
+	// 3. Switching chats before auto-download finishes suppresses stale pendingThen.
+	e.state = mediaLoading
+	e.err = nil
+	m.errText = ""
+	m.gfx.loading = 1
+	res, _ = m.Update(tea.KeyPressMsg{Code: 'o', Text: "o"})
+	m = res.(Model)
+	_ = m.activate(m.chats[1])
+	res, _ = m.Update(mediaReadyMsg{key: key, path: "/tmp/big.webm", img: testImg(640, 360)})
+	m = res.(Model)
+	if m.video != nil || e.pendingThen != "" {
+		t.Fatalf("switching chats must suppress stale pendingThen: video=%+v pending=%q", m.video, e.pendingThen)
+	}
+}

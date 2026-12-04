@@ -44,19 +44,21 @@ const (
 )
 
 type mediaEntry struct {
-	state     mediaLoadState
-	path      string
-	img       image.Image
-	frames    []termimg.Frame
-	frameIdx  int
-	nextFrame time.Time
-	videoInfo *media.VideoInfo
-	err       error
-	kitty     uint32   // image id once assigned (static images)
-	kittyIDs  []uint32 // per-frame kitty image IDs (animated GIFs)
-	blocks    map[[3]int][]string
-	sixel     map[[3]int]string
-	sixing    map[[3]int]bool
+	state         mediaLoadState
+	path          string
+	img           image.Image
+	frames        []termimg.Frame
+	frameIdx      int
+	nextFrame     time.Time
+	videoInfo     *media.VideoInfo
+	pendingThen   string
+	pendingChatID int64
+	err           error
+	kitty         uint32   // image id once assigned (static images)
+	kittyIDs      []uint32 // per-frame kitty image IDs (animated GIFs)
+	blocks        map[[3]int][]string
+	sixel         map[[3]int]string
+	sixing        map[[3]int]bool
 }
 
 func newMediaEntry() *mediaEntry {
@@ -340,6 +342,10 @@ func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
 	e := m.gfx.entry(key)
 	switch e.state {
 	case mediaLoading:
+		if then != "" {
+			e.pendingThen = then
+			e.pendingChatID = m.openID
+		}
 		return nil
 	case mediaReady:
 		if then != "" {
@@ -369,10 +375,28 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	if e.state == mediaLoading {
 		m.gfx.loading--
 	}
+	then := msg.then
+	fromPending := false
+	pendingChatID := int64(0)
+	if e.pendingThen != "" {
+		if then == "" {
+			then = e.pendingThen
+			pendingChatID = e.pendingChatID
+			fromPending = true
+		}
+		e.pendingThen = ""
+		e.pendingChatID = 0
+	}
+	clearLoadingNotice := func() {
+		if m.notice == "Loading video…" || m.notice == "Loading voice message…" || m.notice == "Opening…" {
+			m.notice = ""
+		}
+	}
 	if msg.err != nil {
 		e.state, e.err = mediaFailed, msg.err
-		if msg.then != "" {
+		if then != "" {
 			m.errText = msg.err.Error()
+			clearLoadingNotice()
 		}
 		return m, nil
 	}
@@ -392,16 +416,22 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 			e.img = msg.frames[0].Image
 		}
 	}
-	switch msg.then {
+	if fromPending && ((pendingChatID != 0 && pendingChatID != m.openID) || m.overlayOpen()) {
+		clearLoadingNotice()
+		return m, nil
+	}
+	switch then {
 	case "play":
 		return m, m.startPlay(msg.key, msg.path)
 	case "open":
 		if err := media.OpenExternal(msg.path); err != nil {
+			clearLoadingNotice()
 			m.errText = "Couldn't open: " + err.Error()
 		} else {
 			m.notice = "Opened in your default app"
 		}
 	case "view":
+		clearLoadingNotice()
 		if e.img != nil {
 			m.viewer = msg.key
 			m.viewerPaused = false
@@ -409,9 +439,10 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 			m.errText = "This attachment can't be shown as an image. Press O to open it"
 		}
 	case "video":
-		m.notice = ""
+		clearLoadingNotice()
 		return m.openVideoPlayer(msg.key, msg.path)
 	case "video-external":
+		clearLoadingNotice()
 		return m, m.launchVideoExternal(msg.path, m.videoTitleForKey(msg.key, msg.path))
 	}
 	return m, nil
