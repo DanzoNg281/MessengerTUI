@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -78,10 +79,16 @@ func (m Model) busy() bool {
 			return true
 		}
 	}
+	if m.video != nil && m.video.loading {
+		return true
+	}
 	if m.picker != nil && m.picker.kind != pickFile {
-		if path := m.picker.currentPath(); path != "" && photoExts[strings.ToLower(filepathExt(path))] {
-			if e := m.gfx.previews[path]; e != nil && e.img == nil && e.err == nil {
-				return true
+		if path := m.picker.currentPath(); path != "" {
+			ext := strings.ToLower(filepathExt(path))
+			if photoExts[ext] || videoExts[ext] {
+				if e := m.gfx.previews[path]; e != nil && e.img == nil && e.videoInfo == nil && e.err == nil {
+					return true
+				}
 			}
 		}
 	}
@@ -108,8 +115,9 @@ func spinTick() tea.Cmd {
 // --- command palette ---
 
 func (m Model) openPalette() (Model, tea.Cmd) {
+	cleanup := m.closeVideo()
 	m.pal = &palette{}
-	return m, nil
+	return m, cleanup
 }
 
 func (m Model) runCommand(id string) (Model, tea.Cmd) {
@@ -118,17 +126,20 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		return m.openPicker(pickPhoto)
 	case "gif":
 		return m.openGifSearch()
+	case "video":
+		return m.openPicker(pickVideo)
 	case "file":
 		return m.openPicker(pickFile)
 	case "voice":
 		cmd := m.startVoice()
 		return m, cmd
 	case "search":
+		cleanup := m.closeVideo()
 		m.filtering = true
 		m.focus = focusSidebar
 		m.compose.Blur()
 		m.rebuildRows()
-		return m, m.filter.Focus()
+		return m, tea.Batch(cleanup, m.filter.Focus())
 	case "copy":
 		return m, m.copySelected()
 	case "open":
@@ -166,10 +177,31 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 			return m, tea.Batch(tea.Raw(termimg.KittyClear), tea.ClearScreen)
 		}
 		return m, tea.ClearScreen
+	case "video_player":
+		next := VideoPlayerFFplay
+		label := "ffplay pop-out"
+		if m.cfg.EffectiveVideoPlayer() == VideoPlayerFFplay {
+			next = VideoPlayerTerminal
+			label = "in-terminal"
+		}
+		m.cfg.VideoPlayer = next
+		if m.cfgPath != "" {
+			if err := WriteVideoPlayer(m.cfgPath, next); err != nil {
+				m.notice = "Video player: " + label + " (couldn't save: " + err.Error() + ")"
+			} else {
+				m.notice = "Video player: " + label + " (saved to config.toml)"
+			}
+		} else {
+			m.notice = "Video player: " + label
+		}
 	case "keys":
+		cleanup := m.closeVideo()
 		m.showHelp, m.docTop = true, 0
+		return m, cleanup
 	case "manual":
+		cleanup := m.closeVideo()
 		m.showManual, m.docTop = true, 0
+		return m, cleanup
 	case "reload":
 		cfg, _, err := LoadConfig(m.cfgPath)
 		if err != nil {
@@ -310,27 +342,57 @@ func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
 		m.errText = "Open a chat first"
 		return m, nil
 	}
+	cleanup := m.closeVideo()
 	dir := m.lastDir[kind]
 	if dir == "" {
 		dir = defaultPickDir(kind)
 	}
 	m.picker = newPicker(kind, dir)
-	return m, m.previewCmd()
+	return m, tea.Batch(cleanup, m.previewCmd())
 }
 
-// previewCmd decodes the highlighted picture for the picker preview.
+// previewCmd decodes the highlighted picture or video poster for the picker preview.
 func (m Model) previewCmd() tea.Cmd {
 	if m.picker == nil || m.picker.kind == pickFile {
 		return nil
 	}
 	path := m.picker.currentPath()
-	if path == "" || !photoExts[strings.ToLower(filepath.Ext(path))] {
+	ext := strings.ToLower(filepath.Ext(path))
+	isPhoto := photoExts[ext]
+	isVid := videoExts[ext]
+	if path == "" || (!isPhoto && !isVid) {
 		return nil
 	}
 	if _, ok := m.gfx.previews[path]; ok {
 		return nil
 	}
 	m.gfx.previews[path] = newMediaEntry()
+	if isVid {
+		ctx := m.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		hooks := m.getVideoHooks()
+		return func() tea.Msg {
+			e := newMediaEntry()
+			e.path = path
+			info, probeErr := hooks.probe(ctx, path)
+			if probeErr == nil {
+				e.videoInfo = &info
+			}
+			if dir, err := media.CacheDir(); err == nil {
+				if posterPath, err := hooks.extractPoster(ctx, path, dir, "pick:"+path); err == nil {
+					if img, _, err := decodeImage(posterPath); err == nil {
+						e.img = img
+					}
+				}
+			}
+			if e.img == nil && e.videoInfo == nil && probeErr != nil {
+				e.err = probeErr
+			}
+			return previewMsg{path: path, e: e}
+		}
+	}
 	return func() tea.Msg {
 		img, frames, err := decodeImage(path)
 		e := newMediaEntry()
@@ -401,6 +463,8 @@ func (m *Model) sendFileCmd(kind pickKind, path string) tea.Cmd {
 		switch {
 		case kind == pickGIF || strings.EqualFold(filepath.Ext(path), ".gif"):
 			msg, err = c.SendGIF(ctx, ch, path)
+		case kind == pickVideo:
+			msg, err = c.SendVideo(ctx, ch, path)
 		case kind == pickPhoto:
 			msg, err = c.SendImage(ctx, ch, path)
 		default:
@@ -422,20 +486,21 @@ func (m *Model) startVoice() tea.Cmd {
 		m.errText = "Encrypted chats aren't connected yet"
 		return nil
 	}
+	cleanup := m.closeVideo()
 	dir, err := media.CacheDir()
 	if err != nil {
 		m.errText = err.Error()
-		return nil
+		return cleanup
 	}
 	path := filepath.Join(dir, "recording-"+strconv.FormatInt(time.Now().UnixNano(), 10)+".wav")
 	cmd, err := media.Record(path)
 	if err != nil {
 		m.errText = err.Error()
-		return nil
+		return cleanup
 	}
 	m.vrec = &voiceRec{state: recRecording, chat: ch, cmd: cmd, path: path, started: time.Now()}
 	m.errText = ""
-	return nil
+	return cleanup
 }
 
 func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
@@ -518,20 +583,33 @@ func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
 	}
 }
 
-// --- config: persist theme ---
+// --- config: persist theme and video_player ---
 
-var themeLine = regexp.MustCompile(`(?m)^\s*#?\s*theme\s*=.*$`)
+var (
+	themeLine       = regexp.MustCompile(`(?m)^\s*#?\s*theme\s*=.*$`)
+	videoPlayerLine = regexp.MustCompile(`(?m)^\s*#?\s*video_player\s*=.*$`)
+)
 
 // saveThemeSetting writes `theme = "name"` into config.toml, replacing an
 // existing (even commented-out) theme line or adding one at the top.
 func saveThemeSetting(path, name string) error {
+	return saveStringSetting(path, "theme", name, themeLine)
+}
+
+// WriteVideoPlayer writes `video_player = "mode"` into config.toml, replacing
+// an existing (even commented-out) video_player line or adding one at the top.
+func WriteVideoPlayer(path, mode string) error {
+	return saveStringSetting(path, "video_player", mode, videoPlayerLine)
+}
+
+func saveStringSetting(path, key, value string, re *regexp.Regexp) error {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	line := fmt.Sprintf("theme = %q", name)
+	line := fmt.Sprintf("%s = %q", key, value)
 	s := string(data)
-	if loc := themeLine.FindStringIndex(s); loc != nil {
+	if loc := re.FindStringIndex(s); loc != nil {
 		s = s[:loc[0]] + line + s[loc[1]:]
 	} else {
 		s = line + "\n" + s

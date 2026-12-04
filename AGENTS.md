@@ -37,12 +37,14 @@ both plain and end-to-end encrypted chats.
 cmd/messenger-tui/   CLI entry point and subcommands (no args = full-screen TUI)
 internal/session/    browser sign-in (chromedp) and session.json storage
 internal/meta/       the ONLY package importing messagix/whatsmeow: chats, history,
-                     live events, sending, E2EE, read receipts, media download/upload,
-                     typing events, and 1:1 E2EE sent-message history backup
-internal/giphy/      live GIPHY search, trending, keyless oEmbed resolution, preview/GIF cache
-internal/media/      cache dir, audio play/record via system tools, WAV/waveform, AAC convert
-internal/termimg/    terminal graphics: kitty, sixel, half-blocks, detection
-internal/tui/        Bubble Tea UI (model/view, themes, icons, palette, picker, GIF search, config)
+                     live events, sending (text, image, GIF, voice, video, file), E2EE,
+                     read receipts, media download/upload, typing events, and 1:1 E2EE
+                     sent-message history backup
+internal/giphy/      live GIPHY search, trending, keyless oEmbed resolution, preview/GIF/anim cache
+internal/media/      cache dir, audio play/record via system tools, WAV/waveform, AAC convert,
+                     video probing, poster extraction, raw RGB24 frame streaming, and video playback
+internal/termimg/    terminal graphics: kitty (static + RGB24), sixel, half-blocks, GIF decoder, detection
+internal/tui/        Bubble Tea UI (model/view, themes, icons, palette, picker, GIF search, video player, config)
 ```
 
 Keep all messagix/whatsmeow usage inside `internal/meta`. The TUI uses only its types
@@ -73,8 +75,9 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
 - `~/.cache/messenger-tui/media` (0700): downloaded attachments. `logout` clears it.
 - `config.toml` keys: `theme` ("messenger", "light", "dracula"), `recent_count`,
   `giphy_api_key` (optional free key from `developers.giphy.com`),
+  `video_player` ("terminal" default, or "ffplay"),
   and `[[category]]` with `name` and `chats` (names or IDs). A commented example is
-  created on first run. Ctrl+Space t writes `theme`.
+  created on first run. Ctrl+Space t writes `theme` and Ctrl+Space p writes `video_player`.
 
 ## Steps done (one commit each)
 
@@ -97,19 +100,27 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
    live GIPHY search popup (`Ctrl+G` / `Ctrl+Space g`) with keyless `giphy.com` oEmbed,
    real startup unread counts, seen/read receipts (`MarkRead` + `ReadEvent`/`ChatsEvent`),
    and 1:1 E2EE sent-message history backup.
+7. Live animated GIF playback across inline chat bubbles (kitty, sixel, half-blocks),
+   full-size viewer (`Space` pause/resume), and GIPHY search previews (`DownloadAnimPreview`).
+   Inline video poster thumbnails, switchable in-terminal RGB24 streaming video player
+   (`Space`, `m`, `r`, `p`/`O`, `Esc`) and `ffplay` pop-out mode (`Ctrl+Space p`,
+   `video_player` in `config.toml`), and video clip sending (`Ctrl+Space v`, `SendVideo`).
 
 ## Key map (TUI)
 
-- Ctrl+Space then: a photo, r voice, g GIF, f file, / search, c copy, o open, n more chats,
-  t theme, i image mode, ? shortcuts, m manual, R reload config, q quit, Tab search commands.
+- Ctrl+Space then: a photo, r voice, g GIF, v video, f file, / search, c copy, o open,
+  n more chats, t theme, i image mode, p video player mode, ? shortcuts, m manual,
+  R reload config, q quit, Tab search commands.
 - Tab/Shift+Tab switch panes. Chat list: j/k, Enter open + type, Space open, h/l collapse.
 - Messages: `[` `]` select message, `{` `}` jump between attachments, y copy,
-  Enter/o view or play, p play/stop, O open externally, g/G top/bottom.
+  Enter/o view or play, p play/stop voice, O open or pop out externally, g/G top/bottom.
+- Full-size viewer and video player: Space pause/resume, m mute/unmute video, r restart
+  video, p/O pop out video to ffplay, Esc/q close.
 - Compose: Enter sends, Alt+Enter new line, Esc back. Ctrl+F photo, Ctrl+G GIF search,
-  Ctrl+R voice.
-- Mouse: click photos/GIFs/voice/files to view or play, click sidebar chats and section
+  Ctrl+R voice. (Ctrl+V is kept untouched for terminal paste.)
+- Mouse: click photos/GIFs/videos/voice/files to view or play, click sidebar chats and section
   headers to open or collapse, click the attach bar actions (`+ ^Space`, photo, voice, GIF,
-  file), click panes to switch focus, and use the wheel to scroll panes and overlays.
+  video, file), click panes to switch focus, and use the wheel to scroll panes and overlays.
 - Palette keys live in `internal/tui/palette.go` (`Commands`). A test checks there are no duplicate keys.
 
 ## Gotchas

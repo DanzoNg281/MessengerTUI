@@ -17,14 +17,20 @@ type pickKind int
 const (
 	pickPhoto pickKind = iota
 	pickGIF
+	pickVideo
 	pickFile
 )
 
 func (k pickKind) title() string {
-	return [...]string{"Send a photo", "Send a GIF", "Send a file"}[k]
+	return [...]string{"Send a photo", "Send a GIF", "Send a video", "Send a file"}[k]
 }
 
 var photoExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true}
+
+var videoExts = map[string]bool{
+	".mp4": true, ".m4v": true, ".mov": true, ".webm": true,
+	".mkv": true, ".avi": true, ".3gp": true, ".ogv": true, ".mpg": true,
+}
 
 func (k pickKind) accepts(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
@@ -33,6 +39,8 @@ func (k pickKind) accepts(name string) bool {
 		return photoExts[ext]
 	case pickGIF:
 		return ext == ".gif"
+	case pickVideo:
+		return videoExts[ext]
 	}
 	return true
 }
@@ -42,6 +50,7 @@ type pickEntry struct {
 	dir   bool
 	size  int64
 	isImg bool
+	isVid bool
 }
 
 // picker is a small file browser with type-to-filter and a path/URL prompt.
@@ -64,18 +73,28 @@ func newPicker(kind pickKind, start string) *picker {
 	return p
 }
 
-// defaultPickDir is ~/Pictures for images (if it exists), else home.
+// defaultPickDir picks ~/Pictures for images, ~/Videos for videos, ~/Downloads for files, else home.
 func defaultPickDir(kind pickKind) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "/"
 	}
-	if kind != pickFile {
+	switch kind {
+	case pickPhoto, pickGIF:
 		if st, err := os.Stat(filepath.Join(home, "Pictures")); err == nil && st.IsDir() {
 			return filepath.Join(home, "Pictures")
 		}
-	} else if st, err := os.Stat(filepath.Join(home, "Downloads")); err == nil && st.IsDir() {
-		return filepath.Join(home, "Downloads")
+	case pickVideo:
+		if st, err := os.Stat(filepath.Join(home, "Videos")); err == nil && st.IsDir() {
+			return filepath.Join(home, "Videos")
+		}
+		if st, err := os.Stat(filepath.Join(home, "Downloads")); err == nil && st.IsDir() {
+			return filepath.Join(home, "Downloads")
+		}
+	case pickFile:
+		if st, err := os.Stat(filepath.Join(home, "Downloads")); err == nil && st.IsDir() {
+			return filepath.Join(home, "Downloads")
+		}
 	}
 	return home
 }
@@ -113,7 +132,8 @@ func (p *picker) load() {
 		if info, err := e.Info(); err == nil {
 			size = info.Size()
 		}
-		files = append(files, pickEntry{name: name, size: size, isImg: photoExts[strings.ToLower(filepath.Ext(name))]})
+		ext := strings.ToLower(filepath.Ext(name))
+		files = append(files, pickEntry{name: name, size: size, isImg: photoExts[ext], isVid: videoExts[ext]})
 	}
 	byName := func(s []pickEntry) {
 		sort.Slice(s, func(i, j int) bool { return strings.ToLower(s[i].name) < strings.ToLower(s[j].name) })

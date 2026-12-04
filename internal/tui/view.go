@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/termimg"
 )
@@ -368,6 +369,8 @@ func (m Model) renderRight(w, h int) []string {
 		return frame(m.st.Title.Render("Keyboard shortcuts")+m.st.Dim.Render(" · j/k scroll · Esc close"), scrollText(m.helpLines(cw), m.docTop, area))
 	case m.showManual:
 		return frame(m.st.Title.Render("Manual")+m.st.Dim.Render(" · j/k scroll · Esc close"), scrollText(m.manualLines(cw), m.docTop, area))
+	case m.video != nil:
+		return frame(m.videoHeader(), m.videoBody(cw, area))
 	case m.viewer != "":
 		title := m.st.Title.Render("Photo") + m.st.Dim.Render(" · Esc close · O open in image viewer")
 		if e := m.gfx.entries[m.viewer]; e != nil && e.animated() {
@@ -453,7 +456,7 @@ type attachSeg struct {
 
 func (m Model) attachBarSegments(cw int) []attachSeg {
 	switch {
-	case cw >= 53:
+	case cw >= 65:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -463,9 +466,11 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("g " + Icons.GIF + " GIF"), "gif"},
 			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("v " + Icons.Video + " video"), "video"},
+			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("f " + Icons.File + " file"), "file"},
 		}
-	case cw >= 45:
+	case cw >= 55:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -475,9 +480,25 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("g GIF"), "gif"},
 			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("v video"), "video"},
+			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("f file"), "file"},
 		}
-	default:
+	case cw >= 46:
+		return []attachSeg{
+			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render("^Space"), "palette"},
+			{m.st.Dim.Render("  "), ""},
+			{m.st.Dim.Render("a photo"), "photo"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("r voice"), "voice"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("g GIF"), "gif"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("v video"), "video"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("f file"), "file"},
+		}
+	case cw >= 37:
 		return []attachSeg{
 			{m.st.Key.Render("^Space"), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -487,7 +508,23 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("g:GIF"), "gif"},
 			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("v:vid"), "video"},
+			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("f:file"), "file"},
+		}
+	default:
+		return []attachSeg{
+			{m.st.Key.Render("^Space"), "palette"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("a" + Icons.Photo), "photo"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("r" + Icons.Voice), "voice"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("g" + Icons.GIF), "gif"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("v" + Icons.Video), "video"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("f" + Icons.File), "file"},
 		}
 	}
 }
@@ -678,11 +715,12 @@ func (m Model) helpLines(w int) []string {
 		"Tab / S-Tab", "move between chat list, messages and compose box",
 		"?", "this sheet (when not typing)",
 		"q / Ctrl+C", "quit (q only when not typing)",
-		"click / wheel", "click chats, attachments, attach bar or panes; wheel scrolls")
+		"click / wheel", "click chats, attachments, attach bar or panes, wheel scrolls")
 	add("Ctrl+Space then…",
 		"a", "send a photo",
 		"r", "record a voice message",
 		"g", "search GIPHY, local .gif or link",
+		"v", "send a video clip",
 		"f", "send a file",
 		"/", "search chats",
 		"c", "copy the selected message",
@@ -690,6 +728,7 @@ func (m Model) helpLines(w int) []string {
 		"n", "load more chats",
 		"t", "switch theme",
 		"i", "change how images are drawn",
+		"p", "switch video player (in-terminal / ffplay)",
 		"?  m", "shortcuts · manual",
 		"R", "reload config.toml",
 		"Tab", "type to search all commands")
@@ -704,12 +743,18 @@ func (m Model) helpLines(w int) []string {
 		"j k PgUp PgDn", "scroll (the top loads older messages)",
 		"g G", "oldest / newest",
 		"[ ]", "select previous / next message",
-		"{ }", "jump to previous / next photo or voice message",
+		"{ }", "jump to previous / next attachment",
 		"y", "copy the selected message",
-		"Enter o", "view photo / play voice message",
+		"Enter o", "view photo or GIF / play voice or video",
 		"p", "play / stop voice message",
-		"O", "open attachment in your default app",
+		"O", "open attachment or pop out video externally",
 		"i", "start typing")
+	add("Photo / GIF viewer & video player",
+		"Space", "pause / resume GIF or video",
+		"m", "mute / unmute video audio",
+		"r", "restart video from the beginning",
+		"p / O", "pop out video to ffplay (or open photo externally)",
+		"Esc q", "close viewer or player")
 	add("Compose box",
 		"Enter", "send",
 		"Alt+Enter", "new line (Shift+Enter in terminals that support it)",
@@ -745,19 +790,21 @@ const manualText = `# Getting started
 Run "messenger-tui login" once to sign in through a browser window, then "messenger-tui" to open the app. Chats are grouped in the sidebar: Recent, your own categories, People and Groups. ◈ marks end-to-end encrypted chats, and unread badges show message counts on chats, collapsed sections, and the title bar. Opening a chat marks it read on your other devices, and reading a chat on your phone clears its badge here automatically.
 
 # Sending
-Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
+Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), v for a video clip, f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture or video poster: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
 
 # GIPHY GIF search
-Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an inline preview. Type to search, move with ↑/↓ or the mouse wheel, press Enter (or click twice) to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
+Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an animated inline preview. Type to search, move with ↑/↓ or the mouse wheel, press Enter (or click twice) to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
 
 # Voice messages
 Ctrl+Space r starts recording with a live level meter. Press Enter (or Space) to stop, then p to listen, Enter to send, r to record again or Esc to throw it away. Clips are sent as AAC audio, the format Messenger's apps use. Real-time voice or video calls aren't supported.
 
-# Photos and attachments
-Photos and stickers are drawn inline. Click any photo, GIF, voice message or file with the mouse to view or play it, or select a message with [ and ] (and jump between attachments with { and }), then press Enter to view a photo full size or play a voice message, and O to open it in your default app. Downloads are cached in ~/.cache/messenger-tui/media.
+# Photos, animated GIFs and videos
+Photos, stickers, animated GIFs and video poster thumbnails are drawn inline. Animated GIFs play smoothly in chat bubbles, the full-size viewer (press Space to pause or resume) and the GIPHY preview pane. Click any photo, GIF, video, voice message or file with the mouse to view or play it, or select a message with [ and ] (and jump between attachments with { and }), then press Enter to open it and O to pop out in an external app.
+
+Videos can play right inside the terminal (default, streaming frames via ffmpeg with synced audio) or pop out in ffplay. Press Ctrl+Space p to switch between in-terminal and ffplay modes and save your choice to config.toml, and press Ctrl+Space v (or click video in the attach bar) to send a video clip. Inside the in-terminal video player, press Space to pause or resume, m to mute or unmute, r to restart, p or O to pop out to ffplay, and Esc or q to close. Downloads and posters are cached in ~/.cache/messenger-tui/media.
 
 # How images are drawn
-At start-up messenger-tui asks the terminal what it supports: the kitty graphics protocol (Konsole, kitty, WezTerm, Ghostty), sixel (foot, VS Code with images enabled) or coloured half-block characters (everywhere, including tmux). Ctrl+Space i cycles through the methods; set MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off to force one. "messenger-tui imgtest photo.jpg" shows a test picture.
+At start-up messenger-tui asks the terminal what it supports: the kitty graphics protocol (Konsole, kitty, WezTerm, Ghostty), sixel (foot, VS Code with images enabled) or coloured half-block characters (everywhere, including tmux). Ctrl+Space i cycles through the methods, or set MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off to force one. "messenger-tui imgtest photo.jpg" shows a test picture.
 
 # Encrypted chats
 Messenger encrypts personal chats. messenger-tui is registered as one of your devices and decrypts messages on this computer. Older encrypted messages live in Messenger's encrypted backup: quit and run "messenger-tui restore-history" once with your 6-digit PIN to see them.
@@ -767,6 +814,7 @@ Messenger encrypts personal chats. messenger-tui is registered as one of your de
   theme = "messenger"      (or "light", "dracula", Ctrl+Space t switches and saves it)
   recent_count = 10        (chats in the Recent section, 0 hides it)
   giphy_api_key = ""       (optional GIPHY key, or set GIPHY_API_KEY env var)
+  video_player = "terminal" (or "ffplay", Ctrl+Space p switches and saves it)
   [[category]] name = "Family" chats = ["Mom", "100001234567890"]
 Ctrl+Space R reloads the file without restarting.
 
@@ -783,7 +831,7 @@ Debug logs: MESSENGER_TUI_DEBUG=1 writes ~/.config/messenger-tui/debug.log.`
 // --- popups ---
 
 func (m Model) overlayOpen() bool {
-	return m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual || m.viewer != ""
+	return m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil
 }
 
 // popup returns a floating box to draw over the screen, if any.
@@ -865,8 +913,11 @@ func (m Model) renderPicker() ([]string, int, int) {
 	var left []string
 	if p.typing {
 		label := "Path"
-		if p.kind == pickGIF {
+		switch p.kind {
+		case pickGIF:
 			label = "Path or GIF link"
+		case pickVideo:
+			label = "Path or video link"
 		}
 		left = append(left, " "+label+": "+p.input+m.st.FocusBorder.Render("▏"))
 		if len(p.complete) > 1 && len(left) < listLimit {
@@ -901,6 +952,8 @@ func (m Model) renderPicker() ([]string, int, int) {
 				icon = m.st.Accent.Render(Icons.Folder) + " "
 			case e.isImg:
 				icon = m.st.OK.Render(Icons.Photo) + " "
+			case e.isVid:
+				icon = m.st.Accent.Render(Icons.Video) + " "
 			}
 			sizeCol := ""
 			if !e.dir {
@@ -940,7 +993,7 @@ func (m Model) renderPicker() ([]string, int, int) {
 		body = append(body, l)
 	}
 	help := " ↑↓ move · Enter choose · ← up · type to filter · Tab path"
-	if p.kind == pickGIF {
+	if p.kind == pickGIF || p.kind == pickVideo {
 		help += "/link"
 	}
 	body = append(body, m.st.Border.Render(" "+strings.Repeat("─", w-4)), m.st.Dim.Render(help+" · Esc cancel"))
@@ -949,10 +1002,41 @@ func (m Model) renderPicker() ([]string, int, int) {
 
 func (m Model) pickerPreview(w, h int) []string {
 	path := m.picker.currentPath()
-	if path == "" || !photoExts[strings.ToLower(filepathExt(path))] {
+	ext := strings.ToLower(filepathExt(path))
+	isPhoto := photoExts[ext]
+	isVid := videoExts[ext]
+	if path == "" || (!isPhoto && !isVid) {
 		return []string{"", m.st.Dim.Render("  no preview")}
 	}
 	e := m.gfx.previews[path]
+	if isVid {
+		if e == nil || (e.img == nil && e.videoInfo == nil && e.err == nil) {
+			return []string{"", m.st.Dim.Render("  " + spinnerFrames[m.spin%len(spinnerFrames)] + " preview…")}
+		}
+		if e.img == nil && e.videoInfo == nil && e.err != nil {
+			return []string{"", m.st.Err.Render("  can't preview")}
+		}
+		var metaParts []string
+		if e.videoInfo != nil {
+			if e.videoInfo.Width > 0 && e.videoInfo.Height > 0 {
+				metaParts = append(metaParts, fmt.Sprintf("%d×%d", e.videoInfo.Width, e.videoInfo.Height))
+			}
+			if e.videoInfo.Duration > 0 {
+				metaParts = append(metaParts, media.FormatDuration(e.videoInfo.Duration))
+			}
+		}
+		metaLine := m.st.Accent.Render(Icons.Video) + " " + m.st.Dim.Render(strings.Join(metaParts, " · "))
+		if e.img != nil {
+			b := e.img.Bounds()
+			if len(metaParts) == 0 {
+				metaLine = m.st.Accent.Render(Icons.Video) + " " + m.st.Dim.Render(fmt.Sprintf("%d×%d", b.Dx(), b.Dy()))
+			}
+			cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(w-1, 1), max(h-2, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
+			out := e.halfBlocks(cols, rows)
+			return append(out, metaLine)
+		}
+		return []string{"", "  " + metaLine}
+	}
 	if e == nil || e.img == nil {
 		if e != nil && e.err != nil {
 			return []string{"", m.st.Err.Render("  can't preview")}

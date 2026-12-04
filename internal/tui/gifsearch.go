@@ -135,6 +135,7 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	ti.Placeholder = "Search GIPHY or paste a giphy.com link…"
 	focusCmd := ti.Focus()
 
+	cleanup := m.closeVideo()
 	m.closeGifSearch()
 	gc := m.giphyClient()
 	gs := &gifSearch{input: ti}
@@ -142,11 +143,11 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	m.errText = ""
 	if !gc.HasAPIKey() {
 		gs.missingKey = true
-		return m, focusCmd
+		return m, tea.Batch(cleanup, focusCmd)
 	}
 	gs.loading = true
 	gs.seq = 1
-	return m, tea.Batch(focusCmd, m.gifTrendingCmd(1, 0, false))
+	return m, tea.Batch(cleanup, focusCmd, m.gifTrendingCmd(1, 0, false))
 }
 
 func (m Model) gifDebounceCmd(seq int, query string) tea.Cmd {

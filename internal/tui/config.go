@@ -17,12 +17,26 @@ type Category struct {
 	Chats []string `toml:"chats"` // chat IDs or exact chat names (case-insensitive)
 }
 
+const (
+	VideoPlayerTerminal = "terminal"
+	VideoPlayerFFplay   = "ffplay"
+)
+
 // Config is ~/.config/messenger-tui/config.toml.
 type Config struct {
 	Theme       string     `toml:"theme"`
 	RecentCount int        `toml:"recent_count"`
 	GiphyAPIKey string     `toml:"giphy_api_key"`
+	VideoPlayer string     `toml:"video_player"`
 	Categories  []Category `toml:"category"`
+}
+
+// EffectiveVideoPlayer returns the active video playback mode ("terminal" or "ffplay").
+func (c Config) EffectiveVideoPlayer() string {
+	if strings.EqualFold(strings.TrimSpace(c.VideoPlayer), VideoPlayerFFplay) {
+		return VideoPlayerFFplay
+	}
+	return VideoPlayerTerminal
 }
 
 // DefaultConfig is used when the file is missing or a key is left out.
@@ -42,6 +56,10 @@ const exampleConfig = `# messenger-tui configuration
 # GIPHY API key for live GIF search (Ctrl+Space g or Ctrl+G).
 # Get a free key at https://developers.giphy.com/ or set GIPHY_API_KEY instead.
 # giphy_api_key = ""
+
+# Video playback mode: "terminal" (in-terminal player, default) or "ffplay" (pop-out window).
+# Ctrl+Space then p switches modes and saves the choice here.
+# video_player = "terminal"
 
 # Custom sidebar categories. Match chats by their numeric ID (see
 # "messenger-tui chats") or by their exact name (not case-sensitive).
@@ -74,6 +92,13 @@ func ParseConfig(data []byte) (Config, error) {
 	}
 	if cfg.RecentCount < 0 {
 		cfg.RecentCount = 0
+	}
+	vp := strings.ToLower(strings.TrimSpace(cfg.VideoPlayer))
+	switch vp {
+	case "", VideoPlayerTerminal, VideoPlayerFFplay:
+		cfg.VideoPlayer = vp
+	default:
+		return DefaultConfig(), fmt.Errorf("invalid video_player %q (want %q or %q)", cfg.VideoPlayer, VideoPlayerTerminal, VideoPlayerFFplay)
 	}
 	for i := range cfg.Categories {
 		cat := &cfg.Categories[i]

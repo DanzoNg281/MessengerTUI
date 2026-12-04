@@ -107,6 +107,8 @@ type Model struct {
 	selAtt       string // key of the selected attachment
 	viewer       string // key of the photo shown full size
 	viewerPaused bool   // true when an animated GIF in the viewer is paused
+	video        *videoPlayer
+	videoHooks   *videoHooks
 	player       *playback
 	pal        *palette
 	picker     *picker
@@ -230,6 +232,7 @@ func Run(ctx context.Context, paths session.Paths, opts meta.Options) error {
 		if fm.gif != nil {
 			fm.gif.cancelAnim()
 		}
+		fm.closeVideo()
 		if fm.player != nil {
 			media.Stop(fm.player.cmd)
 		}
@@ -388,6 +391,20 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.syncGraphics(msg.seq)
 	case animTickMsg:
 		return m.handleAnimTick(msg)
+	case videoProbedMsg:
+		return m.handleVideoProbed(msg)
+	case videoStartedMsg:
+		return m.handleVideoStarted(msg)
+	case videoAudioStartedMsg:
+		return m.handleVideoAudioStarted(msg)
+	case videoFrameMsg:
+		return m.handleVideoFrame(msg)
+	case videoTickMsg:
+		return m.handleVideoTick(msg)
+	case videoExtStartedMsg:
+		return m.handleVideoExtStarted(msg)
+	case videoExtDoneMsg:
+		return m.handleVideoExtDone()
 	case playStartedMsg:
 		if msg.err != nil {
 			m.errText = "Can't play: " + msg.err.Error()
@@ -442,6 +459,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
+		if m.video != nil {
+			return m, m.handleVideoResize()
+		}
 		m.gfx.dirty = true // pictures must be placed again
 		return m, nil
 
@@ -560,7 +580,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleClick(msg)
 
 	case tea.PasteMsg:
-		if m.fatal != "" || m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" {
+		if m.fatal != "" || m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
 			return m, nil
 		}
 		if m.pal != nil {
@@ -803,6 +823,10 @@ func (m *Model) loadOlder() tea.Cmd {
 }
 
 func (m *Model) activate(ch meta.Chat) tea.Cmd {
+	var cmds []tea.Cmd
+	if cleanup := m.closeVideo(); cleanup != nil {
+		cmds = append(cmds, cleanup)
+	}
 	if m.openID != ch.ID {
 		m.selMsg = ""
 		m.selAtt = ""
@@ -815,7 +839,6 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 	m.notice = ""
 	st := m.state(ch.ID)
 	m.rebuildRows()
-	var cmds []tea.Cmd
 	if !st.loaded && m.plain == connUp {
 		cmds = append(cmds, m.loadLatest(ch))
 	}
@@ -976,6 +999,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.showHelp, m.showManual, m.docTop = false, true, 0
 		}
 		return m, nil
+	}
+
+	// In-terminal video player.
+	if m.video != nil {
+		return m.handleVideoKey(k)
 	}
 
 	// Full-size photo/GIF viewer.
@@ -1247,7 +1275,7 @@ func (m Model) maxDocTop() int {
 
 // handleWheel scrolls whichever pane or overlay is active.
 func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	if m.fatal != "" || m.vrec != nil || m.viewer != "" {
+	if m.fatal != "" || m.vrec != nil || m.viewer != "" || m.video != nil {
 		return m, nil
 	}
 	const step = 3
@@ -1406,6 +1434,8 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 						return m, m.startVoice()
 					case "gif":
 						return m.openGifSearch()
+					case "video":
+						return m.openPicker(pickVideo)
 					case "file":
 						return m.openPicker(pickFile)
 					}

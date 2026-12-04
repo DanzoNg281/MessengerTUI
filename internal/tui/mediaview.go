@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -49,6 +50,7 @@ type mediaEntry struct {
 	frames    []termimg.Frame
 	frameIdx  int
 	nextFrame time.Time
+	videoInfo *media.VideoInfo
 	err       error
 	kitty     uint32   // image id once assigned (static images)
 	kittyIDs  []uint32 // per-frame kitty image IDs (animated GIFs)
@@ -209,12 +211,13 @@ type placement struct {
 // --- messages ---
 
 type mediaReadyMsg struct {
-	key    string
-	path   string
-	img    image.Image
-	frames []termimg.Frame
-	err    error
-	then   string // "play", "open", "view" or ""
+	key       string
+	path      string
+	img       image.Image
+	frames    []termimg.Frame
+	videoInfo *media.VideoInfo
+	err       error
+	then      string // "play", "open", "view", "video", "video-external" or ""
 }
 type sixelReadyMsg struct {
 	key   string
@@ -251,14 +254,39 @@ func isVisual(md meta.Media) bool {
 	return md.MimeType == "" || strings.HasPrefix(md.MimeType, "image/")
 }
 
-// mediaCmd downloads an attachment and, for images, decodes it.
+func isVideo(md meta.Media) bool {
+	return md.Kind == meta.MediaVideo
+}
+
+// mediaCmd downloads an attachment and, for images or videos, decodes an image
+// or extracts a poster thumbnail.
 func (m Model) mediaCmd(md meta.Media, then string) tea.Cmd {
-	c, ctx := m.client, m.ctx
+	c, ctx, hooks := m.client, m.ctx, m.getVideoHooks()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func() tea.Msg {
 		path, err := c.MediaPath(ctx, md)
 		res := mediaReadyMsg{key: mediaKey(md), path: path, err: err, then: then}
-		if err == nil && isVisual(md) {
+		if err != nil {
+			return res
+		}
+		switch {
+		case isVisual(md):
 			res.img, res.frames, res.err = decodeImage(path)
+		case isVideo(md):
+			// Best-effort poster extraction and video probing. A missing ffmpeg
+			// binary must never block playback or external opening.
+			if dir, derr := media.CacheDir(); derr == nil {
+				if posterPath, perr := hooks.extractPoster(ctx, path, dir, res.key); perr == nil {
+					if img, _, ierr := decodeImage(posterPath); ierr == nil {
+						res.img = img
+					}
+				}
+			}
+			if info, perr := hooks.probe(ctx, path); perr == nil {
+				res.videoInfo = &info
+			}
 		}
 		return res
 	}
@@ -316,7 +344,7 @@ func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
 	case mediaReady:
 		if then != "" {
 			return func() tea.Msg {
-				return mediaReadyMsg{key: key, path: e.path, img: e.img, frames: e.frames, then: then}
+				return mediaReadyMsg{key: key, path: e.path, img: e.img, frames: e.frames, videoInfo: e.videoInfo, then: then}
 			}
 		}
 		return nil
@@ -352,6 +380,9 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	if msg.img != nil {
 		e.img = msg.img
 	}
+	if msg.videoInfo != nil {
+		e.videoInfo = msg.videoInfo
+	}
 	if len(msg.frames) > 1 && len(e.frames) == 0 {
 		e.frames = msg.frames
 		e.frameIdx = 0
@@ -375,8 +406,13 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 			m.viewer = msg.key
 			m.viewerPaused = false
 		} else {
-			m.errText = "This attachment can't be shown as an image; press O to open it"
+			m.errText = "This attachment can't be shown as an image. Press O to open it"
 		}
+	case "video":
+		m.notice = ""
+		return m.openVideoPlayer(msg.key, msg.path)
+	case "video-external":
+		return m, m.launchVideoExternal(msg.path, m.videoTitleForKey(msg.key, msg.path))
 	}
 	return m, nil
 }
@@ -394,12 +430,14 @@ func (m Model) mediaLines(md meta.Media, width int) []string {
 	switch {
 	case isVisual(md):
 		return m.imageLines(md, e, width, prefix)
+	case isVideo(md):
+		return m.videoLines(md, e, width, prefix)
 	case md.Kind == meta.MediaVoice:
 		return []string{prefix + m.voiceLine(md, max(width-2, 10))}
 	default:
 		label := strings.Trim(md.Kind.Label(), "[]")
 		icon := m.st.Dim.Render(Icons.File)
-		if md.Kind == meta.MediaVideo || md.Kind == meta.MediaGIF {
+		if md.Kind == meta.MediaGIF {
 			icon = m.st.Accent.Render(Icons.Video)
 		}
 		if md.FileName != "" && md.Kind == meta.MediaFile {
@@ -410,6 +448,66 @@ func (m Model) mediaLines(md meta.Media, width int) []string {
 		}
 		return []string{prefix + icon + " " + m.st.Placeholder.Render(label) + m.st.Dim.Render("  (select, O opens it)")}
 	}
+}
+
+func (m Model) videoDuration(md meta.Media, e *mediaEntry) time.Duration {
+	if md.Duration > 0 {
+		return md.Duration
+	}
+	if e != nil && e.videoInfo != nil {
+		return e.videoInfo.Duration
+	}
+	return 0
+}
+
+func (m Model) videoLines(md meta.Media, e *mediaEntry, width int, prefix string) []string {
+	dur := m.videoDuration(md, e)
+	label := "video"
+	if dur > 0 {
+		label += " " + media.FormatDuration(dur)
+	}
+	maxText := max(width-2, 8)
+	fallbackLine := func() []string {
+		hint := "  (Enter plays · O pop-out)"
+		if m.cfg.EffectiveVideoPlayer() == VideoPlayerFFplay {
+			hint = "  (Enter plays in ffplay)"
+		}
+		text := m.st.Accent.Render(Icons.Video) + " " + m.st.Placeholder.Render(label) + m.st.Dim.Render(hint)
+		return []string{prefix + ansi.Truncate(text, maxText, "…")}
+	}
+	switch {
+	case e == nil || e.state == mediaIdle || e.state == mediaLoading:
+		if m.gfx.caps.Mode == termimg.ModeOff || !md.Downloadable() {
+			return fallbackLine()
+		}
+		text := m.st.Accent.Render(Icons.Video) + " " + m.st.Placeholder.Render(label+" loading…")
+		return []string{prefix + ansi.Truncate(text, maxText, "…")}
+	case e.state == mediaFailed:
+		text := m.st.Err.Render("[video] couldn't load: ") + m.st.Dim.Render(ansi.Truncate(e.err.Error(), max(width-28, 10), "…"))
+		return []string{prefix + ansi.Truncate(text, maxText, "…")}
+	case e.img == nil || m.gfx.caps.Mode == termimg.ModeOff:
+		return fallbackLine()
+	}
+
+	cols, rows := m.imageSize(md, e, width)
+	lines := make([]string, rows+1)
+	if m.gfx.caps.Mode == termimg.ModeBlocks {
+		bl := e.halfBlocks(cols, rows)
+		for i := 0; i < rows; i++ {
+			lines[i] = prefix + bl[i]
+		}
+	} else {
+		// kitty/sixel: blank cells over rows lines. syncGraphics draws the poster over them.
+		for i := 0; i < rows; i++ {
+			lines[i] = prefix + strings.Repeat(" ", cols)
+		}
+	}
+	caption := m.st.Accent.Render(Icons.Video) + " " + m.st.Title.Render(label)
+	if m.cfg.EffectiveVideoPlayer() == VideoPlayerFFplay {
+		caption += m.st.Dim.Render(" · ffplay")
+	}
+	lines[rows] = "  " + ansi.Truncate(caption, maxText, "…")
+	return lines
 }
 
 func (m Model) imageSize(md meta.Media, e *mediaEntry, width int) (cols, rows int) {
@@ -486,7 +584,7 @@ type visibleSpan struct {
 // visibleMedia lists attachments currently on screen in the open chat.
 func (m Model) visibleMedia() []visibleSpan {
 	ch, ok := m.openChat()
-	if !ok || m.showHelp || m.showManual || m.fatal != "" || m.viewer != "" || m.width == 0 {
+	if !ok || m.showHelp || m.showManual || m.fatal != "" || m.viewer != "" || m.video != nil || m.width == 0 {
 		return nil
 	}
 	st := m.states[ch.ID]
@@ -519,7 +617,7 @@ func (m Model) visibleMedia() []visibleSpan {
 // activeAnimatedEntries returns the deduplicated set of multi-frame GIF entries
 // currently visible on screen (in chat, full-size viewer, GIPHY search, or file picker).
 func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
-	if m.width < 60 || m.height < 16 || m.fatal != "" || m.showHelp || m.showManual || m.pal != nil || m.vrec != nil {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.showHelp || m.showManual || m.pal != nil || m.vrec != nil || m.video != nil {
 		return nil
 	}
 	if m.gif != nil {
@@ -647,7 +745,7 @@ func (m Model) afterUpdate() tea.Cmd {
 	var cmds []tea.Cmd
 	vis := m.visibleMedia()
 	for _, v := range vis {
-		if isVisual(v.md) {
+		if isVisual(v.md) || isVideo(v.md) {
 			if c := m.requestMedia(v.md, ""); c != nil {
 				cmds = append(cmds, c)
 			}
@@ -699,7 +797,7 @@ func (m Model) afterUpdate() tea.Cmd {
 }
 
 func (m Model) placements(vis []visibleSpan) []placement {
-	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual || m.fatal != "" {
+	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.video != nil || m.showHelp || m.showManual || m.fatal != "" {
 		return nil
 	}
 	if m.viewer != "" {
@@ -719,7 +817,7 @@ func (m Model) placements(vis []visibleSpan) []placement {
 	}
 	var out []placement
 	for _, v := range vis {
-		if !v.complete || !isVisual(v.md) {
+		if !v.complete || (!isVisual(v.md) && !isVideo(v.md)) {
 			continue
 		}
 		key := mediaKey(v.md)
@@ -860,7 +958,7 @@ func (m Model) sixelFrameSync(places []placement) tea.Cmd {
 
 // syncGraphics emits the escape sequences that redraw kitty/sixel pictures.
 func (m Model) syncGraphics(seq int) tea.Cmd {
-	if seq != m.gfx.seq {
+	if seq != m.gfx.seq || m.video != nil {
 		return nil
 	}
 	places := m.placements(m.visibleMedia())
@@ -1114,6 +1212,16 @@ func (m *Model) openSelected(external bool) tea.Cmd {
 	}
 	m.selAtt = mediaKey(md)
 	switch {
+	case isVideo(md):
+		if m.player != nil {
+			media.Stop(m.player.cmd)
+			m.player = nil
+		}
+		m.notice = "Loading video…"
+		if external || m.cfg.EffectiveVideoPlayer() == VideoPlayerFFplay {
+			return m.requestMedia(md, "video-external")
+		}
+		return m.requestMedia(md, "video")
 	case external:
 		m.notice = "Opening…"
 		return m.requestMedia(md, "open")
@@ -1131,6 +1239,7 @@ func (m Model) quit() tea.Cmd {
 	if m.gif != nil {
 		m.gif.cancelAnim()
 	}
+	m.closeVideo()
 	if m.player != nil {
 		media.Stop(m.player.cmd)
 	}
