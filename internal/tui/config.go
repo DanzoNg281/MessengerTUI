@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -137,4 +140,103 @@ func LoadConfig(path string) (cfg Config, created bool, err error) {
 		return cfg, false, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, false, nil
+}
+
+var (
+	activeGiphyKeyLine    = regexp.MustCompile(`(?m)^[ \t]*giphy_api_key[ \t]*=.*$`)
+	commentedGiphyKeyLine = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*giphy_api_key[ \t]*=.*$`)
+	tomlTableHeaderLine   = regexp.MustCompile(`(?m)^[ \t]*\[`)
+)
+
+// WriteGiphyAPIKey writes or updates giphy_api_key in config.toml atomically
+// with 0600 permissions (creating the parent directory with 0700 and seeding
+// from exampleConfig when the file does not exist yet). Existing settings and
+// categories are preserved, and the result is validated with ParseConfig
+// before touching disk.
+func WriteGiphyAPIKey(path, key string) error {
+	key = strings.TrimSpace(key)
+	for _, r := range key {
+		if unicode.IsControl(r) {
+			return errors.New("invalid GIPHY API key: contains control characters")
+		}
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		data = []byte(exampleConfig)
+	} else if err != nil {
+		return err
+	}
+
+	line := "giphy_api_key = " + strconv.Quote(key)
+	s := string(data)
+	preambleEnd := len(s)
+	if loc := tomlTableHeaderLine.FindStringIndex(s); loc != nil {
+		preambleEnd = loc[0]
+	}
+
+	if loc := activeGiphyKeyLine.FindStringIndex(s[:preambleEnd]); loc != nil {
+		s = s[:loc[0]] + line + s[loc[1]:]
+	} else if loc := commentedGiphyKeyLine.FindStringIndex(s[:preambleEnd]); loc != nil {
+		s = s[:loc[0]] + line + s[loc[1]:]
+	} else if strings.HasSuffix(s[:preambleEnd], "\n") || preambleEnd == 0 {
+		if preambleEnd == 0 {
+			s = line + "\n\n" + s
+		} else {
+			s = line + "\n" + s
+		}
+	} else {
+		s = line + "\n" + s
+	}
+	if !strings.HasSuffix(s, "\n") {
+		s += "\n"
+	}
+
+	parsed, err := ParseConfig([]byte(s))
+	if err != nil {
+		msg := err.Error()
+		if key != "" {
+			msg = strings.ReplaceAll(msg, strconv.Quote(key), `"[REDACTED]"`)
+			msg = strings.ReplaceAll(msg, key, "[REDACTED]")
+		}
+		return fmt.Errorf("validating updated config: %s", msg)
+	}
+	if parsed.GiphyAPIKey != key {
+		return errors.New("validating updated config: giphy_api_key round-trip mismatch")
+	}
+
+	dir := filepath.Dir(path)
+	_, dirStatErr := os.Stat(dir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if errors.Is(dirStatErr, os.ErrNotExist) {
+		_ = os.Chmod(dir, 0o700)
+	}
+
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.WriteString(s); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }

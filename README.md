@@ -1,137 +1,178 @@
 # messenger-tui
 
-A terminal client for your personal Facebook Messenger chats, written in Go.
+A fast, full-screen terminal client for personal Facebook Messenger chats, written in Go.
 
-**Status:** step 5. Full-screen Messenger-style chat app: live messages, inline photos, voice messages, GIFs and files, command palette, themes. Works in plain and end-to-end encrypted chats.
+`messenger-tui` brings 1:1 and group Messenger conversations into your terminal with live plain and end-to-end encrypted (E2EE) messaging, inline photos, animated GIFs, video playback, and voice notes. Every user signs in with their own account on their own machine, and no credentials, device keys, or PINs are ever hardcoded or shared.
 
-> **Warning:** Meta has no official API for personal Messenger chats. This app
-> uses the unofficial, reverse-engineered protocol from
-> [mautrix-meta](https://github.com/mautrix/meta) (`messagix`). That can break
-> Meta's terms of service, Meta may flag, checkpoint or lock your account, and
-> it can stop working whenever Meta changes things. Use it at your own risk.
+> [!WARNING]
+> **Unofficial client.** Meta does not offer a public API for personal Messenger accounts. `messenger-tui` uses the unofficial, reverse-engineered Messenger protocol from [mautrix-meta](https://github.com/mautrix/meta) (`messagix`). Using an unofficial client can violate Meta's terms of service, Meta may checkpoint or lock your account, and protocol changes on Meta's side can break it at any time. Use it at your own risk.
 
-## Build
+## Features
 
-Needs Go 1.26+ and a C compiler (the encryption key store uses SQLite through cgo).
+- **Plain and end-to-end encrypted chats:** Live incoming and outgoing messages, read/seen receipts, typing indicators, unread badges, and older history paging across both standard and E2EE conversations.
+- **Organized sidebar:** Groups chats into `Recent`, your custom categories from `config.toml`, `People`, and `Groups`, with instant accent-insensitive filtering (`tuan` matches `Tuấn`).
+- **Inline photos and full-size viewer:** Automatically detects Kitty graphics (Konsole, kitty, WezTerm, Ghostty), Sixel (foot, Windows Terminal), or Unicode half-blocks (everywhere else, including `tmux`).
+- **Animated GIFs and live GIPHY search:** Plays multi-frame GIFs inline, in the full-size viewer (`Space` to pause or resume), and inside the live GIPHY search and file picker popups (`Ctrl+G` or `Ctrl+Space g`) with high-resolution Kitty/Sixel previews. Pasting any `giphy.com` or `gph.is` link also works without an API key via oEmbed.
+- **Inline video posters and dual-mode playback:** Renders video poster thumbnails inline, sends video clips (`Ctrl+Space v`), and plays videos either right inside the terminal via streaming RGB24 frames or in an external `ffplay` window (`Ctrl+Space p`).
+- **Voice messages and files:** Listen to voice clips inline or record your own with a live level meter (`Ctrl+R` or `Ctrl+Space r`), encoded as AAC (`audio/mp4`), plus send and open general file attachments.
+- **Keyboard and mouse friendly:** Navigate entirely from the keyboard with a `Ctrl+Space` command palette, or click chats, section headers, attachments, panes, and attach-bar buttons with mouse-wheel scrolling.
+- **Themes:** Built-in `messenger` (dark), `light`, and `dracula` color schemes (`Ctrl+Space t`), plus `NO_COLOR` support.
+
+## Quick Install
+
+### Prerequisites
+
+- **Required to build:** Go **1.26+** and a C compiler (`gcc` or `cc`, needed by `go-sqlite3` for the local E2EE key store).
+- **Required for first-time sign-in:** Google Chrome, Chromium, or Brave on the machine where you sign in (or set `MESSENGER_TUI_BROWSER` to the browser binary path).
+- **Optional media tools:** `ffmpeg` and `ffplay` (for video thumbnails, video playback, and voice recording), plus `pw-play`/`pw-record` (PipeWire) or `paplay`/`parecord` (PulseAudio) for voice notes.
+
+### Install with `install.sh`
+
+Clone the repository and run the installer script:
 
 ```sh
-go build -o messenger-tui ./cmd/messenger-tui
+git clone <repo-url> messenger-tui
+cd messenger-tui
+./install.sh
 ```
 
-## Use
+`install.sh` checks your Go version, C compiler, browser, and optional audio/video tools, compiles a clean binary into `~/.local/bin/messenger-tui`, reminds you how to add `~/.local/bin` to your `PATH` if needed, and offers to launch `messenger-tui setup` right away.
 
-Run `messenger-tui` with no arguments for the full-screen app (after `login`).
-It looks like Messenger: chats with avatars, previews and unread badges on the
-left, chat bubbles on the right (yours in blue on the right), inline photos and
-voice messages, and a compose box with a ＋ attach bar.
+Useful installer flags:
 
-**Ctrl+Space** opens the command palette. Press a single key after it:
+```sh
+./install.sh --prefix ~/.local    # custom install prefix (binary goes in <prefix>/bin)
+./install.sh --no-setup           # build and install only, without running interactive setup
+./install.sh --uninstall          # remove the binary and ask before deleting local data
+./install.sh --help               # show all installer options
+```
 
-| Ctrl+Space then | Action |
+You can also build a standalone binary directly in the project folder:
+
+```sh
+CGO_ENABLED=1 go build -trimpath -o messenger-tui ./cmd/messenger-tui
+```
+
+### Sharing a Clean Copy with a Friend
+
+If you want to send the source code to a friend as an archive instead of a git clone, generate it with `git archive` from `HEAD`:
+
+```sh
+git archive --format=tar.gz --prefix=messenger-tui/ -o messenger-tui.tar.gz HEAD
+```
+
+`git archive` packages only committed source files and never includes untracked files, build artifacts, or anything from `~/.config/messenger-tui` or `~/.cache/messenger-tui`. Your friend can unpack it and run `./install.sh`:
+
+```sh
+tar -xzf messenger-tui.tar.gz
+cd messenger-tui
+./install.sh
+```
+
+## First-Run Onboarding, E2EE Keys, and Your 6-Digit PIN
+
+Running `messenger-tui` for the first time in a terminal (or running `messenger-tui setup` directly) walks through three quick per-user steps:
+
+1. **Browser sign-in:** Opens a dedicated Chrome/Chromium window at `facebook.com/login` so you sign in to your own account directly (2FA works normally). Once signed in, the window closes automatically and saves your session cookies to `~/.config/messenger-tui/session.json` with owner-only `0600` permissions.
+2. **End-to-end encrypted device registration and 6-digit PIN unlock:** Connects to Messenger's encrypted transport, registers `messenger-tui` as a device on your account (your phone may show a standard new-device notice), and stores your device encryption keys locally in `e2ee.db` (`0600`). If your account has an encrypted history backup, setup asks once for your **6-digit Messenger PIN** using hidden terminal input so older encrypted messages can be decrypted on this computer.
+   - **Your PIN is never saved.** The 6-digit PIN is used once to enroll your local device with Messenger's encrypted backup, zeroed from memory immediately after use, and **never** written to disk or logs.
+   - **Skipping is safe.** Press `Enter` to skip the PIN prompt during setup and unlock older encrypted history anytime later with `messenger-tui restore-history`. Live encrypted messages work either way.
+   - **Type carefully.** Messenger only allows a few wrong PIN attempts before temporarily locking the history backup. Syntax typos (anything other than 6 digits) are caught locally before anything is sent to Meta.
+3. **Optional GIPHY API key:** Offers to save a free API key from [developers.giphy.com](https://developers.giphy.com/) into `config.toml` (`0600`) for live GIF search and trending results. Press `Enter` to skip if you don't have one yet. Even without a key, pasting `giphy.com` or `gph.is` links and sending local `.gif` files work out of the box.
+
+## Keyboard and Mouse Controls
+
+Press **Ctrl+Space** anywhere in the app to open the command palette, then press a shortcut key (or `Tab` to fuzzy-search commands):
+
+| `Ctrl+Space` then | Action |
 | --- | --- |
-| a / g / f | send a photo / GIF / file (file browser with preview) |
-| r | record a voice message (live level meter, listen before sending) |
-| / | search chats |
-| c | copy the selected message |
-| o | view / play the selected attachment |
-| n | load more chats |
-| t | switch theme (messenger, light, dracula; saved to config) |
-| i | change how images are drawn |
-| ? / m | keyboard shortcuts / built-in manual |
-| R | reload config.toml |
-| Tab | search all commands by name |
+| `a` | Send a photo (file browser with preview) |
+| `r` | Record a voice message (live level meter, listen before sending) |
+| `g` | Send a GIF (live GIPHY search, local `.gif`, or link) |
+| `v` | Send a video clip (file browser with poster preview) |
+| `f` | Send any file |
+| `/` | Search and filter chats by name |
+| `c` | Copy the selected message to the clipboard |
+| `o` | View or play the selected attachment |
+| `n` | Load older conversations in the chat list |
+| `t` | Switch theme (`messenger`, `light`, `dracula`) and save to `config.toml` |
+| `i` | Cycle image rendering mode (`kitty`, `sixel`, `blocks`, `off`) |
+| `p` | Switch video player mode (`terminal` or `ffplay` pop-out) and save to `config.toml` |
+| `?` / `m` | Open the keyboard shortcuts sheet or built-in manual |
+| `R` | Reload `config.toml` |
+| `q` | Quit |
 
-Other keys:
+Direct navigation and media keys:
 
-| Key | Action |
-| --- | --- |
-| Tab / Shift+Tab | switch between chat list, messages, compose box |
-| j/k or ↑/↓, PgUp/PgDn | move / scroll (scrolling to the top loads older messages) |
-| Enter | open chat and start typing; in the compose box: send |
-| Alt+Enter (or Shift+Enter) | new line in the compose box |
-| [ / ] (messages) | select previous / next message |
-| { / } (messages) | jump to previous / next photo or voice message |
-| y (messages) | copy the selected message |
-| Enter or o / p / O | view photo or play voice / play-stop / open in default app |
-| / | filter chats by name (accents optional, "tuan" finds "Tuấn") |
-| ? | shortcuts sheet |
-| q / Ctrl+C | quit (q only when not typing) |
+| Key | Where | Action |
+| --- | --- | --- |
+| `Tab` / `Shift+Tab` | Anywhere | Cycle focus between chat list, messages, and compose box |
+| `j` / `k` or `↑` / `↓`, `PgUp` / `PgDn` | Chat list / Messages | Move selection or scroll (scrolling to the top loads older messages) |
+| `h` / `l` | Chat list | Collapse or expand a sidebar category |
+| `Enter` / `Space` | Chat list | Open chat and focus compose (`Enter`) or open chat (`Space`) |
+| `Enter` / `Alt+Enter` | Compose | Send message (`Enter`) or insert a new line (`Alt+Enter` / `Shift+Enter`) |
+| `Ctrl+F` / `Ctrl+G` / `Ctrl+R` | Compose | Quick shortcuts for photo picker, GIPHY search, and voice recorder |
+| `[` / `]` | Messages | Select previous or next message |
+| `{` / `}` | Messages | Jump between photo, GIF, video, voice, and file attachments |
+| `Enter` or `o` / `O` | Messages | View or play attachment inline / open externally (`ffplay` or system viewer) |
+| `p` | Messages | Play or stop the selected voice message |
+| `y` | Messages | Copy the selected message text |
+| `Space` / `m` / `r` / `p` or `O` / `Esc` | Viewer / Video player | Pause or resume, mute or unmute video, restart video, pop out to `ffplay`, close |
 
-Custom sidebar categories go in `~/.config/messenger-tui/config.toml`
-(a commented example is created on first run):
+Mouse support is enabled by default (hold `Shift` while dragging to select raw terminal text):
+- Click chats to open them, or click section headers to collapse and expand categories.
+- Click photos, GIFs, videos, voice notes, and files in a chat to view or play them.
+- Click actions on the `+ ^Space` attach bar above the compose box, click panes to focus them, and use the mouse wheel to scroll panes and popups.
+
+## Configuration and Local Files
+
+User configuration and account data live inside `~/.config/messenger-tui/` (directory `0700`, Linux) or `~/Library/Application Support/messenger-tui/` (macOS). A commented `config.toml` (`0600`) is created automatically on first run:
 
 ```toml
-theme = "messenger"        # or "light", "dracula"
-recent_count = 10
+theme = "messenger"          # "messenger", "light", or "dracula"
+recent_count = 10            # chats shown in Recent (0 hides the section)
+giphy_api_key = ""           # optional free key from https://developers.giphy.com
+video_player = "terminal"    # "terminal" (inline RGB24) or "ffplay" (pop-out window)
 
 [[category]]
 name = "Family"
-chats = ["Mom", "100001234567890"]   # chat names or IDs from `messenger-tui chats`
+chats = ["Mom", "Dad", "100001234567890"]   # exact chat names or numeric IDs from `messenger-tui chats`
+
+[[category]]
+name = "Work"
+chats = ["Project team"]
 ```
 
-### Photos and voice messages
+Other local files on disk (never shared across machines):
+- `session.json` (`0600`): Your Facebook session cookies. Treat this file like a password.
+- `e2ee.db` (`0600`): Local SQLite key store for end-to-end encrypted chats on this device.
+- `state.json` (`0600`): Device ID and encrypted history backup enrollment state (never contains your PIN).
+- `browser-profile/` (`0700`): Dedicated browser profile used during sign-in.
+- `~/.cache/messenger-tui/media` (`0700`): Downloaded attachment cache, cleared automatically on `messenger-tui logout`.
 
-Photos and stickers are drawn inline. messenger-tui asks the terminal what
-it supports at startup: the kitty graphics protocol (kitty, Konsole, WezTerm,
-Ghostty), sixel (foot, VS Code with images enabled, Windows Terminal), or
-colored half-block characters everywhere else (including inside tmux).
-Check it with `messenger-tui imgtest some-photo.jpg`, and force a method with
-`MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off` if detection picks wrong.
+Environment variables:
+- `MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off` forces a specific terminal graphics protocol.
+- `MESSENGER_TUI_BROWSER=/path/to/chrome` overrides automatic browser detection during sign-in.
+- `GIPHY_API_KEY=...` overrides `giphy_api_key` in `config.toml`.
+- `MESSENGER_TUI_DEBUG=1` writes detailed library logs (`debug.log` in the TUI, `stderr` in CLI subcommands).
+- `NO_COLOR=1` switches the interface to monochrome styling.
 
-Voice messages play through mpv, ffplay, or pw-play/paplay (converted with
-ffmpeg). Recording uses pw-record, parecord or arecord, and clips are sent as
-AAC (`audio/mp4`), the format Messenger's apps use. ffmpeg is required for
-recording.
-
-Downloaded attachments are cached in `~/.cache/messenger-tui/media` (0700)
-and only fetched when they scroll into view. `logout` clears the cache.
-
-The same features are available as commands, handy for scripts and testing:
+## CLI Subcommands
 
 ```sh
-./messenger-tui login                    # Chrome window opens, sign in to Facebook (2FA works)
-./messenger-tui whoami                   # your name and how many chats loaded
-./messenger-tui chats                    # recent chats; 🔒 = end-to-end encrypted, 👥 = group
-./messenger-tui chats --more 3           # also load 3 pages of older chats
-./messenger-tui history "Book club"      # recent messages; prints a command for older pages
-./messenger-tui watch                    # stream incoming messages (plain + encrypted), Ctrl-C to stop
-./messenger-tui send "Alex" hello        # send a text message
-./messenger-tui restore-history          # unlock older encrypted messages with your backup PIN
-./messenger-tui logout                   # delete session, keys and browser profile
+messenger-tui                            # launch full-screen app (runs setup on first run)
+messenger-tui setup [--relogin]          # guided login, E2EE PIN unlock, and optional GIPHY key
+messenger-tui login                      # sign in via browser window (with optional PIN unlock)
+messenger-tui whoami                     # print signed-in account name and loaded chat count
+messenger-tui chats [--more N]           # list chats (with optional extra pages)
+messenger-tui history <chat> [--limit N] [--before CURSOR]
+messenger-tui watch                      # stream live plain and encrypted messages until Ctrl-C
+messenger-tui send <chat> <text...>      # send a text message
+messenger-tui restore-history            # unlock older encrypted history with your 6-digit PIN
+messenger-tui imgtest <image>            # test how your terminal renders inline images
+messenger-tui logout                     # delete local session, E2EE keys, browser profile, and cache
 ```
 
-A `<chat>` is the numeric ID from `chats` or any unique part of the chat's name.
+## License
 
-### End-to-end encrypted chats
-
-Messenger encrypts personal chats by default. The first `watch` or `send` to an
-encrypted chat registers messenger-tui as a new device on your account (your
-phone may show a "new device" notice). Its encryption keys live only on this
-computer in `e2ee.db`. New encrypted messages arrive live and are decrypted
-locally, and messages you send are encrypted locally.
-
-Older encrypted messages are stored in Messenger's encrypted backup. Run
-`restore-history` once and enter your 6-digit Messenger PIN to unlock them.
-The PIN is used once and never saved or logged. Messenger only allows a few
-wrong attempts, so type it carefully.
-
-### Files
-
-All under your user config dir (e.g. `~/.config/messenger-tui/`, folder 0700):
-
-- `session.json`: Facebook session cookies (0600). Treat it like a password.
-- `e2ee.db`: encryption keys for this device (0600)
-- `state.json`: device ID and the encrypted-history enrollment keys (0600)
-- `browser-profile/`: the dedicated Chrome profile used for sign-in
-
-`logout` deletes all of them. messenger-tui may still be listed as a device in
-Messenger's settings, and you can remove it there.
-
-`NO_COLOR=1` turns colors off. Set `MESSENGER_TUI_DEBUG=1` to see library logs (on stderr for commands, in `debug.log` for the full-screen app).
-
-## Roadmap
-
-1. Browser sign-in with saved session
-2. Chats, history, live messages and sending, including end-to-end encrypted chats
-3. Bubble Tea TUI: categorized chat sidebar, message pane, compose box ← you are here
-4. Polish: unread markers, notifications, config, single-binary install
+`messenger-tui` is free software licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**, matching the license of `mautrix-meta`. See [LICENSE](LICENSE) for the full license text.

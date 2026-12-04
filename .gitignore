@@ -1,4 +1,16 @@
 /messenger-tui
 /messenger-tui.exe
+/messenger-tui*.tar.gz
 /dist/
 *.tmp
+
+# Local credentials, encryption keys, config, and logs (never track)
+session.json
+state.json
+e2ee.db
+e2ee.db-*
+config.toml
+debug.log
+browser-profile/
+.env*
+

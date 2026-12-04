@@ -29,9 +29,10 @@ const usage = `messenger-tui: Facebook Messenger in your terminal (unofficial)
 
 Usage:
   messenger-tui                            open the full-screen chat app
+  messenger-tui setup [--relogin]          guided sign-in, encrypted history unlock and optional GIPHY key
   messenger-tui login                      sign in to Facebook in a browser window (2FA supported)
   messenger-tui whoami                     show the signed-in user and how many chats loaded
-  messenger-tui chats [--more N]           list chats; --more loads N extra pages of older chats
+  messenger-tui chats [--more N]           list chats (--more loads N extra pages of older chats)
   messenger-tui history <chat> [--limit N] [--before CURSOR]
                                            show recent messages, then older pages with --before
   messenger-tui watch                      stream incoming messages until Ctrl-C
@@ -46,6 +47,7 @@ Environment:
   MESSENGER_TUI_BROWSER  path to Chrome/Chromium if it isn't found automatically
   MESSENGER_TUI_IMAGES   force image drawing: kitty, sixel, blocks or off
   MESSENGER_TUI_DEBUG    set to 1 to print library logs (to debug.log in the TUI)
+  GIPHY_API_KEY          optional free GIPHY key for live GIF search (overrides config.toml)
 `
 
 func main() {
@@ -63,17 +65,12 @@ func main() {
 	args := os.Args[2:]
 
 	switch os.Args[1] {
+	case "setup":
+		cmdSetup(ctx, paths, args)
 	case "login":
-		fmt.Println("Opening a browser window to sign in to Facebook...")
-		s, err := session.BrowserLogin(ctx, paths, func(m string) { fmt.Println(m) })
-		if err != nil {
-			fatal(fmt.Errorf("sign-in failed: %w", err))
+		if err := runLogin(ctx, paths, defaultSetupDeps()); err != nil {
+			fatal(err)
 		}
-		if err := session.Save(paths, s); err != nil {
-			fatal(fmt.Errorf("saving session: %w", err))
-		}
-		fmt.Println("Signed in. Session saved to", paths.SessionFile)
-		cmdWhoami(ctx, paths)
 	case "whoami":
 		cmdWhoami(ctx, paths)
 	case "chats":
@@ -106,8 +103,18 @@ func main() {
 }
 
 func runTUI(ctx context.Context, paths session.Paths) {
+	ready, err := ensureSignedInForTUI(ctx, paths, defaultSetupDeps())
+	if err != nil {
+		fatal(err)
+	}
+	if !ready {
+		return
+	}
 	opts := meta.Options{}
 	if os.Getenv("MESSENGER_TUI_DEBUG") != "" {
+		if err := os.MkdirAll(paths.Dir, 0o700); err != nil {
+			fatal(err)
+		}
 		f, err := os.OpenFile(filepath.Join(paths.Dir, "debug.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			fatal(err)
@@ -321,8 +328,8 @@ func cmdRestoreHistory(ctx context.Context, paths session.Paths) {
 		fatal(err)
 	}
 	defer clear(pin)
-	if len(pin) != 6 || strings.Trim(string(pin), "0123456789") != "" {
-		fatal(errors.New("the PIN must be exactly 6 digits; nothing was sent"))
+	if !isSixDigits(pin) {
+		fatal(errors.New("the PIN must be 6 digits and nothing was sent"))
 	}
 	if err := c.RestoreEncryptedHistory(ctx, pin); err != nil {
 		fatal(err)

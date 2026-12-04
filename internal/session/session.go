@@ -12,7 +12,7 @@ import (
 )
 
 // ErrNotSignedIn means there is no saved session.
-var ErrNotSignedIn = errors.New("not signed in; run `messenger-tui login`")
+var ErrNotSignedIn = errors.New("not signed in (run `messenger-tui setup` or `messenger-tui login`)")
 
 // RequiredCookies must all be present for messagix to log in with Facebook.
 var RequiredCookies = []string{"c_user", "xs", "datr"}
@@ -86,18 +86,43 @@ func Load(p Paths) (*Session, error) {
 
 // Save writes the session atomically with 0600 permissions (dir 0700).
 func Save(p Paths, s *Session) error {
+	_, dirStatErr := os.Stat(p.Dir)
 	if err := os.MkdirAll(p.Dir, 0o700); err != nil {
 		return err
+	}
+	if errors.Is(dirStatErr, os.ErrNotExist) {
+		_ = os.Chmod(p.Dir, 0o700)
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := p.SessionFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(p.Dir, ".session-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p.SessionFile)
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, p.SessionFile); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // Remove deletes the session, the sign-in browser profile and the local

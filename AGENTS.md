@@ -12,8 +12,8 @@ both plain and end-to-end encrypted chats.
 - **Local git only** (branch `main`, no remote). Never add remotes, push, or create
   repos unless asked. Truong pushes to GitHub themself.
 - **Never send messages** on the account while testing. Read-only commands (`whoami`,
-  `chats`, `history`, `watch` briefly, opening the TUI) are fine. Don't run `login` or
-  `restore-history` (they need the user's browser, 2FA and PIN).
+  `chats`, `history`, `watch` briefly, opening the TUI) are fine. Don't run live `login`,
+  `setup`, or `restore-history` (they need the user's browser, 2FA and PIN).
 - Don't record audio or play voice messages aloud unless asked.
 - No rapid polling loops against Meta, because that risks getting the account flagged.
 - Never print or commit cookie values, tokens, the PIN, or the user's Facebook ID.
@@ -34,7 +34,10 @@ both plain and end-to-end encrypted chats.
 ## Layout
 
 ```
-cmd/messenger-tui/   CLI entry point and subcommands (no args = full-screen TUI)
+install.sh           turnkey source installer (--prefix, --no-setup, --uninstall)
+LICENSE              GNU Affero General Public License v3.0 (AGPL-3.0)
+README.md            friend-facing install, onboarding, security, and usage guide
+cmd/messenger-tui/   CLI entry point, guided setup wizard, and subcommands (no args = full-screen TUI)
 internal/session/    browser sign-in (chromedp) and session.json storage
 internal/meta/       the ONLY package importing messagix/whatsmeow: chats, history,
                      live events, sending (text, image, GIF, voice, video, file), E2EE,
@@ -53,9 +56,11 @@ Keep all messagix/whatsmeow usage inside `internal/meta`. The TUI uses only its 
 ## Commands
 
 ```sh
+./install.sh [--prefix DIR] [--no-setup] [--uninstall]
 go build -o messenger-tui ./cmd/messenger-tui
 go vet ./... && go test ./...
-./messenger-tui                      # full-screen app
+./messenger-tui                      # full-screen app (prompts for first-time setup if not signed in)
+./messenger-tui setup [--relogin]    # guided browser login, 6-digit E2EE PIN unlock, and optional GIPHY key
 ./messenger-tui login | whoami | chats [--more N] | history <chat> [--limit N] [--before CURSOR]
 ./messenger-tui watch | send <chat> <text> | restore-history | imgtest <image> | logout
 ```
@@ -105,6 +110,11 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
    Inline video poster thumbnails, switchable in-terminal RGB24 streaming video player
    (`Space`, `m`, `r`, `p`/`O`, `Esc`) and `ffplay` pop-out mode (`Ctrl+Space p`,
    `video_player` in `config.toml`), and video clip sending (`Ctrl+Space v`, `SendVideo`).
+8. High-resolution Kitty/Sixel pixel previews inside the GIPHY search popup and attachment
+   file picker, plus turnkey sharing support: AGPL-3.0 `LICENSE`, hardened `.gitignore`,
+   `WriteGiphyAPIKey`, interactive `messenger-tui setup` and first-run onboarding (browser
+   sign-in, zeroed and never-stored 6-digit PIN unlock, optional GIPHY key), `install.sh`,
+   and updated `README.md`.
 
 ## Key map (TUI)
 
@@ -140,7 +150,8 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
 - kitty/sixel images are drawn over blank cells after rendering (`syncGraphics` in
   `mediaview.go`). Placement geometry depends on `msgOriginRow/Col` and `MediaSpan.Col`
   in `view.go`/`format.go`, so keep these in sync when the layout changes. Popups hide
-  kitty placements.
+  background chat kitty placements while rendering their own Kitty/Sixel popup previews
+  in the GIPHY search and file picker dialogs.
 - Copy uses OSC 52 plus Klipper over D-Bus (`qdbus6`). wl-copy/xclip are used if installed.
 - Live GIPHY search and trending need a free API key from `developers.giphy.com`
   (`GIPHY_API_KEY` or `giphy_api_key` in `config.toml`). Without a key, pasting any
