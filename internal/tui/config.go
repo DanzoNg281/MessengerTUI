@@ -21,6 +21,7 @@ type Category struct {
 type Config struct {
 	Theme       string     `toml:"theme"`
 	RecentCount int        `toml:"recent_count"`
+	GiphyAPIKey string     `toml:"giphy_api_key"`
 	Categories  []Category `toml:"category"`
 }
 
@@ -37,6 +38,10 @@ const exampleConfig = `# messenger-tui configuration
 
 # How many chats the "Recent" section shows (0 hides it). Default: 10.
 # recent_count = 10
+
+# GIPHY API key for live GIF search (Ctrl+Space g or Ctrl+G).
+# Get a free key at https://developers.giphy.com/ or set GIPHY_API_KEY instead.
+# giphy_api_key = ""
 
 # Custom sidebar categories. Match chats by their numeric ID (see
 # "messenger-tui chats") or by their exact name (not case-sensitive).

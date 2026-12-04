@@ -18,7 +18,7 @@ type Command struct {
 var Commands = []Command{
 	{"a", "photo", "Send a photo", "browse files with a preview"},
 	{"r", "voice", "Record a voice message", "live level meter, listen before sending"},
-	{"g", "gif", "Send a GIF", "local .gif file or a GIF link"},
+	{"g", "gif", "Send a GIF", "search GIPHY, local .gif or link"},
 	{"f", "file", "Send a file", "any document"},
 	{"/", "search", "Search chats", "filter the chat list by name"},
 	{"c", "copy", "Copy the selected message", "full text to the clipboard"},

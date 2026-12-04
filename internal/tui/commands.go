@@ -12,6 +12,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/truong/messenger-tui/internal/giphy"
 	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/termimg"
@@ -84,6 +85,16 @@ func (m Model) busy() bool {
 			}
 		}
 	}
+	if m.gif != nil {
+		if m.gif.loading || m.gif.loadingMore {
+			return true
+		}
+		if g, ok := m.gif.current(); ok && g.PreviewURL != "" {
+			if e := m.gfx.previews[gifPreviewKey(g)]; e != nil && e.img == nil && e.err == nil {
+				return true
+			}
+		}
+	}
 	return false
 }
 
@@ -103,7 +114,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 	case "photo":
 		return m.openPicker(pickPhoto)
 	case "gif":
-		return m.openPicker(pickGIF)
+		return m.openGifSearch()
 	case "file":
 		return m.openPicker(pickFile)
 	case "voice":
@@ -160,6 +171,9 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 			return m, nil
 		}
 		m.cfg = cfg
+		nextGiphy := *m.giphyClient()
+		nextGiphy.APIKey = giphy.ResolveAPIKey(cfg.GiphyAPIKey)
+		m.giphy = &nextGiphy
 		if cfg.Theme != "" {
 			m.st = stylesFor(ThemeByName(cfg.Theme))
 			m.applyComposeStyles()
@@ -343,9 +357,25 @@ func (m *Model) sendFileCmd(kind pickKind, path string) tea.Cmd {
 		return nil
 	}
 	m.sending++
-	c, ctx := m.client, m.ctx
+	c, gc, ctx := m.client, m.giphyClient(), m.ctx
 	return func() tea.Msg {
 		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+			if giphy.IsPageURL(path) {
+				g, err := gc.ResolveOEmbed(ctx, path)
+				if err != nil {
+					return sentMsg{chat: ch, err: fmt.Errorf("resolving GIPHY link: %w", err)}
+				}
+				dir, err := media.CacheDir()
+				if err != nil {
+					return sentMsg{chat: ch, err: err}
+				}
+				local, err := gc.DownloadGIF(ctx, g, dir)
+				if err != nil {
+					return sentMsg{chat: ch, err: fmt.Errorf("downloading GIF: %w", err)}
+				}
+				msg, err := c.SendGIF(ctx, ch, local)
+				return sentMsg{chat: ch, msg: msg, err: err}
+			}
 			local, err := meta.FetchURL(ctx, path)
 			if err != nil {
 				return sentMsg{chat: ch, err: fmt.Errorf("downloading the link: %w", err)}

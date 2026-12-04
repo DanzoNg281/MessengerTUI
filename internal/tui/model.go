@@ -19,6 +19,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/truong/messenger-tui/internal/giphy"
 	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/session"
@@ -106,6 +107,8 @@ type Model struct {
 	player     *playback
 	pal        *palette
 	picker     *picker
+	gif        *gifSearch
+	giphy      *giphy.Client
 	vrec       *voiceRec
 	showManual bool
 	docTop     int
@@ -174,6 +177,7 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 		phase:     "Loading your inbox…",
 		notice:    cfgNote,
 		gfx:       newGfx(caps),
+		giphy:     giphy.New(giphy.ResolveAPIKey(cfg.GiphyAPIKey)),
 		typing:    map[int64]typingInfo{},
 		lastDir:   map[pickKind]string{},
 	}
@@ -366,6 +370,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case previewMsg:
 		m.gfx.previews[msg.path] = msg.e
 		return m, nil
+	case gifDebounceMsg:
+		return m.handleGifDebounce(msg)
+	case gifResultsMsg:
+		return m.handleGifResults(msg)
+	case gifPreviewMsg:
+		m.gfx.previews[msg.key] = msg.e
+		return m, nil
 	case clipMsg:
 		return m, nil
 	case recPlayDoneMsg:
@@ -447,6 +458,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.errText = ""
+		if m.notice == "Sending GIF…" {
+			m.notice = ""
+		}
 		st := m.state(msg.chat.ID)
 		st.msgs = mergeMessages(st.msgs, []meta.Message{msg.msg})
 		st.offset = 0
@@ -505,6 +519,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			return m, nil
+		}
+		if m.gif != nil {
+			return m.handleGifPaste(msg)
 		}
 		if m.focus == focusCompose {
 			var cmd tea.Cmd
@@ -811,6 +828,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.picker != nil {
 		return m.handlePickerKey(k)
 	}
+	if m.gif != nil {
+		return m.handleGifKey(msg)
+	}
 	if m.vrec != nil {
 		return m.handleRecorderKey(k)
 	}
@@ -857,6 +877,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.startVoice()
 	case "ctrl+f":
 		return m.openPicker(pickPhoto)
+	case "ctrl+g":
+		return m.openGifSearch()
 	}
 
 	if m.filtering {
@@ -1125,6 +1147,12 @@ func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.gif != nil {
+		if up {
+			return m.gifMove(-step)
+		}
+		return m.gifMove(step)
+	}
 	if m.showHelp || m.showManual {
 		if up {
 			m.docTop = max(m.docTop-step, 0)
@@ -1144,9 +1172,25 @@ func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	return m, m.scroll(d)
 }
 
-// handleClick handles left mouse clicks on sidebar items, attachments, and panes.
+func (m *Model) exitFilter() {
+	if !m.filtering {
+		return
+	}
+	m.filtering = false
+	m.filter.SetValue("")
+	m.filter.Blur()
+	m.rebuildRows()
+}
+
+// handleClick handles left mouse clicks on sidebar items, attachments, attach bar actions, and panes.
 func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	if msg.Button != tea.MouseLeft || m.fatal != "" || m.overlayOpen() {
+	if msg.Button != tea.MouseLeft || m.fatal != "" {
+		return m, nil
+	}
+	if m.gif != nil {
+		return m.handleGifClick(msg)
+	}
+	if m.overlayOpen() {
 		return m, nil
 	}
 	if msg.Y < 1 || msg.Y > m.bodyHeight() {
@@ -1175,11 +1219,7 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 						m.rebuildRows()
 						return m, m.setFocus(focusSidebar)
 					}
-					if m.filtering {
-						m.filtering = false
-						m.filter.SetValue("")
-						m.filter.Blur()
-					}
+					m.exitFilter()
 					cmd := m.activate(r.chat)
 					return m, tea.Batch(cmd, m.setFocus(focusSidebar))
 				}
@@ -1188,6 +1228,9 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, m.setFocus(focusSidebar)
 	}
+
+	// Clicking anywhere in the right pane exits sidebar filtering so keys reach messages/compose.
+	m.exitFilter()
 
 	// Right pane click.
 	msgTopY := m.msgOriginRow() - 1
@@ -1217,6 +1260,23 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.Y > msgBotY {
 		if _, ok := m.openChat(); ok {
+			if msg.Y == m.attachBarY() && m.sending == 0 {
+				relX := (msg.X + 1) - m.msgOriginCol()
+				if act := m.attachBarAction(m.contentWidth(), relX); act != "" {
+					switch act {
+					case "palette":
+						return m.openPalette()
+					case "photo":
+						return m.openPicker(pickPhoto)
+					case "voice":
+						return m, m.startVoice()
+					case "gif":
+						return m.openGifSearch()
+					case "file":
+						return m.openPicker(pickFile)
+					}
+				}
+			}
 			return m, m.setFocus(focusCompose)
 		}
 	}

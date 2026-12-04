@@ -397,7 +397,7 @@ func (m Model) afterUpdate() tea.Cmd {
 }
 
 func (m Model) placements(vis []visibleSpan) []placement {
-	if m.pal != nil || m.picker != nil || m.vrec != nil || m.showHelp || m.showManual || m.fatal != "" {
+	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual || m.fatal != "" {
 		return nil
 	}
 	if m.viewer != "" {

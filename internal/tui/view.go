@@ -54,6 +54,9 @@ func (m Model) sidebarRowsHeight() int { return max(m.bodyHeight()-3, 1) }
 func (m Model) msgOriginRow() int { return 3 }
 func (m Model) msgOriginCol() int { return m.sidebarWidth() + 3 }
 
+// attachBarY is the 0-based screen row of the compose attach bar.
+func (m Model) attachBarY() int { return m.msgOriginRow() - 1 + m.msgAreaHeight() + 1 + m.composeH() }
+
 func rowLines(r row) int {
 	if r.header {
 		return 1
@@ -391,20 +394,76 @@ func (m Model) renderRight(w, h int) []string {
 	return padLines(lines, w, h)
 }
 
+type attachSeg struct {
+	text   string
+	action string
+}
+
+func (m Model) attachBarSegments(cw int) []attachSeg {
+	switch {
+	case cw >= 53:
+		return []attachSeg{
+			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("a " + Icons.Photo + " photo"), "photo"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("r " + Icons.Voice + " voice"), "voice"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("g " + Icons.GIF + " GIF"), "gif"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("f " + Icons.File + " file"), "file"},
+		}
+	case cw >= 45:
+		return []attachSeg{
+			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("a photo"), "photo"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("r voice"), "voice"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("g GIF"), "gif"},
+			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render("f file"), "file"},
+		}
+	default:
+		return []attachSeg{
+			{m.st.Key.Render("^Space"), "palette"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("a:pic"), "photo"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("r:mic"), "voice"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("g:GIF"), "gif"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("f:file"), "file"},
+		}
+	}
+}
+
+func (m Model) attachBarAction(cw, relX int) string {
+	if relX < 0 || relX >= cw {
+		return ""
+	}
+	col := 0
+	for _, seg := range m.attachBarSegments(cw) {
+		w := ansi.StringWidth(seg.text)
+		if relX >= col && relX < col+w {
+			return seg.action
+		}
+		col += w
+	}
+	return ""
+}
+
 func (m Model) renderAttachBar(cw int) string {
 	if m.sending > 0 {
 		return m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " sending…")
 	}
-	switch {
-	case cw >= 53:
-		return m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space ") +
-			m.st.Dim.Render(" a "+Icons.Photo+" photo · r "+Icons.Voice+" voice · g "+Icons.GIF+" GIF · f "+Icons.File+" file")
-	case cw >= 45:
-		return m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space ") +
-			m.st.Dim.Render(" a photo · r voice · g GIF · f file")
-	default:
-		return m.st.Key.Render("^Space") + m.st.Dim.Render(" a:pic r:mic g:GIF f:file")
+	var b strings.Builder
+	for _, seg := range m.attachBarSegments(cw) {
+		b.WriteString(seg.text)
 	}
+	return b.String()
 }
 
 func (m Model) emptyChatState(st *chatState, cw, msgH int) []string {
@@ -563,14 +622,15 @@ func (m Model) helpLines(w int) []string {
 	}
 	add("Anywhere",
 		"Ctrl+Space", "command palette (then a single key, see below)",
+		"Ctrl+F / G / R", "photo picker · GIPHY GIF search · voice recorder",
 		"Tab / S-Tab", "move between chat list, messages and compose box",
 		"?", "this sheet (when not typing)",
 		"q / Ctrl+C", "quit (q only when not typing)",
-		"click / wheel", "click chats, attachments or panes; wheel scrolls; Shift+drag selects")
+		"click / wheel", "click chats, attachments, attach bar or panes; wheel scrolls")
 	add("Ctrl+Space then…",
 		"a", "send a photo",
 		"r", "record a voice message",
-		"g", "send a GIF",
+		"g", "search GIPHY, local .gif or link",
 		"f", "send a file",
 		"/", "search chats",
 		"c", "copy the selected message",
@@ -633,13 +693,16 @@ const manualText = `# Getting started
 Run "messenger-tui login" once to sign in through a browser window, then "messenger-tui" to open the app. Chats are grouped in the sidebar: Recent, your own categories, People and Groups. ◈ marks end-to-end encrypted chats, a blue badge counts new messages.
 
 # Sending
-Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo, g for a GIF, f for a file or r for a voice message. The file browser shows a preview of the highlighted picture; type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path (or paste a GIF link).
+Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
+
+# GIPHY GIF search
+Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an inline preview. Type to search, move with ↑/↓ or the mouse wheel, press Enter (or click twice) to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
 
 # Voice messages
 Ctrl+Space r starts recording with a live level meter. Press Enter (or Space) to stop, then p to listen, Enter to send, r to record again or Esc to throw it away. Clips are sent as AAC audio, the format Messenger's apps use. Real-time voice or video calls aren't supported.
 
 # Photos and attachments
-Photos and stickers are drawn inline. Select a message with [ and ] (or jump between attachments with { and }), then press Enter to view a photo full size or play a voice message, and O to open it in your default app. Downloads are cached in ~/.cache/messenger-tui/media.
+Photos and stickers are drawn inline. Click any photo, GIF, voice message or file with the mouse to view or play it, or select a message with [ and ] (and jump between attachments with { and }), then press Enter to view a photo full size or play a voice message, and O to open it in your default app. Downloads are cached in ~/.cache/messenger-tui/media.
 
 # How images are drawn
 At start-up messenger-tui asks the terminal what it supports: the kitty graphics protocol (Konsole, kitty, WezTerm, Ghostty), sixel (foot, VS Code with images enabled) or coloured half-block characters (everywhere, including tmux). Ctrl+Space i cycles through the methods; set MESSENGER_TUI_IMAGES=kitty|sixel|blocks|off to force one. "messenger-tui imgtest photo.jpg" shows a test picture.
@@ -649,8 +712,9 @@ Messenger encrypts personal chats. messenger-tui is registered as one of your de
 
 # Config file
 ~/.config/messenger-tui/config.toml (created on first run with examples):
-  theme = "messenger"      (or "light", "dracula"; Ctrl+Space t switches and saves it)
+  theme = "messenger"      (or "light", "dracula", Ctrl+Space t switches and saves it)
   recent_count = 10        (chats in the Recent section, 0 hides it)
+  giphy_api_key = ""       (optional GIPHY key, or set GIPHY_API_KEY env var)
   [[category]] name = "Family" chats = ["Mom", "100001234567890"]
 Ctrl+Space R reloads the file without restarting.
 
@@ -667,7 +731,7 @@ Debug logs: MESSENGER_TUI_DEBUG=1 writes ~/.config/messenger-tui/debug.log.`
 // --- popups ---
 
 func (m Model) overlayOpen() bool {
-	return m.pal != nil || m.picker != nil || m.vrec != nil || m.showHelp || m.showManual || m.viewer != ""
+	return m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual || m.viewer != ""
 }
 
 // popup returns a floating box to draw over the screen, if any.
@@ -677,6 +741,8 @@ func (m Model) popup() ([]string, int, int) {
 		return m.renderPalette()
 	case m.picker != nil:
 		return m.renderPicker()
+	case m.gif != nil:
+		return m.renderGifSearch()
 	case m.vrec != nil:
 		return m.renderRecorder()
 	}
