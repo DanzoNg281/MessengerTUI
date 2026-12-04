@@ -323,13 +323,26 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 			gs.lastQuery = ""
 			return m.onGifInputChanged()
 		}
-		if len(gs.items) == 0 && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
+		if !giphy.IsPageURL(in) && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
 			m.gif = nil
 			return m, m.sendFileCmd(pickGIF, in)
 		}
-		if g, ok := gs.current(); ok {
-			m.gif = nil
-			return m, m.sendGiphyCmd(g)
+		if !giphy.IsPageURL(in) && in != gs.query && m.giphyClient().HasAPIKey() {
+			gs.lastQuery = in
+			gs.seq++
+			gs.loading = true
+			gs.loadingMore = false
+			gs.err = ""
+			if in == "" {
+				return m, m.gifTrendingCmd(gs.seq, 0, false)
+			}
+			return m, m.gifSearchCmd(gs.seq, in, 0, false)
+		}
+		if !gs.loading {
+			if g, ok := gs.current(); ok {
+				m.gif = nil
+				return m, m.sendGiphyCmd(g)
+			}
 		}
 		return m, nil
 	}

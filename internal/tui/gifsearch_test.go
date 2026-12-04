@@ -301,6 +301,70 @@ func TestGifSearchTrendingDebouncePaginationAndPreview(t *testing.T) {
 	}
 }
 
+func TestGifSearchEnterBeforeDebounceAndDirectURL(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv(giphy.EnvAPIKey, "")
+	srv := mockGiphyServer(t)
+
+	m := testModel(90, 26, termimg.ModeBlocks)
+	m.openID = m.chats[0].ID
+	m.giphy = &giphy.Client{
+		APIKey:         "test-key",
+		BaseURL:        srv.URL + "/v1",
+		OEmbedURL:      srv.URL + "/services/oembed",
+		HTTPClient:     srv.Client(),
+		DownloadClient: srv.Client(),
+	}
+
+	// Open and load trending items.
+	m, cmd := m.openGifSearch()
+	for _, msg := range runCmdMsgs(cmd) {
+		if gr, ok := msg.(gifResultsMsg); ok {
+			m, _ = m.handleGifResults(gr)
+		}
+	}
+	if len(m.gif.items) == 0 || m.gif.query != "" {
+		t.Fatalf("expected loaded trending items, got len=%d query=%q", len(m.gif.items), m.gif.query)
+	}
+
+	// Type "dog" and press Enter IMMEDIATELY before the 300ms debounce fires.
+	// Must run Search("dog") instead of closing and sending a stale Trending GIF.
+	for _, r := range "dog" {
+		res, _ := m.handleKey(tea.KeyPressMsg{Code: r, Text: string(r)})
+		m = res.(Model)
+	}
+	res, cmd := m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = res.(Model)
+	if m.gif == nil || !m.gif.loading || m.sending != 0 {
+		t.Fatalf("Enter before debounce should search instead of sending stale GIF: gif=%v sending=%d", m.gif, m.sending)
+	}
+	for _, msg := range runCmdMsgs(cmd) {
+		if gr, ok := msg.(gifResultsMsg); ok {
+			m, _ = m.handleGifResults(gr)
+		}
+	}
+	if m.gif.query != "dog" || len(m.gif.items) != 1 || !strings.Contains(m.gif.items[0].Title, "dog") {
+		t.Fatalf("expected immediate search results for dog, got query=%q items=%+v", m.gif.query, m.gif.items)
+	}
+
+	// Pasting a direct .gif URL while results are loaded and pressing Enter
+	// must send the direct URL (via sendFileCmd), not the stale selected item.
+	m.client = &meta.Client{}
+	m.enc = connPending // encrypted chat guard proves sendFileCmd path ran
+	m.gif.input.SetValue("")
+	m.gif.lastQuery = ""
+	res, _ = m.update(tea.PasteMsg{Content: "https://example.com/direct.gif"})
+	m = res.(Model)
+	res, cmd = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = res.(Model)
+	if m.gif != nil {
+		t.Fatal("Enter on direct URL should close gifSearch and hand off to sendFileCmd")
+	}
+	if cmd != nil || !strings.Contains(m.errText, "Encrypted") {
+		t.Fatalf("expected sendFileCmd E2EE check to run for direct URL, got err=%q cmd=%v", m.errText, cmd)
+	}
+}
+
 func TestGifSearchMissingKeyAndKeylessOEmbed(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv(giphy.EnvAPIKey, "")
