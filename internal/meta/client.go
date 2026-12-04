@@ -74,8 +74,10 @@ type Client struct {
 	e2eeReady *exsync.Event
 
 	// Optional transport hooks used by unit tests (nil in production).
-	markReadPlain func(ctx context.Context, threadID, watermarkMs, syncGroup int64) error
-	markReadE2EE  func(ctx context.Context, ids []string, ts time.Time, chat, sender waTypes.JID) error
+	markReadPlain      func(ctx context.Context, threadID, watermarkMs, syncGroup int64) error
+	markReadE2EE       func(ctx context.Context, ids []string, ts time.Time, chat, sender waTypes.JID) error
+	sendMediaPlainHook func(ctx context.Context, chat Chat, data []byte, att Media) (string, error)
+	sendMediaE2EEHook  func(ctx context.Context, chat Chat, data []byte, att Media, sourcePath string) (string, time.Time, []byte, error)
 }
 
 // Open loads the Messenger inbox with the saved session. It fetches the

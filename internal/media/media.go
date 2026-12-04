@@ -62,6 +62,24 @@ func ExtFor(mime string) string {
 		return ".wav"
 	case "video/mp4":
 		return ".mp4"
+	case "video/webm":
+		return ".webm"
+	case "video/quicktime":
+		return ".mov"
+	case "video/x-matroska":
+		return ".mkv"
+	case "video/x-msvideo", "video/avi":
+		return ".avi"
+	case "video/ogg":
+		return ".ogv"
+	case "video/3gpp":
+		return ".3gp"
+	case "video/mpeg":
+		return ".mpg"
+	case "video/x-flv":
+		return ".flv"
+	case "video/x-m4v":
+		return ".m4v"
 	}
 	return ".bin"
 }

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/jpeg"
 	"io"
 	"math"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -97,6 +99,9 @@ func kindForAttachment(t table.AttachmentType, mime string) MediaKind {
 	}
 	if strings.HasPrefix(mime, "image/") {
 		return MediaImage
+	}
+	if strings.HasPrefix(mime, "video/") {
+		return MediaVideo
 	}
 	return MediaFile
 }
@@ -320,6 +325,132 @@ func (c *Client) SendFile(ctx context.Context, chat Chat, path string) (Message,
 	return c.sendMedia(ctx, chat, data, Media{Kind: MediaFile, MimeType: mime, FileName: filepath.Base(path)})
 }
 
+// SendVideo sends a video clip from a local file.
+func (c *Client) SendVideo(ctx context.Context, chat Chat, path string) (Message, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Message{}, err
+	}
+	mime, err := detectVideoMIME(path, data)
+	if err != nil {
+		return Message{}, err
+	}
+	att := Media{
+		Kind:     MediaVideo,
+		MimeType: mime,
+		FileName: filepath.Base(path),
+	}
+	if info, err := media.ProbeVideo(ctx, path); err == nil {
+		att.Width = info.Width
+		att.Height = info.Height
+		att.Duration = info.Duration
+	}
+	return c.sendMediaWithSource(ctx, chat, data, att, path)
+}
+
+func detectVideoMIME(path string, data []byte) (string, error) {
+	name := filepath.Base(path)
+	if len(data) == 0 {
+		return "", fmt.Errorf("%s is empty", name)
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
+
+	// ISO BMFF containers (MP4, QuickTime MOV, 3GP, M4V, plus non-video M4A/HEIC/AVIF).
+	if len(data) >= 12 && string(data[4:8]) == "ftyp" {
+		brand := string(data[8:12])
+		switch brand {
+		case "M4A ", "M4B ", "M4P ", "F4A ", "F4B ":
+			return "", fmt.Errorf("%s doesn't look like a video (audio/mp4)", name)
+		case "avif", "avis", "heic", "heix", "heim", "heis", "mif1", "msf1", "jp2 ", "jpx ", "jpm ", "crx ":
+			return "", fmt.Errorf("%s doesn't look like a video (image container %q)", name, strings.TrimSpace(brand))
+		case "qt  ":
+			return "video/quicktime", nil
+		case "M4V ":
+			return "video/mp4", nil
+		}
+		if strings.HasPrefix(brand, "3gp") || strings.HasPrefix(brand, "3g2") {
+			return "video/3gpp", nil
+		}
+		if isAudioExt(ext) || isImageExt(ext) {
+			return "", fmt.Errorf("%s doesn't look like a video (%s)", name, ext)
+		}
+		switch brand {
+		case "isom", "iso2", "iso3", "iso4", "iso5", "iso6", "mp41", "mp42", "mp71", "mp4v", "avc1", "av01", "hev1", "hvc1", "dash", "f4v ", "MSNV", "nvr1", "kddi":
+			return "video/mp4", nil
+		}
+		if detected == "video/mp4" {
+			return "video/mp4", nil
+		}
+		return "", fmt.Errorf("%s doesn't look like a video (ftyp %q)", name, strings.TrimSpace(brand))
+	}
+
+	// Classic QuickTime MOV without an ftyp box.
+	if len(data) >= 8 && (ext == ".mov" || ext == ".qt") {
+		switch string(data[4:8]) {
+		case "moov", "mdat", "wide", "free", "skip", "pnot":
+			return "video/quicktime", nil
+		}
+	}
+
+	// Matroska / WebM (EBML header).
+	if len(data) >= 4 && data[0] == 0x1a && data[1] == 0x45 && data[2] == 0xdf && data[3] == 0xa3 {
+		head := data[:min(len(data), 128)]
+		switch {
+		case bytes.Contains(head, []byte("webm")):
+			return "video/webm", nil
+		case bytes.Contains(head, []byte("matroska")) || ext == ".mkv":
+			return "video/x-matroska", nil
+		default:
+			return "video/webm", nil
+		}
+	}
+
+	// AVI (RIFF....AVI ).
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "AVI " {
+		return "video/x-msvideo", nil
+	}
+
+	// FLV.
+	if len(data) >= 4 && string(data[0:3]) == "FLV" && data[3] == 0x01 {
+		return "video/x-flv", nil
+	}
+
+	// Ogg video (.ogv only, so .ogg/.opus audio isn't accepted as video).
+	if len(data) >= 4 && string(data[0:4]) == "OggS" && ext == ".ogv" {
+		return "video/ogg", nil
+	}
+
+	// MPEG program or video stream.
+	if len(data) >= 4 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01 && (data[3] == 0xba || data[3] == 0xb3) {
+		return "video/mpeg", nil
+	}
+
+	if strings.HasPrefix(detected, "video/") {
+		if detected == "video/avi" {
+			return "video/x-msvideo", nil
+		}
+		return detected, nil
+	}
+	return "", fmt.Errorf("%s doesn't look like a video (%s)", name, detected)
+}
+
+func isAudioExt(ext string) bool {
+	switch ext {
+	case ".m4a", ".mp3", ".wav", ".ogg", ".opus", ".flac", ".aac":
+		return true
+	}
+	return false
+}
+
+func isImageExt(ext string) bool {
+	switch ext {
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif", ".heic", ".heif":
+		return true
+	}
+	return false
+}
+
 // FetchURL downloads a GIF or image link (for example a GIPHY link) into
 // the cache so it can be sent like a local file.
 func FetchURL(ctx context.Context, url string) (string, error) {
@@ -335,10 +466,26 @@ func FetchURL(ctx context.Context, url string) (string, error) {
 	return path, media.WriteFileAtomic(path, data)
 }
 
+var sentMediaSeq atomic.Int64
+
 func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Media) (Message, error) {
+	return c.sendMediaWithSource(ctx, chat, data, att, "")
+}
+
+func (c *Client) sendMediaWithSource(ctx context.Context, chat Chat, data []byte, att Media, sourcePath string) (Message, error) {
 	m := Message{ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Time: time.Now(), Encrypted: chat.Encrypted, Text: att.Kind.Label()}
+	var thumbData []byte
 	if chat.Encrypted {
-		id, ts, err := c.sendMediaE2EE(ctx, chat, data, att)
+		var (
+			id  string
+			ts  time.Time
+			err error
+		)
+		if c.sendMediaE2EEHook != nil {
+			id, ts, thumbData, err = c.sendMediaE2EEHook(ctx, chat, data, att, sourcePath)
+		} else {
+			id, ts, thumbData, err = c.sendMediaE2EE(ctx, chat, data, att, sourcePath)
+		}
 		if err != nil {
 			return Message{}, err
 		}
@@ -347,7 +494,15 @@ func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Medi
 			m.Time = ts
 		}
 	} else {
-		id, err := c.sendMediaPlain(ctx, chat, data, att)
+		var (
+			id  string
+			err error
+		)
+		if c.sendMediaPlainHook != nil {
+			id, err = c.sendMediaPlainHook(ctx, chat, data, att)
+		} else {
+			id, err = c.sendMediaPlain(ctx, chat, data, att)
+		}
 		if err != nil {
 			return Message{}, err
 		}
@@ -355,8 +510,11 @@ func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Medi
 	}
 	// Cache our own copy so it shows immediately without a download.
 	if dir, err := media.CacheDir(); err == nil {
-		att.key = "sent:" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		att.key = fmt.Sprintf("sent:%d-%d", time.Now().UnixNano(), sentMediaSeq.Add(1))
 		_ = media.WriteFileAtomic(media.CachePath(dir, att.key, media.ExtFor(att.MimeType)), data)
+		if att.Kind == MediaVideo && len(thumbData) > 0 {
+			_ = media.WriteFileAtomic(media.CachePath(dir, "poster:"+att.key, ".jpg"), thumbData)
+		}
 		att.url = "local"
 	}
 	m.Media = []Media{att}
@@ -364,10 +522,7 @@ func (c *Client) sendMedia(ctx context.Context, chat Chat, data []byte, att Medi
 	return m, nil
 }
 
-func (c *Client) sendMediaPlain(ctx context.Context, chat Chat, data []byte, att Media) (string, error) {
-	if err := c.plainReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
-		return "", fmt.Errorf("not connected to Messenger: %w", err)
-	}
+func buildPlainMediaUpload(att Media, data []byte) *httpclient.MercuryUploadMedia {
 	upload := &httpclient.MercuryUploadMedia{
 		Filename:    att.FileName,
 		MimeType:    att.MimeType,
@@ -377,11 +532,34 @@ func (c *Client) sendMediaPlain(ctx context.Context, chat Chat, data []byte, att
 	if att.Kind == MediaVoice && len(att.Waveform) > 0 {
 		upload.WaveformData = waveformData(att.Waveform, att.Duration)
 	}
+	return upload
+}
+
+func buildPlainMediaTask(threadID, otid, fbid int64) *socket.SendMessageTask {
+	return &socket.SendMessageTask{
+		ThreadId:         threadID,
+		Otid:             otid,
+		Source:           table.MESSENGER_INBOX_IN_THREAD,
+		InitiatingSource: table.FACEBOOK_INBOX,
+		SendType:         table.MEDIA,
+		SyncGroup:        1,
+		AttachmentFBIds:  []int64{fbid},
+	}
+}
+
+func (c *Client) sendMediaPlain(ctx context.Context, chat Chat, data []byte, att Media) (string, error) {
+	if err := c.plainReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
+		return "", fmt.Errorf("not connected to Messenger: %w", err)
+	}
+	upload := buildPlainMediaUpload(att, data)
 	resp, err := c.mx.GetHTTP().SendMercuryUploadRequest(ctx, chat.ID, upload)
 	if err != nil {
 		return "", fmt.Errorf("uploading: %w", err)
 	}
-	fbid := resp.Payload.RealMetadata.GetFbId()
+	var fbid int64
+	if resp != nil && resp.Payload.RealMetadata != nil {
+		fbid = resp.Payload.RealMetadata.GetFbId()
+	}
 	if fbid == 0 {
 		return "", errors.New("upload didn't return an attachment ID")
 	}
@@ -389,15 +567,7 @@ func (c *Client) sendMediaPlain(ctx context.Context, chat Chat, data []byte, att
 		return "", err
 	}
 	otid := methods.GenerateEpochID()
-	res, err := c.mx.ExecuteTasks(ctx, &socket.SendMessageTask{
-		ThreadId:         chat.ID,
-		Otid:             otid,
-		Source:           table.MESSENGER_INBOX_IN_THREAD,
-		InitiatingSource: table.FACEBOOK_INBOX,
-		SendType:         table.MEDIA,
-		SyncGroup:        1,
-		AttachmentFBIds:  []int64{fbid},
-	})
+	res, err := c.mx.ExecuteTasks(ctx, buildPlainMediaTask(chat.ID, otid, fbid))
 	if err != nil {
 		return "", fmt.Errorf("sending: %w", err)
 	}
@@ -423,75 +593,144 @@ func waveformData(wave []byte, d time.Duration) *httpclient.WaveformData {
 	return wd
 }
 
-func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att Media) (string, time.Time, error) {
-	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
-		return "", time.Time{}, fmt.Errorf("not connected to encrypted chats: %w", err)
-	}
-	waType := whatsmeow.MediaImage
-	switch att.Kind {
+func e2eeMediaType(kind MediaKind) whatsmeow.MediaType {
+	switch kind {
 	case MediaVoice:
-		waType = whatsmeow.MediaAudio
-	case MediaGIF:
-		// Matches mautrix-meta (pkg/msgconv/to-whatsapp.go): Messenger E2EE
-		// expects raw image/gif uploaded as MediaVideo inside a VideoMessage
-		// with GifPlayback=true (not video/mp4 and not ImageMessage).
-		waType = whatsmeow.MediaVideo
+		return whatsmeow.MediaAudio
+	case MediaGIF, MediaVideo:
+		// Matches mautrix-meta (pkg/msgconv/to-whatsapp.go): both real videos
+		// and Messenger E2EE GIFs upload as MediaVideo inside a VideoMessage.
+		return whatsmeow.MediaVideo
 	case MediaFile:
-		waType = whatsmeow.MediaDocument
+		return whatsmeow.MediaDocument
+	default:
+		return whatsmeow.MediaImage
 	}
-	up, err := c.e2ee.Upload(ctx, data, waType)
-	if err != nil {
-		return "", time.Time{}, fmt.Errorf("uploading: %w", err)
+}
+
+func clampThumbDimensions(w, h int) (int, int) {
+	if w <= 0 || h <= 0 {
+		return 400, 400
 	}
-	w, h := att.Width, att.Height
-	if w > 400 || h > 400 { // thumbnail dimensions, as the official clients expect
+	if w > 400 || h > 400 {
 		if w >= h {
-			w, h = 400, max(1, h*400/max(w, 1))
-		} else {
-			w, h = max(1, w*400/max(h, 1)), 400
+			return 400, max(1, h*400/max(w, 1))
+		}
+		return max(1, w*400/max(h, 1)), 400
+	}
+	return w, h
+}
+
+func buildE2EEThumbnail(att Media, thumbUp *whatsmeow.UploadResponse, thumbW, thumbH int, now time.Time) *waMediaTransport.WAMediaTransport_Ancillary_Thumbnail {
+	if thumbUp != nil {
+		w, h := thumbW, thumbH
+		if w <= 0 || h <= 0 {
+			w, h = clampThumbDimensions(att.Width, att.Height)
+		}
+		return &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail{
+			DownloadableThumbnail: &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail_DownloadableThumbnail{
+				FileSHA256:        thumbUp.FileSHA256,
+				FileEncSHA256:     thumbUp.FileEncSHA256,
+				DirectPath:        proto.String(thumbUp.DirectPath),
+				MediaKey:          thumbUp.MediaKey,
+				MediaKeyTimestamp: proto.Int64(now.Unix()),
+				ObjectID:          proto.String(thumbUp.ObjectID),
+			},
+			ThumbnailWidth:  proto.Uint32(uint32(w)),
+			ThumbnailHeight: proto.Uint32(uint32(h)),
 		}
 	}
-	if w == 0 || h == 0 {
-		w, h = 400, 400
+	w, h := clampThumbDimensions(att.Width, att.Height)
+	return &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail{
+		ThumbnailWidth:  proto.Uint32(uint32(w)),
+		ThumbnailHeight: proto.Uint32(uint32(h)),
+	}
+}
+
+func videoDurationSeconds(d time.Duration) *uint32 {
+	if d <= 0 {
+		return nil
+	}
+	secs := (d + time.Second - 1) / time.Second
+	if secs <= 0 {
+		secs = 1
+	}
+	if secs > math.MaxUint32 {
+		secs = math.MaxUint32
+	}
+	return proto.Uint32(uint32(secs))
+}
+
+func buildE2EEMediaMessage(
+	att Media,
+	up whatsmeow.UploadResponse,
+	fileLen uint64,
+	thumb *waMediaTransport.WAMediaTransport_Ancillary_Thumbnail,
+	now time.Time,
+) (*waConsumerApplication.ConsumerApplication, error) {
+	if thumb == nil {
+		thumb = buildE2EEThumbnail(att, nil, 0, 0, now)
+	}
+	fileLength := proto.Uint64(fileLen)
+	if att.Kind == MediaVideo {
+		// Matches mautrix-meta (pkg/msgconv/to-whatsapp.go): video transports
+		// omit FileLength on WAMediaTransport_Ancillary.
+		fileLength = nil
 	}
 	transport := &waMediaTransport.WAMediaTransport{
 		Integral: &waMediaTransport.WAMediaTransport_Integral{
 			FileSHA256:        up.FileSHA256,
 			MediaKey:          up.MediaKey,
 			FileEncSHA256:     up.FileEncSHA256,
-			DirectPath:        &up.DirectPath,
-			MediaKeyTimestamp: proto.Int64(time.Now().Unix()),
+			DirectPath:        proto.String(up.DirectPath),
+			MediaKeyTimestamp: proto.Int64(now.Unix()),
 		},
 		Ancillary: &waMediaTransport.WAMediaTransport_Ancillary{
-			FileLength: proto.Uint64(uint64(len(data))),
+			FileLength: fileLength,
 			Mimetype:   proto.String(att.MimeType),
-			Thumbnail: &waMediaTransport.WAMediaTransport_Ancillary_Thumbnail{
-				ThumbnailWidth:  proto.Uint32(uint32(w)),
-				ThumbnailHeight: proto.Uint32(uint32(h)),
-			},
-			ObjectID: &up.ObjectID,
+			Thumbnail:  thumb,
+			ObjectID:   proto.String(up.ObjectID),
 		},
 	}
 	content := &waConsumerApplication.ConsumerApplication_Content{}
+	var err error
 	switch att.Kind {
 	case MediaVoice:
 		audio := &waConsumerApplication.ConsumerApplication_AudioMessage{PTT: proto.Bool(true)}
 		err = audio.Set(&waMediaTransport.AudioTransport{
 			Integral: &waMediaTransport.AudioTransport_Integral{Transport: transport},
 			Ancillary: &waMediaTransport.AudioTransport_Ancillary{
-				Seconds:  proto.Uint32(uint32(math.Round(att.Duration.Seconds()))),
+				Seconds:  proto.Uint32(uint32(max(0, int64(math.Round(att.Duration.Seconds()))))),
 				Waveform: att.Waveform,
 			},
 		})
 		content.Content = &waConsumerApplication.ConsumerApplication_Content_AudioMessage{AudioMessage: audio}
 	case MediaGIF:
-		video := &waConsumerApplication.ConsumerApplication_VideoMessage{Caption: &waCommon.MessageText{}}
+		caption := &waCommon.MessageText{}
+		video := &waConsumerApplication.ConsumerApplication_VideoMessage{Caption: caption}
 		err = video.Set(&waMediaTransport.VideoTransport{
 			Integral: &waMediaTransport.VideoTransport_Integral{Transport: transport},
 			Ancillary: &waMediaTransport.VideoTransport_Ancillary{
-				Width:       proto.Uint32(uint32(att.Width)),
-				Height:      proto.Uint32(uint32(att.Height)),
+				Width:       proto.Uint32(uint32(max(att.Width, 0))),
+				Height:      proto.Uint32(uint32(max(att.Height, 0))),
+				Caption:     caption,
 				GifPlayback: proto.Bool(true),
+				IsHd:        proto.Bool(false),
+			},
+		})
+		content.Content = &waConsumerApplication.ConsumerApplication_Content_VideoMessage{VideoMessage: video}
+	case MediaVideo:
+		caption := &waCommon.MessageText{}
+		video := &waConsumerApplication.ConsumerApplication_VideoMessage{Caption: caption}
+		err = video.Set(&waMediaTransport.VideoTransport{
+			Integral: &waMediaTransport.VideoTransport_Integral{Transport: transport},
+			Ancillary: &waMediaTransport.VideoTransport_Ancillary{
+				Width:       proto.Uint32(uint32(max(att.Width, 0))),
+				Height:      proto.Uint32(uint32(max(att.Height, 0))),
+				Seconds:     videoDurationSeconds(att.Duration),
+				Caption:     caption,
+				GifPlayback: proto.Bool(false),
+				Sidecar:     up.StreamingSidecar,
 				IsHd:        proto.Bool(false),
 			},
 		})
@@ -508,27 +747,89 @@ func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att 
 		err = img.Set(&waMediaTransport.ImageTransport{
 			Integral: &waMediaTransport.ImageTransport_Integral{Transport: transport},
 			Ancillary: &waMediaTransport.ImageTransport_Ancillary{
-				Width:  proto.Uint32(uint32(att.Width)),
-				Height: proto.Uint32(uint32(att.Height)),
+				Width:  proto.Uint32(uint32(max(att.Width, 0))),
+				Height: proto.Uint32(uint32(max(att.Height, 0))),
 			},
 		})
 		content.Content = &waConsumerApplication.ConsumerApplication_Content_ImageMessage{ImageMessage: img}
 	}
 	if err != nil {
-		return "", time.Time{}, err
+		return nil, err
 	}
-	msg := &waConsumerApplication.ConsumerApplication{
+	return &waConsumerApplication.ConsumerApplication{
 		Payload: &waConsumerApplication.ConsumerApplication_Payload{
 			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{Content: content},
 		},
+	}, nil
+}
+
+func extractVideoThumb(ctx context.Context, path string) ([]byte, int, int) {
+	if path == "" {
+		return nil, 0, 0
+	}
+	tmpDir, err := os.MkdirTemp("", "messenger-tui-poster-*")
+	if err != nil {
+		return nil, 0, 0
+	}
+	defer os.RemoveAll(tmpDir)
+	posterPath, err := media.ExtractVideoPoster(ctx, path, tmpDir, "upload")
+	if err != nil {
+		return nil, 0, 0
+	}
+	data, err := os.ReadFile(posterPath)
+	if err != nil || len(data) == 0 {
+		return nil, 0, 0
+	}
+	cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return data, 0, 0
+	}
+	return data, cfg.Width, cfg.Height
+}
+
+func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att Media, sourcePath string) (string, time.Time, []byte, error) {
+	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
+		return "", time.Time{}, nil, fmt.Errorf("not connected to encrypted chats: %w", err)
+	}
+	c.e2eeMu.Lock()
+	cli := c.e2ee
+	c.e2eeMu.Unlock()
+	if cli == nil {
+		return "", time.Time{}, nil, errors.New("encrypted chats aren't connected yet")
+	}
+	up, err := cli.Upload(ctx, data, e2eeMediaType(att.Kind))
+	if err != nil {
+		return "", time.Time{}, nil, fmt.Errorf("uploading: %w", err)
+	}
+	now := time.Now()
+	var (
+		thumbData []byte
+		thumbUp   *whatsmeow.UploadResponse
+		thumbW    int
+		thumbH    int
+	)
+	if att.Kind == MediaVideo {
+		thumbData, thumbW, thumbH = extractVideoThumb(ctx, sourcePath)
+		if len(thumbData) > 0 {
+			if uploaded, uerr := cli.Upload(ctx, thumbData, whatsmeow.MediaImage); uerr == nil {
+				thumbUp = &uploaded
+			} else {
+				c.log.Warn().Err(uerr).Msg("Failed to upload video thumbnail")
+			}
+		}
+	}
+	thumb := buildE2EEThumbnail(att, thumbUp, thumbW, thumbH, now)
+	msg, err := buildE2EEMediaMessage(att, up, uint64(len(data)), thumb, now)
+	if err != nil {
+		return "", time.Time{}, nil, err
 	}
 	id := makeWAMessageID(methods.GenerateEpochID())
 	jid := chatJID(chat)
 	meta := &waMsgApplication.MessageApplication_Metadata{}
-	resp, err := c.e2ee.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
+	resp, err := cli.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("sending encrypted attachment: %w", err)
+		return "", time.Time{}, nil, fmt.Errorf("sending encrypted attachment: %w", err)
 	}
 	c.uploadSentMessageToHistory(ctx, jid, id, msg, meta)
-	return id, resp.Timestamp, nil
+	return id, resp.Timestamp, thumbData, nil
 }
