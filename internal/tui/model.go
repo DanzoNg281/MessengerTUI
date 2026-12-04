@@ -86,10 +86,12 @@ type Model struct {
 	filtering bool
 	filter    textinput.Model
 
-	openID   int64
-	states   map[int64]*chatState
-	unread   map[int64]int
-	readHere map[int64]bool // opened here since the last incoming message
+	openID      int64
+	states      map[int64]*chatState
+	unread      map[int64]int
+	readHere    map[int64]bool // opened here since the last incoming message
+	markingRead map[int64]bool // per-chat in-flight MarkRead dedup
+	markReadFn  func(context.Context, meta.Chat) error // optional override for tests
 
 	compose textarea.Model
 	sending int
@@ -145,6 +147,10 @@ type moreChatsMsg struct {
 	more bool
 	err  error
 }
+type markedReadMsg struct {
+	chatID int64
+	err    error
+}
 
 // New builds the initial model. cfgNote is shown once in the status bar.
 func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, opts meta.Options, caps termimg.Caps) Model {
@@ -169,9 +175,10 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 		cfg:       cfg,
 		st:        st,
 		collapsed: map[string]bool{},
-		states:    map[int64]*chatState{},
-		unread:    map[int64]int{},
-		readHere:  map[int64]bool{},
+		states:      map[int64]*chatState{},
+		unread:      map[int64]int{},
+		readHere:    map[int64]bool{},
+		markingRead: map[int64]bool{},
 		filter:    ti,
 		compose:   ta,
 		phase:     "Loading your inbox…",
@@ -301,6 +308,43 @@ func (m Model) moreChatsCmd() tea.Cmd {
 	}
 }
 
+// markReadCmd schedules an async MarkRead for ch with per-chat in-flight dedup.
+// When force is true, it invokes MarkRead even if local unread counters are 0
+// (used to flush pending E2EE receipt IDs after history loads).
+func (m *Model) markReadCmd(ch meta.Chat, force bool) tea.Cmd {
+	if ch.ID == 0 || m.markingRead[ch.ID] {
+		return nil
+	}
+	if m.markReadFn == nil {
+		if m.client == nil {
+			return nil
+		}
+		if !ch.Encrypted && m.plain != connUp {
+			return nil
+		}
+		if ch.Encrypted && m.plain != connUp && m.enc != connUp {
+			return nil
+		}
+	}
+	if !force && !ch.Unread && ch.UnreadCount <= 0 && m.unread[ch.ID] <= 0 {
+		return nil
+	}
+	if m.markingRead == nil {
+		m.markingRead = map[int64]bool{}
+	}
+	m.markingRead[ch.ID] = true
+	c, fn, ctx := m.client, m.markReadFn, m.ctx
+	return func() tea.Msg {
+		var err error
+		if fn != nil {
+			err = fn(ctx, ch)
+		} else {
+			err = c.MarkRead(ctx, ch)
+		}
+		return markedReadMsg{chatID: ch.ID, err: err}
+	}
+}
+
 // --- update ---
 
 // Update handles a message, then lazily loads visible media and keeps
@@ -416,8 +460,13 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.plain = connUp
 		m.phase = "Connecting to encrypted chats…"
 		cmds := []tea.Cmd{m.waitEvent(), m.encConnectCmd()}
-		if ch, ok := m.openChat(); ok && !m.state(ch.ID).loaded && !m.state(ch.ID).loading {
-			cmds = append(cmds, m.loadLatest(ch))
+		if ch, ok := m.openChat(); ok {
+			if !m.state(ch.ID).loaded && !m.state(ch.ID).loading {
+				cmds = append(cmds, m.loadLatest(ch))
+			}
+			if m.readHere[ch.ID] {
+				cmds = append(cmds, m.markReadCmd(ch, false))
+			}
 		}
 		return m, tea.Batch(cmds...)
 
@@ -428,6 +477,10 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.errText = msg.err.Error() + " (plain chats still work)"
 		} else {
 			m.enc = connUp
+			m.refreshChats()
+			if ch, ok := m.openChat(); ok && ch.Encrypted && m.readHere[ch.ID] {
+				return m, m.markReadCmd(ch, true)
+			}
 		}
 		return m, nil
 
@@ -435,8 +488,15 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.evt == nil {
 			return m, nil
 		}
-		m.handleEvent(msg.evt)
-		return m, m.waitEvent()
+		evtCmd := m.handleEvent(msg.evt)
+		return m, tea.Batch(m.waitEvent(), evtCmd)
+
+	case markedReadMsg:
+		delete(m.markingRead, msg.chatID)
+		if msg.err == nil && m.client != nil {
+			m.refreshChats()
+		}
+		return m, nil
 
 	case historyMsg:
 		return m.handleHistory(msg)
@@ -538,7 +598,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleEvent(evt meta.Event) {
+func (m *Model) handleEvent(evt meta.Event) tea.Cmd {
 	switch e := evt.(type) {
 	case meta.StatusEvent:
 		state := connDown
@@ -561,22 +621,59 @@ func (m *Model) handleEvent(evt meta.Event) {
 		} else {
 			delete(m.typing, e.ChatID)
 		}
+	case meta.ReadEvent:
+		m.unread[e.ChatID] = 0
+		m.readHere[e.ChatID] = true
+		for i := range m.chats {
+			if m.chats[i].ID == e.ChatID {
+				m.chats[i].Unread = false
+				m.chats[i].UnreadCount = 0
+			}
+		}
+		if m.client != nil {
+			m.refreshChats()
+		} else {
+			m.rebuildRows()
+		}
+	case meta.ChatsEvent:
+		if m.client != nil {
+			m.refreshChats()
+		} else {
+			m.rebuildRows()
+		}
 	case meta.MessageEvent:
 		msg := e.Message
 		delete(m.typing, msg.ChatID)
+		atBottom := false
 		if st, ok := m.states[msg.ChatID]; ok && st.loaded {
-			atBottom := st.offset == 0
+			atBottom = st.offset == 0
 			st.msgs = mergeMessages(st.msgs, []meta.Message{msg})
 			if atBottom {
 				st.offset = 0
 			}
 		}
-		if !msg.FromMe && (msg.ChatID != m.openID || m.focus == focusSidebar && m.filtering) {
-			m.unread[msg.ChatID]++
-			m.readHere[msg.ChatID] = false
+		viewingOpen := msg.ChatID == m.openID && atBottom && !m.overlayOpen() && !(m.focus == focusSidebar && m.filtering)
+		var readCmd tea.Cmd
+		if !msg.FromMe {
+			if viewingOpen {
+				m.unread[msg.ChatID] = 0
+				m.readHere[msg.ChatID] = true
+				if ch, ok := m.openChat(); ok {
+					readCmd = m.markReadCmd(ch, true)
+				}
+			} else {
+				m.unread[msg.ChatID]++
+				m.readHere[msg.ChatID] = false
+			}
 		}
-		m.refreshChats()
+		if m.client != nil {
+			m.refreshChats()
+		} else {
+			m.rebuildRows()
+		}
+		return readCmd
 	}
+	return nil
 }
 
 func (m Model) handleHistory(msg historyMsg) (tea.Model, tea.Cmd) {
@@ -603,12 +700,20 @@ func (m Model) handleHistory(msg historyMsg) (tea.Model, tea.Cmd) {
 		st.loaded = true
 		st.offset = 0
 	}
-	// If the first page doesn't fill the screen, fetch one more right away.
-	if ch, ok := m.openChat(); ok && ch.ID == msg.chatID && st.hasMore && len(m.messageLines(ch, st)) < m.msgAreaHeight() {
-		st.loading = true
-		return m, m.historyCmd(ch, st.cursor, true)
+	var cmds []tea.Cmd
+	if ch, ok := m.openChat(); ok && ch.ID == msg.chatID {
+		if !msg.older && ch.Encrypted {
+			if c := m.markReadCmd(ch, true); c != nil {
+				cmds = append(cmds, c)
+			}
+		}
+		// If the first page doesn't fill the screen, fetch one more right away.
+		if st.hasMore && len(m.messageLines(ch, st)) < m.msgAreaHeight() {
+			st.loading = true
+			cmds = append(cmds, m.historyCmd(ch, st.cursor, true))
+		}
 	}
-	return m, nil
+	return m, tea.Batch(cmds...)
 }
 
 // mergeMessages adds msgs to existing, drops duplicates (by ID, or by
@@ -691,6 +796,7 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 		m.selMsg = ""
 		m.selAtt = ""
 	}
+	hadUnread := ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0
 	m.openID = ch.ID
 	m.unread[ch.ID] = 0
 	m.readHere[ch.ID] = true
@@ -698,10 +804,14 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 	m.notice = ""
 	st := m.state(ch.ID)
 	m.rebuildRows()
+	var cmds []tea.Cmd
 	if !st.loaded && m.plain == connUp {
-		return m.loadLatest(ch)
+		cmds = append(cmds, m.loadLatest(ch))
 	}
-	return nil
+	if hadUnread {
+		cmds = append(cmds, m.markReadCmd(ch, true))
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *Model) refreshChats() {
@@ -1040,6 +1150,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "end", "G":
 		if ch, ok := m.openChat(); ok {
 			m.state(ch.ID).offset = 0
+			if ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0 {
+				m.unread[ch.ID] = 0
+				m.readHere[ch.ID] = true
+				return m, m.markReadCmd(ch, true)
+			}
 		}
 	case "[":
 		m.moveMessageSelection(-1, false)
@@ -1311,6 +1426,11 @@ func (m *Model) scroll(d int) tea.Cmd {
 	st.offset = min(max(st.offset+d, 0), maxOff)
 	if d > 0 && st.offset >= maxOff {
 		return m.loadOlder()
+	}
+	if d < 0 && st.offset == 0 && (ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0) {
+		m.unread[ch.ID] = 0
+		m.readHere[ch.ID] = true
+		return m.markReadCmd(ch, true)
 	}
 	return nil
 }

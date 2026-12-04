@@ -211,7 +211,7 @@ func stylesFor(t Theme) Styles {
 			Selected:      plain.Reverse(true),
 			SelectedDim:   plain.Underline(true),
 			Unread:        plain.Bold(true),
-			Badge:         plain.Bold(true),
+			Badge:         plain.Reverse(true).Bold(true),
 			Dim:           plain.Faint(true),
 			Title:         plain.Bold(true),
 			Sender:        plain.Bold(true),

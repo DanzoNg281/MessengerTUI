@@ -194,12 +194,16 @@ func cmdChats(ctx context.Context, paths session.Paths, args []string) {
 			kind = "👥"
 		}
 		name := ch.Name
-		if ch.Unread {
+		if ch.UnreadCount > 99 {
+			name = "(99+) " + name
+		} else if ch.UnreadCount > 0 {
+			name = fmt.Sprintf("(%d) %s", ch.UnreadCount, name)
+		} else if ch.Unread {
 			name = "* " + name
 		}
 		fmt.Printf("%-18d %s %s %-28s %-12s %s\n", ch.ID, lock, kind, trunc(name, 28), ago(ch.LastActivity), trunc(oneLine(ch.Snippet), 50))
 	}
-	fmt.Printf("\n%d chats (🔒 end-to-end encrypted, 👥 group, * unread)\n", len(chats))
+	fmt.Printf("\n%d chats (🔒 end-to-end encrypted, 👥 group, * or (N) unread)\n", len(chats))
 }
 
 func cmdHistory(ctx context.Context, paths session.Paths, args []string) {

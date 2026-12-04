@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/termimg"
 )
 
@@ -114,8 +115,17 @@ func (m Model) renderTitleBar() string {
 		right = dot("Msg", m.plain) + dot("Enc", m.enc)
 	}
 	left := brand
+	if total, hasDot := m.totalUnread(); total > 0 || hasDot {
+		pill := "(" + formatUnreadNum(total) + ") "
+		if total == 0 {
+			pill = Icons.Dot + " "
+		}
+		if ansi.StringWidth(left)+ansi.StringWidth(pill)+ansi.StringWidth(right)+1 <= m.width {
+			left += seg(bar.Bold(true), pill)
+		}
+	}
 	if name := sanitize(m.me.Name); name != "" {
-		avail := m.width - ansi.StringWidth(brand) - ansi.StringWidth(right) - 1
+		avail := m.width - ansi.StringWidth(left) - ansi.StringWidth(right) - 1
 		if avail >= 4 {
 			left += seg(bar, " "+ansi.Truncate(name, avail-2, "…")+" ")
 		}
@@ -196,12 +206,36 @@ func (m Model) renderSidebar(w, h int) []string {
 	return lines
 }
 
-func (m Model) chatUnread(id int64, chatFlag bool) (count int, dot bool) {
-	count = m.unread[id]
-	if count > 0 {
+func formatUnreadNum(n int) string {
+	if n > 99 {
+		return "99+"
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func formatUnreadBadge(n int) string {
+	return " " + formatUnreadNum(n) + " "
+}
+
+func (m Model) chatUnread(ch meta.Chat) (count int, dot bool) {
+	if m.readHere[ch.ID] {
+		return 0, false
+	}
+	if count = max(m.unread[ch.ID], ch.UnreadCount); count > 0 {
 		return count, false
 	}
-	return 0, chatFlag && !m.readHere[id]
+	return 0, ch.Unread
+}
+
+func (m Model) totalUnread() (count int, dot bool) {
+	for _, ch := range m.chats {
+		c, d := m.chatUnread(ch)
+		count += c
+		if d {
+			dot = true
+		}
+	}
+	return count, dot
 }
 
 func (m Model) renderRow(r row, selected bool, w int) []string {
@@ -223,20 +257,30 @@ func (m Model) renderRow(r row, selected bool, w int) []string {
 		if m.collapsed[r.section.Key] {
 			arrow = Icons.Collapsed
 		}
-		unread := 0
+		unreadTotal := 0
+		unreadDots := 0
 		for _, ch := range r.section.Chats {
-			if c, dot := m.chatUnread(ch.ID, ch.Unread); c > 0 || dot {
-				unread++
+			if c, dot := m.chatUnread(ch); c > 0 {
+				unreadTotal += c
+			} else if dot {
+				unreadDots++
 			}
 		}
 		label := fmt.Sprintf("%s %s  %d", arrow, strings.ToUpper(r.section.Name), len(r.section.Chats))
-		if unread > 0 && m.collapsed[r.section.Key] {
-			label += fmt.Sprintf(" · %d new", unread)
+		if m.collapsed[r.section.Key] && (unreadTotal > 0 || unreadDots > 0) {
+			badge := ""
+			if unreadTotal > 0 {
+				badge = formatUnreadBadge(unreadTotal + unreadDots)
+			} else {
+				badge = formatUnreadBadge(unreadDots)
+			}
+			labelW := max(w-ansi.StringWidth(badge)-1, 1)
+			return []string{fit(seg(m.st.SectionHeader, fit(ansi.Truncate(label, labelW, "…"), labelW))+seg(lipgloss.NewStyle(), " ")+m.st.Badge.Render(badge), w)}
 		}
 		return []string{seg(m.st.SectionHeader, fit(label, w))}
 	}
 	ch := r.chat
-	count, dot := m.chatUnread(ch.ID, ch.Unread)
+	count, dot := m.chatUnread(ch)
 	isUnread := count > 0 || dot
 	timeText := RelTime(ch.LastActivity, time.Now())
 	if timeText == "Yesterday" {
@@ -275,7 +319,7 @@ func (m Model) renderRow(r row, selected bool, w int) []string {
 	badge := ""
 	switch {
 	case count > 0:
-		badge = fmt.Sprintf(" %d ", min(count, 99))
+		badge = formatUnreadBadge(count)
 	case dot:
 		badge = " " + Icons.Dot + " "
 	}
@@ -690,7 +734,7 @@ func (m Model) manualLines(w int) []string {
 }
 
 const manualText = `# Getting started
-Run "messenger-tui login" once to sign in through a browser window, then "messenger-tui" to open the app. Chats are grouped in the sidebar: Recent, your own categories, People and Groups. ◈ marks end-to-end encrypted chats, a blue badge counts new messages.
+Run "messenger-tui login" once to sign in through a browser window, then "messenger-tui" to open the app. Chats are grouped in the sidebar: Recent, your own categories, People and Groups. ◈ marks end-to-end encrypted chats, and unread badges show message counts on chats, collapsed sections, and the title bar. Opening a chat marks it read on your other devices, and reading a chat on your phone clears its badge here automatically.
 
 # Sending
 Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
