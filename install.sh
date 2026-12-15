@@ -149,12 +149,12 @@ fi
 print_missing_build_deps() {
 	cat >&2 <<'EOF'
 
-messenger-tui needs Go 1.26+ and a C compiler (used by go-sqlite3 for local
+messenger-tui needs Go 1.27+ and a C compiler (used by go-sqlite3 for local
 end-to-end encryption key storage).
 
 Install them with your package manager:
   Ubuntu / Debian:  sudo apt update && sudo apt install -y golang-go build-essential
-                    (if your distro packages Go < 1.26, install from https://go.dev/dl/)
+                    (if your distro packages Go < 1.27, install from https://go.dev/dl/)
   Fedora:           sudo dnf install -y golang gcc
   Arch Linux:       sudo pacman -S --needed go gcc
   openSUSE:         sudo zypper install -y go gcc
@@ -167,7 +167,7 @@ check_build_tools() {
 	local missing=0
 
 	if ! command -v go >/dev/null 2>&1; then
-		err "Go is not installed (need Go >= 1.26)"
+		err "Go is not installed (need Go >= 1.27)"
 		missing=1
 	else
 		local raw_ver=""
@@ -175,8 +175,8 @@ check_build_tools() {
 		if [[ "$raw_ver" =~ go([0-9]+)\.([0-9]+) ]]; then
 			local major="${BASH_REMATCH[1]}"
 			local minor="${BASH_REMATCH[2]}"
-			if (( major < 1 || (major == 1 && minor < 26) )); then
-				err "Found ${raw_ver}, but messenger-tui requires Go >= 1.26"
+			if (( major < 1 || (major == 1 && minor < 27) )); then
+				err "Found ${raw_ver}, but messenger-tui requires Go >= 1.27"
 				missing=1
 			else
 				ok "Go toolchain: ${raw_ver}"

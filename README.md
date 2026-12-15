@@ -22,7 +22,7 @@ A fast, full-screen terminal client for personal Facebook Messenger chats, writt
 
 ### Prerequisites
 
-- **Required to build:** Go **1.26+** and a C compiler (`gcc`, `cc`, or `clang`, needed by `go-sqlite3` for the local E2EE key store).
+- **Required to build:** Go **1.27+** and a C compiler (`gcc`, `cc`, or `clang`, needed by `go-sqlite3` for the local E2EE key store).
 - **Required for first-time sign-in:** Google Chrome, Chromium, or Brave on the machine where you sign in (or set `MESSENGER_TUI_BROWSER` to the browser binary path).
 
 ### Recommended Dependencies
