@@ -22,9 +22,39 @@ A fast, full-screen terminal client for personal Facebook Messenger chats, writt
 
 ### Prerequisites
 
-- **Required to build:** Go **1.26+** and a C compiler (`gcc` or `cc`, needed by `go-sqlite3` for the local E2EE key store).
+- **Required to build:** Go **1.26+** and a C compiler (`gcc`, `cc`, or `clang`, needed by `go-sqlite3` for the local E2EE key store).
 - **Required for first-time sign-in:** Google Chrome, Chromium, or Brave on the machine where you sign in (or set `MESSENGER_TUI_BROWSER` to the browser binary path).
-- **Optional media tools:** `ffmpeg` and `ffplay` (for video thumbnails, video playback, and voice recording), plus `pw-play`/`pw-record` (PipeWire) or `paplay`/`parecord` (PulseAudio) for voice notes.
+
+### Recommended Dependencies
+
+These tools are optional to build and start `messenger-tui`, and installing them enables video, voice, clipboard, external-open, and high-resolution graphics features:
+
+| Category | Tools | What they enable |
+| --- | --- | --- |
+| **FFmpeg suite** | `ffmpeg`, `ffprobe`, `ffplay` | Video metadata probing, inline video poster thumbnails, in-terminal RGB24 video streaming, pop-out video playback, voice note AAC encoding, and audio playback |
+| **Audio helpers** | `pw-record`/`pw-play` (PipeWire), `parecord`/`paplay` (PulseAudio), `arecord`/`aplay` (ALSA), or `mpv` | Recording voice notes and playing voice or video audio |
+| **Clipboard tool** | `wl-copy` (`wl-clipboard` on Wayland), `xclip` or `xsel` (X11), or `qdbus6`/`qdbus` (KDE Klipper) | Copying selected messages with `y` or `Ctrl+Space c` alongside built-in OSC 52 |
+| **Desktop opener** | `xdg-open` (`xdg-utils`) | Opening photos, files, and fallback videos in your default desktop app with `O` |
+| **Graphics terminal** | Kitty graphics terminal (Konsole, kitty, WezTerm, Ghostty) or Sixel terminal (foot, Windows Terminal) | Pixel-accurate inline photos, animated GIFs, video playback, and popup previews (falls back to Unicode half-blocks elsewhere, including `tmux`) |
+
+Install the recommended runtime tools for your system:
+
+```sh
+# Ubuntu / Debian (add pulseaudio-utils instead of pipewire-bin, or xclip on X11)
+sudo apt update && sudo apt install -y ffmpeg pipewire-bin wl-clipboard xdg-utils
+
+# Fedora (or ffmpeg-free, and xclip on X11)
+sudo dnf install -y ffmpeg pipewire-utils wl-clipboard xdg-utils
+
+# Arch Linux (add xclip on X11)
+sudo pacman -S --needed ffmpeg pipewire wl-clipboard xdg-utils
+
+# openSUSE (add xclip on X11)
+sudo zypper install -y ffmpeg pipewire-tools wl-clipboard xdg-utils
+
+# macOS (Homebrew)
+brew install ffmpeg
+```
 
 ### Install with `install.sh`
 
@@ -36,7 +66,7 @@ cd messenger-tui
 ./install.sh
 ```
 
-`install.sh` checks your Go version, C compiler, browser, and optional audio/video tools, compiles a clean binary into `~/.local/bin/messenger-tui`, reminds you how to add `~/.local/bin` to your `PATH` if needed, and offers to launch `messenger-tui setup` right away.
+`install.sh` checks your Go version, C compiler, browser, and recommended media, clipboard, and desktop-open tools, compiles a clean binary into `~/.local/bin/messenger-tui`, reminds you how to add `~/.local/bin` to your `PATH` if needed, and offers to launch `messenger-tui setup` right away.
 
 Useful installer flags:
 

@@ -210,9 +210,23 @@ check_build_tools() {
 	fi
 }
 
-check_runtime_tools() {
-	info "Checking browser and optional media tools"
+print_recommended_runtime_deps() {
+	cat <<'EOF'
 
+Recommended runtime packages (optional to build, enables video, voice, clipboard, and open-external features):
+  Ubuntu / Debian:  sudo apt update && sudo apt install -y ffmpeg pipewire-bin wl-clipboard xdg-utils
+                    (or pulseaudio-utils instead of pipewire-bin, and xclip on X11)
+  Fedora:           sudo dnf install -y ffmpeg pipewire-utils wl-clipboard xdg-utils
+  Arch Linux:       sudo pacman -S --needed ffmpeg pipewire wl-clipboard xdg-utils
+  openSUSE:         sudo zypper install -y ffmpeg pipewire-tools wl-clipboard xdg-utils
+  macOS (Homebrew): brew install ffmpeg
+EOF
+}
+
+check_runtime_tools() {
+	info "Checking browser and recommended runtime tools"
+
+	local missing_recommended=0
 	local browser_found=""
 	if [[ -n "${MESSENGER_TUI_BROWSER:-}" ]]; then
 		if [[ -x "${MESSENGER_TUI_BROWSER}" ]] || command -v "${MESSENGER_TUI_BROWSER}" >/dev/null 2>&1; then
@@ -251,28 +265,72 @@ check_runtime_tools() {
 	fi
 
 	local have_ffmpeg=0
+	local have_ffprobe=0
 	local have_ffplay=0
 	command -v ffmpeg >/dev/null 2>&1 && have_ffmpeg=1
+	command -v ffprobe >/dev/null 2>&1 && have_ffprobe=1
 	command -v ffplay >/dev/null 2>&1 && have_ffplay=1
 
-	if [[ "$have_ffmpeg" -eq 1 && "$have_ffplay" -eq 1 ]]; then
-		ok "Media tools: ffmpeg + ffplay installed (video thumbnails, video playback, and voice clips ready)"
+	if [[ "$have_ffmpeg" -eq 1 && "$have_ffprobe" -eq 1 && "$have_ffplay" -eq 1 ]]; then
+		ok "Media tools: ffmpeg, ffprobe, and ffplay installed (video posters, playback, and voice clips ready)"
 	elif [[ "$have_ffmpeg" -eq 1 ]]; then
-		warn "ffmpeg is installed, while ffplay is missing (pop-out video player needs ffplay)"
+		local missing_ff=()
+		if [[ "$have_ffprobe" -eq 0 ]]; then
+			missing_ff+=("ffprobe")
+		fi
+		if [[ "$have_ffplay" -eq 0 ]]; then
+			missing_ff+=("ffplay")
+		fi
+		warn "ffmpeg is installed, while missing: ${missing_ff[*]} (video probing needs ffprobe, pop-out video playback needs ffplay)"
+		missing_recommended=1
 	else
-		warn "Optional: install ffmpeg (with ffplay) for video thumbnails, video playback, and voice recording"
+		warn "Recommended: install ffmpeg (includes ffprobe and ffplay) for video thumbnails, video playback, and voice notes"
+		missing_recommended=1
 	fi
 
 	local audio_tools=()
-	for tool in pw-play pw-record paplay parecord arecord afplay; do
+	local have_recorder=0
+	for tool in mpv pw-play pw-record paplay parecord aplay arecord; do
 		if command -v "$tool" >/dev/null 2>&1; then
 			audio_tools+=("$tool")
+			case "$tool" in
+				pw-record|parecord|arecord) have_recorder=1 ;;
+			esac
 		fi
 	done
-	if [[ ${#audio_tools[@]} -gt 0 ]]; then
-		ok "Audio helpers detected: ${audio_tools[*]}"
+	if [[ ${#audio_tools[@]} -gt 0 && "$have_recorder" -eq 1 ]]; then
+		ok "Audio helpers: ${audio_tools[*]}"
+	elif [[ ${#audio_tools[@]} -gt 0 ]]; then
+		ok "Audio players: ${audio_tools[*]}"
+		warn "Recommended: install a voice recorder (pw-record, parecord, or arecord) to send voice notes"
+		missing_recommended=1
 	else
-		warn "Optional: install pipewire-utils (pw-play/pw-record) or pulseaudio-utils (paplay/parecord) for voice notes"
+		warn "Recommended: install PipeWire (pw-play/pw-record), PulseAudio (paplay/parecord), or ALSA (aplay/arecord) tools for voice notes"
+		missing_recommended=1
+	fi
+
+	local clip_tools=()
+	for tool in wl-copy xclip xsel qdbus6 qdbus; do
+		if command -v "$tool" >/dev/null 2>&1; then
+			clip_tools+=("$tool")
+		fi
+	done
+	if [[ ${#clip_tools[@]} -gt 0 ]]; then
+		ok "Clipboard helpers: ${clip_tools[*]}"
+	else
+		warn "Recommended: install wl-clipboard (wl-copy on Wayland) or xclip/xsel (X11) for clipboard copy (OSC 52 still works in most terminals)"
+		missing_recommended=1
+	fi
+
+	if command -v xdg-open >/dev/null 2>&1; then
+		ok "Desktop opener: xdg-open"
+	else
+		warn "Recommended: install xdg-utils (xdg-open) to open attachments externally with O"
+		missing_recommended=1
+	fi
+
+	if [[ "$missing_recommended" -ne 0 ]]; then
+		print_recommended_runtime_deps
 	fi
 }
 
