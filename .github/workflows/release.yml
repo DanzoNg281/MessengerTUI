@@ -1,0 +1,116 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+          - runner: macos-latest
+            goos: darwin
+            goarch: arm64
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Verify runner platform
+        run: |
+          actual_os="$(go env GOOS)"
+          actual_arch="$(go env GOARCH)"
+          if [[ "${actual_os}" != "${{ matrix.goos }}" || "${actual_arch}" != "${{ matrix.goarch }}" ]]; then
+            echo "Runner mismatch: got ${actual_os}/${actual_arch}, expected ${{ matrix.goos }}/${{ matrix.goarch }}" >&2
+            exit 1
+          fi
+
+      - name: Verify, vet, and test
+        run: |
+          go mod verify
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build and package release archive
+        run: |
+          version="${GITHUB_REF_NAME}"
+          pkg_name="messenger-tui_${version}_${{ matrix.goos }}_${{ matrix.goarch }}"
+          stage_dir="dist/${pkg_name}"
+          mkdir -p "${stage_dir}"
+          go build -trimpath -ldflags="-s -w" -o "${stage_dir}/messenger-tui" ./cmd/messenger-tui
+          chmod 0755 "${stage_dir}/messenger-tui"
+          "${stage_dir}/messenger-tui" --help >/dev/null
+          cp LICENSE README.md "${stage_dir}/"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/messenger-tui_*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum messenger-tui_*.tar.gz > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" dist/messenger-tui_*.tar.gz dist/checksums.txt --clobber
+          elif [[ "${tag}" == *-* ]]; then
+            gh release create "${tag}" dist/messenger-tui_*.tar.gz dist/checksums.txt \
+              --title "${tag}" \
+              --generate-notes \
+              --prerelease
+          else
+            gh release create "${tag}" dist/messenger-tui_*.tar.gz dist/checksums.txt \
+              --title "${tag}" \
+              --generate-notes
+          fi
