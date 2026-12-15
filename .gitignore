@@ -13,4 +13,4 @@ config.toml
 debug.log
 browser-profile/
 .env*
-
+AGENTS.md
