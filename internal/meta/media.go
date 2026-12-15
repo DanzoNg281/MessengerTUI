@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -236,7 +237,9 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 		}
 		data, err = cli.DownloadFB(ctx, m.transport, m.waType)
 	} else {
-		data, err = downloadURL(ctx, m.url, m.MimeType)
+		if err = checkAttachmentURL(m.url); err == nil {
+			data, err = downloadURLWith(ctx, attachmentHTTP, m.url, m.MimeType)
+		}
 	}
 	if err != nil {
 		return "", fmt.Errorf("downloading attachment: %w", err)
@@ -249,7 +252,46 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 
 var mediaHTTP = &http.Client{Timeout: 2 * time.Minute}
 
+// attachmentHostSuffixes lists the hosts server-provided attachment URLs may
+// point at. Anything else is refused so a crafted message cannot make the
+// client fetch from an arbitrary or local address.
+var attachmentHostSuffixes = []string{
+	"fbcdn.net", "facebook.com", "fbsbx.com", "messenger.com", "cdninstagram.com", "fb.com",
+}
+
+// attachmentHTTP is mediaHTTP plus a per-hop host and https check on redirects.
+var attachmentHTTP = &http.Client{
+	Timeout: 2 * time.Minute,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		return checkAttachmentURL(req.URL.String())
+	},
+}
+
+func checkAttachmentURL(raw string) error {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("bad attachment URL: %w", err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("refusing non-https attachment URL (host %q)", u.Hostname())
+	}
+	host := strings.ToLower(u.Hostname())
+	for _, suf := range attachmentHostSuffixes {
+		if host == suf || strings.HasSuffix(host, "."+suf) {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing attachment from unexpected host %q", host)
+}
+
 func downloadURL(ctx context.Context, url, mime string) ([]byte, error) {
+	return downloadURLWith(ctx, mediaHTTP, url, mime)
+}
+
+func downloadURLWith(ctx context.Context, client *http.Client, url, mime string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -261,7 +303,7 @@ func downloadURL(ctx context.Context, url, mime string) ([]byte, error) {
 	req.Header.Set("User-Agent", useragent.UserAgent)
 	req.Header.Set("Sec-Fetch-Mode", "no-cors")
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
-	resp, err := mediaHTTP.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

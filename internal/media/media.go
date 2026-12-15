@@ -179,7 +179,7 @@ func Convert(ctx context.Context, src, dst string, outArgs ...string) error {
 	if _, err := lookPath("ffmpeg"); err != nil {
 		return errors.New("ffmpeg is required to convert audio")
 	}
-	args := append([]string{"-y", "-loglevel", "error", "-i", src}, outArgs...)
+	args := append([]string{"-y", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", src}, outArgs...)
 	args = append(args, dst)
 	out, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput()
 	if err != nil {

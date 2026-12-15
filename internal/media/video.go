@@ -78,6 +78,7 @@ func ProbeVideo(ctx context.Context, path string) (VideoInfo, error) {
 		"-v", "error",
 		"-show_entries", "stream=codec_type,width,height,r_frame_rate:format=duration",
 		"-of", "json",
+		"-protocol_whitelist", "file,pipe",
 		"-i", path,
 	)
 	cmd.Stdin = nil
@@ -186,6 +187,7 @@ func extractPosterFrame(ctx context.Context, ffmpegPath, videoPath string, seek 
 		args = append(args, "-ss", formatFFmpegSeconds(seek))
 	}
 	args = append(args,
+		"-protocol_whitelist", "file,pipe",
 		"-i", videoPath,
 		"-frames:v", "1",
 		"-vf", posterScaleFilter,
@@ -271,6 +273,7 @@ func StartVideoStream(ctx context.Context, path string, width, height, fps int, 
 		args = append(args, "-ss", formatFFmpegSeconds(startAt))
 	}
 	args = append(args,
+		"-protocol_whitelist", "file,pipe",
 		"-i", path,
 		"-an", "-sn", "-dn",
 		"-f", "rawvideo",
