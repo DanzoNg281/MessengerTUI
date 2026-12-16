@@ -360,7 +360,11 @@ func overlay(base, pop []string, x, y int) []string {
 			left += strings.Repeat(" ", x-lw)
 		}
 		right := ansi.TruncateLeft(line, x+pw, "")
-		out[row] = left + "\x1b[0m" + pl + "\x1b[0m" + right
+		if strings.Contains(line, "\x1b]8;") {
+			out[row] = left + ansi.ResetHyperlink() + "\x1b[0m" + pl + ansi.ResetHyperlink() + "\x1b[0m" + right
+		} else {
+			out[row] = left + "\x1b[0m" + pl + "\x1b[0m" + right
+		}
 	}
 	return out
 }

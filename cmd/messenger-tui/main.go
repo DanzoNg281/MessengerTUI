@@ -270,6 +270,27 @@ func cmdWatch(ctx context.Context, paths session.Paths) {
 					refresh()
 				}
 				printMessage(e.Message, names[e.Message.ChatID])
+			case meta.ReactionEvent:
+				chatName := names[e.ChatID]
+				if chatName == "" {
+					refresh()
+					chatName = names[e.ChatID]
+				}
+				who := e.SenderName
+				if e.FromMe {
+					who = "me"
+				} else if who == "" {
+					who = strconv.FormatInt(e.SenderID, 10)
+				}
+				action := "reacted " + e.Emoji
+				if e.Emoji == "" {
+					action = "removed reaction"
+				}
+				if chatName != "" {
+					fmt.Printf("%s [%s] %s %s (%s)\n", e.Time.Local().Format("2006-01-02 15:04"), chatName, who, action, e.MessageID)
+				} else {
+					fmt.Printf("%s %s %s (%s)\n", e.Time.Local().Format("2006-01-02 15:04"), who, action, e.MessageID)
+				}
 			case meta.StatusEvent:
 				if e.Err != nil {
 					fmt.Fprintf(os.Stderr, "[%s] %v\n", e.Component, e.Err)
@@ -346,7 +367,37 @@ func printMessage(m meta.Message, chatName string) {
 	if chatName != "" {
 		prefix = fmt.Sprintf("[%s%s] ", chatName, lockSuffix(m.Encrypted))
 	}
-	fmt.Printf("%s %s%s: %s\n", m.Time.Local().Format("2006-01-02 15:04"), prefix, who, m.Text)
+	rx := formatCLIReactions(m.Reactions)
+	fmt.Printf("%s %s%s: %s%s\n", m.Time.Local().Format("2006-01-02 15:04"), prefix, who, m.Text, rx)
+}
+
+func formatCLIReactions(reactions []meta.Reaction) string {
+	if len(reactions) == 0 {
+		return ""
+	}
+	counts := map[string]int{}
+	var order []string
+	for _, r := range reactions {
+		if r.Emoji == "" {
+			continue
+		}
+		if _, ok := counts[r.Emoji]; !ok {
+			order = append(order, r.Emoji)
+		}
+		counts[r.Emoji]++
+	}
+	if len(order) == 0 {
+		return ""
+	}
+	var parts []string
+	for _, e := range order {
+		if n := counts[e]; n > 1 {
+			parts = append(parts, fmt.Sprintf("%s×%d", e, n))
+		} else {
+			parts = append(parts, e)
+		}
+	}
+	return " [" + strings.Join(parts, " ") + "]"
 }
 
 func lockSuffix(enc bool) string {

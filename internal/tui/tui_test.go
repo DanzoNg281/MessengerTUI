@@ -584,6 +584,33 @@ func TestBubbleHardwrapLongURL(t *testing.T) {
 	}
 }
 
+func primeKittyEncodes(m *Model) {
+	if m == nil || m.gfx == nil || m.gfx.caps.Mode != termimg.ModeKitty {
+		return
+	}
+	primeFrame := func(p placement, frame int) {
+		e := m.lookupPlacementEntry(p.key)
+		if e == nil || e.frameImage(frame) == nil {
+			return
+		}
+		id := m.gfx.kittyIDForFrame(e, frame)
+		if m.gfx.transmitted[id] || m.gfx.kittyPayloads[id] != "" {
+			return
+		}
+		delete(m.gfx.kittyEncoding, id)
+		if c := m.kittyEncodeCmd(p, frame); c != nil {
+			res, _ := m.update(c())
+			*m = res.(Model)
+		}
+	}
+	for _, p := range m.placements(m.visibleMedia()) {
+		primeFrame(p, p.frame)
+		if e := m.lookupPlacementEntry(p.key); e != nil && e.animated() && len(e.frames) > 0 {
+			primeFrame(p, (p.frame+1)%len(e.frames))
+		}
+	}
+}
+
 func TestKittyPopupClearingAndDuplicatePlacements(t *testing.T) {
 	m := testModel(100, 30, termimg.ModeKitty)
 	ch := m.chats[0]
@@ -608,6 +635,7 @@ func TestKittyPopupClearingAndDuplicatePlacements(t *testing.T) {
 	}
 
 	// Initial render schedules graphics sync.
+	primeKittyEncodes(&m)
 	if cmd := m.afterUpdate(); cmd == nil {
 		t.Fatal("expected initial afterUpdate to schedule graphics sync")
 	}

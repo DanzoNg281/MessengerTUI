@@ -445,6 +445,7 @@ func TestGifSearchOverlayIsolationAndKittyClear(t *testing.T) {
 	e.state = mediaReady
 	e.img = testImg(100, 100)
 
+	primeKittyEncodes(&m)
 	_ = m.afterUpdate()
 	_ = m.syncGraphics(m.gfx.seq)
 	if m.gfx.sig == "" {
@@ -601,6 +602,7 @@ func TestGifSearchPopupKittyAndSixelPlacements(t *testing.T) {
 			bgEntry.state = mediaReady
 			bgEntry.img = testImg(120, 90)
 
+			primeKittyEncodes(&m)
 			_ = m.afterUpdate()
 			bgRaw := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 			if !strings.Contains(bgRaw, "a=p,") || !strings.Contains(m.gfx.sig, bgKey) {
@@ -697,6 +699,7 @@ func TestGifSearchPopupKittyAndSixelPlacements(t *testing.T) {
 			}
 
 			// Sync Kitty graphics for static preview.
+			primeKittyEncodes(&m)
 			_ = m.afterUpdate()
 			rawStill := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 			wantPlaceStill := termimg.KittyPlace(stillEntry.kitty, 1, p.row, p.col, p.cols, p.rows)
@@ -717,6 +720,8 @@ func TestGifSearchPopupKittyAndSixelPlacements(t *testing.T) {
 			res, _ := m.Update(gifAnimPreviewMsg{seq: m.gif.previewSeq, key: gifAnimPreviewKey(g0), e: animEntry})
 			m = res.(Model)
 
+			primeKittyEncodes(&m)
+			_ = m.afterUpdate()
 			rawAnim0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 			id0 := animEntry.kittyIDs[0]
 			if id0 == 0 || !strings.Contains(rawAnim0, termimg.KittyPlace(id0, 1, p.row, p.col, p.cols, p.rows)) {
@@ -733,8 +738,10 @@ func TestGifSearchPopupKittyAndSixelPlacements(t *testing.T) {
 			id1 := animEntry.kittyIDs[1]
 			var swapRaw strings.Builder
 			for _, msg := range collectImmediateMsgs(tickCmd) {
-				if s := fmt.Sprint(msg); strings.Contains(s, "\x1b_G") {
-					swapRaw.WriteString(s)
+				if rm, ok := msg.(tea.RawMsg); ok {
+					if s := fmt.Sprint(rm.Msg); strings.Contains(s, "\x1b_G") {
+						swapRaw.WriteString(s)
+					}
 				}
 			}
 			if strings.Contains(swapRaw.String(), termimg.KittyClear) {
@@ -927,6 +934,8 @@ func TestPopupPreviewOverHelpManualAndRecorder(t *testing.T) {
 	if !m.gfx.animScheduled {
 		t.Fatal("animated GIF preview over showHelp must schedule animation timer")
 	}
+	primeKittyEncodes(&m)
+	_ = m.afterUpdate()
 	raw0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 	if !strings.Contains(raw0, termimg.KittyPlace(animEntry.kittyIDs[0], 1, places[0].row, places[0].col, places[0].cols, places[0].rows)) {
 		t.Fatalf("missing KittyPlace over showHelp: %q", raw0)

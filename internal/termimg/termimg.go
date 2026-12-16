@@ -187,6 +187,38 @@ func Scale(img image.Image, w, h int) *image.RGBA {
 	return dst
 }
 
+// ScaleRect crops img to sr (intersected with img.Bounds()) and resizes it to
+// exactly w x h pixels.
+func ScaleRect(img image.Image, sr image.Rectangle, w, h int) *image.RGBA {
+	b := img.Bounds()
+	src := sr.Intersect(b)
+	if src.Empty() {
+		src = b
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, max(w, 1), max(h, 1)))
+	draw.ApproxBiLinear.Scale(dst, dst.Bounds(), img, src, draw.Over, nil)
+	return dst
+}
+
+// CropRect computes the pixel source rectangle (x, y, w, h) relative to a
+// zero-origin imgW x imgH image when showing visRows rows starting at cropTop
+// out of fullRows total cell rows.
+func CropRect(imgW, imgH, cropTop, visRows, fullRows int) (x, y, w, h int) {
+	if imgW <= 0 || imgH <= 0 || visRows <= 0 || fullRows <= 0 {
+		return 0, 0, 0, 0
+	}
+	if cropTop <= 0 && visRows >= fullRows {
+		return 0, 0, imgW, imgH
+	}
+	cropTop = min(max(cropTop, 0), fullRows-1)
+	visRows = min(visRows, fullRows-cropTop)
+	y0 := (cropTop*imgH + fullRows/2) / fullRows
+	y1 := ((cropTop+visRows)*imgH + fullRows/2) / fullRows
+	y0 = min(max(y0, 0), imgH-1)
+	y1 = min(max(y1, y0+1), imgH)
+	return 0, y0, imgW, y1 - y0
+}
+
 // Shrink scales img down so neither side exceeds maxSide.
 func Shrink(img image.Image, maxSide int) image.Image {
 	b := img.Bounds()
@@ -341,7 +373,8 @@ func over(c color.RGBA) color.RGBA {
 // KittyTransmit uploads img as PNG under id without displaying it.
 func KittyTransmit(id uint32, img image.Image) (string, error) {
 	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(&buf, img); err != nil {
 		return "", err
 	}
 	data := base64.StdEncoding.EncodeToString(buf.Bytes())
@@ -416,6 +449,22 @@ func KittyPlace(id, placementID uint32, row, col, cols, rows int) string {
 		return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,p=%d,c=%d,r=%d,C=1,q=2\x1b\\\x1b8", row, col, id, placementID, cols, rows)
 	}
 	return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,c=%d,r=%d,C=1,q=2\x1b\\\x1b8", row, col, id, cols, rows)
+}
+
+// KittyPlaceCrop shows the source pixel rectangle (srcX, srcY, srcW, srcH) of
+// image id at 1-based screen row/col scaled to cols x rows cells, without moving
+// the cursor. When all source rectangle parameters are non-positive, it delegates
+// to KittyPlace.
+func KittyPlaceCrop(id, placementID uint32, row, col, cols, rows, srcX, srcY, srcW, srcH int) string {
+	if srcX <= 0 && srcY <= 0 && srcW <= 0 && srcH <= 0 {
+		return KittyPlace(id, placementID, row, col, cols, rows)
+	}
+	if placementID > 0 {
+		return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,p=%d,x=%d,y=%d,w=%d,h=%d,c=%d,r=%d,C=1,q=2\x1b\\\x1b8",
+			row, col, id, placementID, srcX, srcY, srcW, srcH, cols, rows)
+	}
+	return fmt.Sprintf("\x1b7\x1b[%d;%dH\x1b_Ga=p,i=%d,x=%d,y=%d,w=%d,h=%d,c=%d,r=%d,C=1,q=2\x1b\\\x1b8",
+		row, col, id, srcX, srcY, srcW, srcH, cols, rows)
 }
 
 // KittyClear removes all placements but keeps uploaded images.

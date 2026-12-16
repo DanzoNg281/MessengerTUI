@@ -103,6 +103,59 @@ func TestKittyTransmitChunks(t *testing.T) {
 	if p := KittyPlace(7, 0, 3, 5, 10, 4); p != "\x1b7\x1b[3;5H\x1b_Ga=p,i=7,c=10,r=4,C=1,q=2\x1b\\\x1b8" {
 		t.Fatalf("anonymous place = %q", p)
 	}
+	if p := KittyPlaceCrop(7, 1, 3, 5, 10, 4, 0, 0, 0, 0); p != KittyPlace(7, 1, 3, 5, 10, 4) {
+		t.Fatalf("uncropped KittyPlaceCrop = %q", p)
+	}
+	if p := KittyPlaceCrop(7, 1, 3, 5, 10, 2, 0, 60, 120, 60); p != "\x1b7\x1b[3;5H\x1b_Ga=p,i=7,p=1,x=0,y=60,w=120,h=60,c=10,r=2,C=1,q=2\x1b\\\x1b8" {
+		t.Fatalf("cropped place = %q", p)
+	}
+	if p := KittyPlaceCrop(7, 0, 3, 5, 10, 2, 10, 20, 80, 40); p != "\x1b7\x1b[3;5H\x1b_Ga=p,i=7,x=10,y=20,w=80,h=40,c=10,r=2,C=1,q=2\x1b\\\x1b8" {
+		t.Fatalf("cropped anonymous place = %q", p)
+	}
+}
+
+func TestCropRectAndScaleRect(t *testing.T) {
+	if x, y, w, h := CropRect(0, 100, 1, 2, 4); w != 0 || h != 0 || x != 0 || y != 0 {
+		t.Fatalf("invalid dims CropRect = (%d,%d,%d,%d)", x, y, w, h)
+	}
+	if x, y, w, h := CropRect(120, 160, 0, 8, 8); x != 0 || y != 0 || w != 120 || h != 160 {
+		t.Fatalf("uncropped CropRect = (%d,%d,%d,%d)", x, y, w, h)
+	}
+	// Top-cropped 4 of 8 rows from 160px tall -> second half [80..160].
+	if x, y, w, h := CropRect(120, 160, 4, 4, 8); x != 0 || y != 80 || w != 120 || h != 80 {
+		t.Fatalf("top-cropped CropRect = (%d,%d,%d,%d)", x, y, w, h)
+	}
+	// Bottom-cropped 3 of 8 rows from 160px tall -> [0..60].
+	if x, y, w, h := CropRect(120, 160, 0, 3, 8); x != 0 || y != 0 || w != 120 || h != 60 {
+		t.Fatalf("bottom-cropped CropRect = (%d,%d,%d,%d)", x, y, w, h)
+	}
+	// Clamps out-of-range cropTop/visRows and always returns at least 1px height.
+	if x, y, w, h := CropRect(50, 2, 99, 99, 8); x != 0 || y != 1 || w != 50 || h != 1 {
+		t.Fatalf("clamped CropRect = (%d,%d,%d,%d)", x, y, w, h)
+	}
+
+	// ScaleRect respects non-zero Bounds().Min when sampling the crop region.
+	src := image.NewRGBA(image.Rect(10, 20, 50, 60))
+	for y := 20; y < 60; y++ {
+		c := color.RGBA{R: 255, A: 255}
+		if y >= 40 {
+			c = color.RGBA{G: 255, A: 255}
+		}
+		for x := 10; x < 50; x++ {
+			src.SetRGBA(x, y, c)
+		}
+	}
+	sx, sy, sw, sh := CropRect(40, 40, 4, 4, 8)
+	sr := image.Rect(src.Bounds().Min.X+sx, src.Bounds().Min.Y+sy, src.Bounds().Min.X+sx+sw, src.Bounds().Min.Y+sy+sh)
+	scaled := ScaleRect(src, sr, 8, 4)
+	if got := scaled.RGBAAt(4, 2); got.G < 240 || got.R > 15 {
+		t.Fatalf("ScaleRect should sample lower green half, got %+v", got)
+	}
+	// Empty intersection falls back safely to full bounds.
+	fallback := ScaleRect(src, image.Rect(0, 0, 5, 5), 4, 4)
+	if b := fallback.Bounds(); b.Dx() != 4 || b.Dy() != 4 {
+		t.Fatalf("ScaleRect fallback bounds = %v", b)
+	}
 }
 
 func TestSixel(t *testing.T) {

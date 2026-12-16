@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -116,6 +117,7 @@ func spinTick() tea.Cmd {
 
 func (m Model) openPalette() (Model, tea.Cmd) {
 	cleanup := m.closeVideo()
+	m.resetVN()
 	m.pal = &palette{}
 	return m, cleanup
 }
@@ -135,6 +137,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		return m, cmd
 	case "search":
 		cleanup := m.closeVideo()
+		m.resetVN()
 		m.filtering = true
 		m.focus = focusSidebar
 		m.compose.Blur()
@@ -143,7 +146,9 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 	case "copy":
 		return m, m.copySelected()
 	case "open":
-		return m, m.openSelected(false)
+		return m, m.openSelectedAction(false)
+	case "react":
+		return m.openReactionPicker(nil)
 	case "more":
 		if m.client != nil && m.plain == connUp && !m.loadingMore {
 			m.loadingMore = true
@@ -167,13 +172,12 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		}
 		old := m.gfx.caps.Mode
 		m.gfx.caps.Mode = next[old]
-		m.gfx.sig = ""
-		m.gfx.layoutSig = ""
-		m.gfx.placedIDs = nil
-		m.gfx.placedFrames = nil
+		m.gfx.seq++
+		m.gfx.clearSyncState(true)
 		m.gfx.dirty = true
 		m.notice = "Images: " + m.gfx.caps.Mode.String()
 		if old == termimg.ModeKitty {
+			clear(m.gfx.kittyPayloads)
 			return m, tea.Batch(tea.Raw(termimg.KittyClear), tea.ClearScreen)
 		}
 		return m, tea.ClearScreen
@@ -194,6 +198,8 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		} else {
 			m.notice = "Video player: " + label
 		}
+	case "vietnamese":
+		m.cycleVietnamese()
 	case "keys":
 		cleanup := m.closeVideo()
 		m.showHelp, m.docTop = true, 0
@@ -217,6 +223,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 			m.applyComposeStyles()
 			m.gfx.resetRendered()
 		}
+		m.applyVietnameseConfig(cfg.EffectiveVietnameseInput())
 		m.rebuildRows()
 		m.notice = "Reloaded config.toml"
 	case "quit":
@@ -258,6 +265,9 @@ func (m *Model) copySelected() tea.Cmd {
 		return nil
 	}
 	text := msg.Body
+	if text == "" && len(msg.Links) > 0 && msg.Links[0].URL != "" {
+		text = msg.Links[0].URL
+	}
 	if text == "" {
 		text = msg.Text
 	}
@@ -276,7 +286,7 @@ func (m *Model) moveMessageSelection(d int, mediaOnly bool) {
 	st := m.state(ch.ID)
 	var idx []int
 	for i, msg := range st.msgs {
-		if !mediaOnly || len(msg.Media) > 0 {
+		if !mediaOnly || len(msg.Media) > 0 || len(msg.Links) > 0 {
 			idx = append(idx, i)
 		}
 	}
@@ -303,6 +313,74 @@ func (m *Model) moveMessageSelection(d int, mediaOnly bool) {
 		m.selAtt = mediaKey(msg.Media[0])
 	}
 	m.scrollToMessage(idx[next])
+}
+
+func standaloneMediaOf(msg meta.Message) []meta.Media {
+	used := map[int]bool{}
+	for _, lp := range msg.Links {
+		if lp.MediaIndex >= 0 && lp.MediaIndex < len(msg.Media) {
+			used[lp.MediaIndex] = true
+		}
+	}
+	var out []meta.Media
+	for i, md := range msg.Media {
+		if !used[i] {
+			out = append(out, md)
+		}
+	}
+	return out
+}
+
+func linkURLOf(msg meta.Message) string {
+	for _, lp := range msg.Links {
+		if lp.URL != "" {
+			return lp.URL
+		}
+	}
+	if urls := findInlineURLs(msg.Body); len(urls) > 0 {
+		return urls[0].url
+	}
+	if urls := findInlineURLs(msg.Text); len(urls) > 0 {
+		return urls[0].url
+	}
+	return ""
+}
+
+func (m *Model) openSelectedAction(external bool) tea.Cmd {
+	if msg, ok := m.selectedMessage(); ok {
+		standalone := standaloneMediaOf(msg)
+		if len(standalone) > 0 {
+			m.selAtt = mediaKey(standalone[0])
+			return m.openSelected(external)
+		}
+		if u := linkURLOf(msg); u != "" {
+			return m.openURL(u)
+		}
+		if len(msg.Media) > 0 {
+			m.selAtt = mediaKey(msg.Media[0])
+			return m.openSelected(external)
+		}
+	}
+	return m.openSelected(external)
+}
+
+func (m *Model) openURL(raw string) tea.Cmd {
+	raw = strings.TrimSpace(raw)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		m.errText = "Invalid URL"
+		return nil
+	}
+	fn := m.openURLFn
+	return func() tea.Msg {
+		var oerr error
+		if fn != nil {
+			oerr = fn(raw)
+		} else {
+			oerr = media.OpenExternal(raw)
+		}
+		return urlOpenedMsg{url: raw, err: oerr}
+	}
 }
 
 func (m *Model) scrollToMessage(i int) {
@@ -344,6 +422,7 @@ func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
 	}
 	cleanup := m.closeVideo()
 	m.closeGifSearch()
+	m.resetVN()
 	dir := m.lastDir[kind]
 	if dir == "" {
 		dir = defaultPickDir(kind)
@@ -501,6 +580,7 @@ func (m *Model) startVoice() tea.Cmd {
 		return nil
 	}
 	cleanup := m.closeVideo()
+	m.resetVN()
 	dir, err := media.CacheDir()
 	if err != nil {
 		m.errText = err.Error()
@@ -597,11 +677,12 @@ func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
 	}
 }
 
-// --- config: persist theme and video_player ---
+// --- config: persist theme, video_player, and vietnamese_input ---
 
 var (
-	themeLine       = regexp.MustCompile(`(?m)^\s*#?\s*theme\s*=.*$`)
-	videoPlayerLine = regexp.MustCompile(`(?m)^\s*#?\s*video_player\s*=.*$`)
+	themeLine           = regexp.MustCompile(`(?m)^[ \t]*#?[ \t]*theme[ \t]*=.*$`)
+	videoPlayerLine     = regexp.MustCompile(`(?m)^[ \t]*#?[ \t]*video_player[ \t]*=.*$`)
+	vietnameseInputLine = regexp.MustCompile(`(?m)^[ \t]*#?[ \t]*vietnamese_input[ \t]*=.*$`)
 )
 
 // saveThemeSetting writes `theme = "name"` into config.toml, replacing an
@@ -616,6 +697,13 @@ func WriteVideoPlayer(path, mode string) error {
 	return saveStringSetting(path, "video_player", mode, videoPlayerLine)
 }
 
+// WriteVietnameseInput writes `vietnamese_input = "mode"` into config.toml,
+// replacing an existing (even commented-out) vietnamese_input line or adding
+// one before the first table header.
+func WriteVietnameseInput(path, mode string) error {
+	return saveStringSetting(path, "vietnamese_input", mode, vietnameseInputLine)
+}
+
 func saveStringSetting(path, key, value string, re *regexp.Regexp) error {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -623,10 +711,17 @@ func saveStringSetting(path, key, value string, re *regexp.Regexp) error {
 	}
 	line := fmt.Sprintf("%s = %q", key, value)
 	s := string(data)
-	if loc := re.FindStringIndex(s); loc != nil {
+	preambleEnd := len(s)
+	if loc := tomlTableHeaderLine.FindStringIndex(s); loc != nil {
+		preambleEnd = loc[0]
+	}
+	if loc := re.FindStringIndex(s[:preambleEnd]); loc != nil {
 		s = s[:loc[0]] + line + s[loc[1]:]
 	} else {
 		s = line + "\n" + s
+	}
+	if !strings.HasSuffix(s, "\n") {
+		s += "\n"
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err

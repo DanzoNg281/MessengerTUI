@@ -26,12 +26,17 @@ import (
 )
 
 const (
-	imageRows         = 8 // inline photo height in rows
-	stickerRows       = 5
-	maxDownloads      = 3
-	maxDecodedSide    = 1280
-	maxGIFDecodedSide = 640
-	minAnimInterval   = 50 * time.Millisecond // ~20fps cap for smooth low-CPU animation
+	imageRows            = 8 // inline photo height in rows
+	linkPreviewRows      = 6 // inline link card thumbnail height in rows
+	stickerRows          = 5
+	maxDownloads         = 3
+	maxDecodedSide       = 1280
+	maxGIFDecodedSide    = 640
+	minAnimInterval      = 50 * time.Millisecond // ~20fps cap for smooth low-CPU animation
+	gfxSyncInterval      = 30 * time.Millisecond // non-starving throttle interval for graphics sync
+	gfxSettleDelay       = 25 * time.Millisecond // trailing settle threshold after recent layout change
+	maxKittyPayloadCache = 24
+	maxSixelCropCache    = 16
 )
 
 type mediaLoadState int
@@ -59,14 +64,34 @@ type mediaEntry struct {
 	blocks        map[[3]int][]string
 	sixel         map[[3]int]string
 	sixing        map[[3]int]bool
+	sixelCrop     map[[5]int]string
+	sixingCrop    map[[5]int]bool
 }
 
 func newMediaEntry() *mediaEntry {
 	return &mediaEntry{
-		blocks: map[[3]int][]string{},
-		sixel:  map[[3]int]string{},
-		sixing: map[[3]int]bool{},
+		blocks:     map[[3]int][]string{},
+		sixel:      map[[3]int]string{},
+		sixing:     map[[3]int]bool{},
+		sixelCrop:  map[[5]int]string{},
+		sixingCrop: map[[5]int]bool{},
 	}
+}
+
+func (e *mediaEntry) sixelFor(p placement, frame int) string {
+	if e == nil {
+		return ""
+	}
+	if p.isCropped() {
+		if e.sixelCrop == nil {
+			return ""
+		}
+		return e.sixelCrop[[5]int{frame, p.cols, p.rows, p.cropTop, p.fullRows}]
+	}
+	if e.sixel == nil {
+		return ""
+	}
+	return e.sixel[[3]int{frame, p.cols, p.rows}]
 }
 
 func (e *mediaEntry) animated() bool {
@@ -133,27 +158,46 @@ func (e *mediaEntry) halfBlocks(cols, rows int) []string {
 
 // gfx holds media state shared by all copies of the Model value.
 type gfx struct {
-	caps          termimg.Caps
-	entries       map[string]*mediaEntry
-	loading       int
-	nextID        uint32
-	transmitted   map[uint32]bool
-	sig           string   // placements currently on screen (including frame indices)
-	layoutSig     string   // placement geometry on screen (without frame indices)
-	placedIDs     []uint32 // last kitty image ID placed in each placement slot
-	placedFrames  []int    // last frame index drawn in each sixel placement slot
-	dirty         bool     // force a redraw even when sig is unchanged
-	seq           int
-	previews      map[string]*mediaEntry // file picker and GIPHY previews
-	spinning      bool
-	animSeq       int              // generation guard so animation ticks never multiply
-	animScheduled bool             // true while a tick for animSeq is in flight
-	animDue       time.Time        // target fire time of the scheduled animation tick
-	nowFn         func() time.Time // optional clock override for tests
+	caps             termimg.Caps
+	entries          map[string]*mediaEntry
+	loading          int
+	nextID           uint32
+	transmitted      map[uint32]bool
+	kittyEncoding    map[uint32]bool
+	kittyPayloads    map[uint32]string
+	kittyFailed      map[uint32]bool
+	sig              string          // placements currently on screen (including frame indices)
+	layoutSig        string          // placement geometry on screen (without frame indices)
+	pendingLayoutSig string          // target layoutSig while a sync tick is pending
+	placedIDs        []uint32        // last kitty image ID placed in each placement slot
+	placedFrames     []int           // last frame index placed in each placement slot
+	placedRects      []placementRect // last placed geometry per slot
+	cleared          bool            // true once active screen placements have been cleared
+	dirty            bool            // force a redraw even when sig is unchanged
+	seq              int
+	syncPending      bool
+	lastLayoutChange time.Time
+	previews         map[string]*mediaEntry // file picker and GIPHY previews
+	spinning         bool
+	animSeq          int              // generation guard so animation ticks never multiply
+	animScheduled    bool             // true while a tick for animSeq is in flight
+	animDue          time.Time        // target fire time of the scheduled animation tick
+	nowFn            func() time.Time // optional clock override for tests
 }
 
 // resetRendered forces pictures to be placed again after a restyle.
 func (g *gfx) resetRendered() { g.dirty = true }
+
+func (g *gfx) clearSyncState(cleared bool) {
+	g.sig = ""
+	g.layoutSig = ""
+	g.pendingLayoutSig = ""
+	g.placedIDs = nil
+	g.placedFrames = nil
+	g.placedRects = nil
+	g.syncPending = false
+	g.cleared = cleared
+}
 
 func (g *gfx) now() time.Time {
 	if g != nil && g.nowFn != nil {
@@ -162,9 +206,12 @@ func (g *gfx) now() time.Time {
 	return time.Now()
 }
 
-func (g *gfx) kittyID(e *mediaEntry) uint32 {
+func (g *gfx) kittyIDForFrame(e *mediaEntry, frame int) uint32 {
 	if e.animated() {
-		idx := e.currentFrameIdx()
+		idx := frame
+		if idx < 0 || idx >= len(e.frames) {
+			idx = 0
+		}
 		if len(e.kittyIDs) < len(e.frames) {
 			grown := make([]uint32, len(e.frames))
 			copy(grown, e.kittyIDs)
@@ -183,8 +230,20 @@ func (g *gfx) kittyID(e *mediaEntry) uint32 {
 	return e.kitty
 }
 
+func (g *gfx) kittyID(e *mediaEntry) uint32 {
+	return g.kittyIDForFrame(e, e.currentFrameIdx())
+}
+
 func newGfx(caps termimg.Caps) *gfx {
-	return &gfx{caps: caps, entries: map[string]*mediaEntry{}, transmitted: map[uint32]bool{}, previews: map[string]*mediaEntry{}}
+	return &gfx{
+		caps:          caps,
+		entries:       map[string]*mediaEntry{},
+		transmitted:   map[uint32]bool{},
+		kittyEncoding: map[uint32]bool{},
+		kittyPayloads: map[uint32]string{},
+		kittyFailed:   map[uint32]bool{},
+		previews:      map[string]*mediaEntry{},
+	}
 }
 
 func (g *gfx) entry(key string) *mediaEntry {
@@ -208,6 +267,32 @@ type placement struct {
 	key                  string
 	frame                int
 	row, col, cols, rows int
+	cropTop, fullRows    int
+}
+
+type placementRect struct {
+	key                  string
+	row, col, cols, rows int
+	cropTop, fullRows    int
+}
+
+func (p placement) isCropped() bool {
+	return p.fullRows > 0 && (p.cropTop > 0 || p.rows < p.fullRows)
+}
+
+func (p placement) rect() placementRect {
+	r := placementRect{
+		key:  p.key,
+		row:  p.row,
+		col:  p.col,
+		cols: p.cols,
+		rows: p.rows,
+	}
+	if p.isCropped() {
+		r.cropTop = p.cropTop
+		r.fullRows = p.fullRows
+	}
+	return r
 }
 
 // --- messages ---
@@ -222,10 +307,17 @@ type mediaReadyMsg struct {
 	then      string // "play", "open", "view", "video", "video-external" or ""
 }
 type sixelReadyMsg struct {
-	key   string
-	frame int
-	size  [2]int
-	seq   string
+	key      string
+	frame    int
+	size     [2]int
+	cropTop  int
+	fullRows int
+	seq      string
+}
+type kittyEncodedMsg struct {
+	id  uint32
+	seq string
+	err error
 }
 type gfxSyncMsg struct{ seq int }
 type animTickMsg struct {
@@ -308,6 +400,19 @@ func hasGIFHeader(path string) bool {
 	return s == "GIF87a" || s == "GIF89a"
 }
 
+func hasWebPHeader(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [12]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	return termimg.IsWebP(hdr[:])
+}
+
 func decodeImage(path string) (image.Image, []termimg.Frame, error) {
 	isGIFHdr := hasGIFHeader(path)
 	if isGIFHdr || strings.EqualFold(filepath.Ext(path), ".gif") {
@@ -323,6 +428,19 @@ func decodeImage(path string) (image.Image, []termimg.Frame, error) {
 			return nil, nil, fmt.Errorf("can't decode image: %w", err)
 		}
 		// Misnamed non-GIF file with .gif extension: fall through to static decoder.
+	}
+	isWebPHdr := hasWebPHeader(path)
+	if isWebPHdr || strings.EqualFold(filepath.Ext(path), ".webp") {
+		anim, err := termimg.DecodeWebP(path, maxGIFDecodedSide)
+		if err == nil && anim != nil && len(anim.Frames) > 0 {
+			if len(anim.Frames) > 1 {
+				return anim.Frames[0].Image, anim.Frames, nil
+			}
+			return termimg.Shrink(anim.Frames[0].Image, maxDecodedSide), nil, nil
+		}
+		if isWebPHdr {
+			return nil, nil, fmt.Errorf("can't decode image: %w", err)
+		}
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -541,6 +659,33 @@ func (m Model) videoLines(md meta.Media, e *mediaEntry, width int, prefix string
 	return lines
 }
 
+func (m Model) linkPreviewMediaLines(md meta.Media, width int) ([]string, int, int) {
+	if m.gfx.caps.Mode == termimg.ModeOff {
+		return nil, 0, 0
+	}
+	e := m.gfx.entries[mediaKey(md)]
+	switch {
+	case e != nil && e.state == mediaReady && e.img != nil:
+	case !md.Downloadable():
+		return nil, 0, 0
+	case e == nil || e.state == mediaIdle || e.state == mediaLoading:
+		return []string{m.st.Dim.Render(Icons.Photo + " loading preview…")}, 0, 0
+	default:
+		return nil, 0, 0
+	}
+	b := e.img.Bounds()
+	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(width, 4), linkPreviewRows, m.gfx.caps.CellW, m.gfx.caps.CellH)
+	if m.gfx.caps.Mode == termimg.ModeBlocks {
+		return e.halfBlocks(cols, rows), cols, rows
+	}
+	blank := strings.Repeat(" ", cols)
+	lines := make([]string, rows)
+	for i := range lines {
+		lines[i] = blank
+	}
+	return lines, cols, rows
+}
+
 func (m Model) imageSize(md meta.Media, e *mediaEntry, width int) (cols, rows int) {
 	rows = imageRows
 	if md.Kind == meta.MediaSticker {
@@ -612,37 +757,102 @@ type visibleSpan struct {
 	complete bool
 }
 
+type visibleLinkSpan struct {
+	span     LinkSpan
+	firstRow int
+	lastRow  int
+}
+
+type visibleReactionSpan struct {
+	span ReactionSpan
+	row  int
+}
+
+type visibleMsgRange struct {
+	msgIdx   int
+	firstRow int
+	lastRow  int
+}
+
 // visibleMedia lists attachments currently on screen in the open chat.
 func (m Model) visibleMedia() []visibleSpan {
+	vis, _, _, _ := m.visibleLayout()
+	return vis
+}
+
+func (m Model) visibleLayout() ([]visibleSpan, []visibleLinkSpan, []visibleReactionSpan, []visibleMsgRange) {
 	ch, ok := m.openChat()
 	if !ok || m.showHelp || m.showManual || m.fatal != "" || m.viewer != "" || m.video != nil || m.width == 0 {
-		return nil
+		return nil, nil, nil, nil
 	}
 	st := m.states[ch.ID]
 	if st == nil || !st.loaded {
-		return nil
+		return nil, nil, nil, nil
 	}
-	all, spans, prefix := m.messageLinesEx(ch, st)
+	all, layout, prefix := m.messageLinesLayout(ch, st)
 	msgH := m.msgAreaHeight()
 	off := min(st.offset, max(0, len(all)-msgH))
 	end := len(all) - off
 	start := max(0, end-msgH)
 	pad := msgH - (end - start)
-	var out []visibleSpan
-	for _, sp := range spans {
+
+	var outMedia []visibleSpan
+	for _, sp := range layout.Media {
 		s, e := sp.StartLine+prefix, sp.StartLine+prefix+sp.Lines
 		if e <= start || s >= end {
 			continue
 		}
 		md := st.msgs[sp.Msg].Media[sp.Att]
-		out = append(out, visibleSpan{
+		outMedia = append(outMedia, visibleSpan{
 			span:     sp,
 			md:       md,
 			firstRow: m.msgOriginRow() + pad + (s - start),
 			complete: s >= start && e <= end,
 		})
 	}
-	return out
+
+	var outLinks []visibleLinkSpan
+	for _, sp := range layout.Links {
+		s, e := sp.StartLine+prefix, sp.StartLine+prefix+sp.Lines
+		if e <= start || s >= end {
+			continue
+		}
+		outLinks = append(outLinks, visibleLinkSpan{
+			span:     sp,
+			firstRow: m.msgOriginRow() + pad + (s - start),
+			lastRow:  m.msgOriginRow() + pad + (e - 1 - start),
+		})
+	}
+
+	var outReact []visibleReactionSpan
+	for _, sp := range layout.Reactions {
+		r := sp.Line + prefix
+		if r < start || r >= end {
+			continue
+		}
+		outReact = append(outReact, visibleReactionSpan{
+			span: sp,
+			row:  m.msgOriginRow() + pad + (r - start),
+		})
+	}
+
+	var outMsgs []visibleMsgRange
+	for i := range st.msgs {
+		s := layout.Starts[i] + prefix
+		e := len(layout.Lines) + prefix
+		if i+1 < len(layout.Starts) {
+			e = layout.Starts[i+1] + prefix
+		}
+		if e <= start || s >= end {
+			continue
+		}
+		outMsgs = append(outMsgs, visibleMsgRange{
+			msgIdx:   i,
+			firstRow: m.msgOriginRow() + pad + (s - start),
+			lastRow:  m.msgOriginRow() + pad + (e - 1 - start),
+		})
+	}
+	return outMedia, outLinks, outReact, outMsgs
 }
 
 func (m Model) lookupPlacementEntry(key string) *mediaEntry {
@@ -755,7 +965,7 @@ func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
 		}
 		return nil
 	}
-	if m.vrec != nil || m.showHelp || m.showManual || m.video != nil {
+	if m.vrec != nil || m.react != nil || m.showHelp || m.showManual || m.video != nil {
 		return nil
 	}
 	if m.viewer != "" {
@@ -772,9 +982,8 @@ func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
 	}
 	var out []*mediaEntry
 	seen := map[*mediaEntry]bool{}
-	needComplete := m.gfx.caps.Mode == termimg.ModeKitty || m.gfx.caps.Mode == termimg.ModeSixel
 	for _, v := range vis {
-		if !isVisual(v.md) || (needComplete && !v.complete) {
+		if !isVisual(v.md) {
 			continue
 		}
 		e := m.gfx.entries[mediaKey(v.md)]
@@ -868,39 +1077,66 @@ func (m Model) afterUpdate() tea.Cmd {
 	}
 	if mode := m.gfx.caps.Mode; mode == termimg.ModeKitty || mode == termimg.ModeSixel {
 		places := m.placements(vis)
-		sig := placementSig(places)
-		layoutSig := placementLayoutSig(places)
-		switch {
-		case layoutSig != m.gfx.layoutSig || m.gfx.dirty:
-			m.gfx.seq++
-			seq := m.gfx.seq
-			if mode == termimg.ModeSixel {
-				// Repaint the text first so old pictures disappear.
-				cmds = append(cmds, tea.ClearScreen)
-			}
-			cmds = append(cmds, tea.Tick(40*time.Millisecond, func(time.Time) tea.Msg { return gfxSyncMsg{seq: seq} }))
-		case sig != m.gfx.sig:
-			// Layout is identical and only animated frames changed: update in place with zero flicker.
+		for _, p := range places {
+			e := m.lookupPlacementEntry(p.key)
 			if mode == termimg.ModeKitty {
-				if c := m.kittyFrameSync(places); c != nil {
+				if c := m.kittyEncodeCmd(p, p.frame); c != nil {
 					cmds = append(cmds, c)
+				}
+				if e != nil && e.animated() {
+					nextFrame := (p.frame + 1) % len(e.frames)
+					if c := m.kittyEncodeCmd(p, nextFrame); c != nil {
+						cmds = append(cmds, c)
+					}
 				}
 			} else {
-				if c := m.sixelFrameSync(places); c != nil {
-					cmds = append(cmds, c)
-				}
-			}
-		}
-		if mode == termimg.ModeSixel {
-			for _, p := range places {
 				if c := m.sixelCmd(p, p.frame); c != nil {
 					cmds = append(cmds, c)
 				}
-				if e := m.lookupPlacementEntry(p.key); e != nil && e.animated() {
+				if e != nil && e.animated() && !p.isCropped() {
 					nextFrame := (p.frame + 1) % len(e.frames)
 					if c := m.sixelCmd(p, nextFrame); c != nil {
 						cmds = append(cmds, c)
 					}
+				}
+			}
+		}
+
+		ready := m.readyPlacements(places)
+		sig := placementSig(ready)
+		layoutSig := placementLayoutSig(ready)
+		needSync := layoutSig != m.gfx.layoutSig || m.gfx.dirty || (m.gfx.cleared && len(ready) > 0)
+		switch {
+		case needSync:
+			shouldClear := !m.gfx.cleared && (m.placedRectsChanged(ready) || (m.gfx.dirty && (len(m.gfx.placedRects) > 0 || m.gfx.layoutSig != "")))
+			if shouldClear {
+				if mode == termimg.ModeKitty {
+					cmds = append(cmds, tea.Raw(termimg.KittyClear))
+				} else {
+					cmds = append(cmds, tea.ClearScreen)
+				}
+				m.gfx.cleared = true
+				m.gfx.placedRects = nil
+			}
+			if layoutSig != m.gfx.pendingLayoutSig || m.gfx.dirty {
+				m.gfx.pendingLayoutSig = layoutSig
+				m.gfx.lastLayoutChange = m.gfx.now()
+			}
+			if !m.gfx.syncPending {
+				m.gfx.seq++
+				seq := m.gfx.seq
+				m.gfx.syncPending = true
+				cmds = append(cmds, tea.Tick(gfxSyncInterval, func(time.Time) tea.Msg { return gfxSyncMsg{seq: seq} }))
+			}
+		case sig != m.gfx.sig:
+			// Layout is identical and only animated frames changed: update in place with zero flicker.
+			if mode == termimg.ModeKitty {
+				if c := m.kittyFrameSync(ready); c != nil {
+					cmds = append(cmds, c)
+				}
+			} else {
+				if c := m.sixelFrameSync(ready); c != nil {
+					cmds = append(cmds, c)
 				}
 			}
 		}
@@ -931,7 +1167,7 @@ func (m Model) placements(vis []visibleSpan) []placement {
 		}
 		return nil
 	}
-	if m.vrec != nil || m.showHelp || m.showManual || m.video != nil {
+	if m.vrec != nil || m.react != nil || m.showHelp || m.showManual || m.video != nil {
 		return nil
 	}
 	if m.viewer != "" {
@@ -949,9 +1185,14 @@ func (m Model) placements(vis []visibleSpan) []placement {
 			rows:  rows,
 		}}
 	}
+	if m.msgAreaHeight() <= 0 {
+		return nil
+	}
+	minRow := m.msgOriginRow()
+	maxRow := minRow + m.msgAreaHeight() - 1
 	var out []placement
 	for _, v := range vis {
-		if !v.complete || (!isVisual(v.md) && !isVideo(v.md)) {
+		if !isVisual(v.md) && !isVideo(v.md) {
 			continue
 		}
 		key := mediaKey(v.md)
@@ -959,15 +1200,34 @@ func (m Model) placements(vis []visibleSpan) []placement {
 		if e == nil || e.img == nil {
 			continue
 		}
-		cols, rows := m.imageSize(v.md, e, m.contentWidth())
-		out = append(out, placement{
+		col := m.msgOriginCol() + v.span.Col + 2
+		if v.span.ImgCol > 0 {
+			col = m.msgOriginCol() + v.span.ImgCol
+		}
+		cols, fullRows := v.span.ImgCols, v.span.ImgRows
+		if cols <= 0 || fullRows <= 0 {
+			cols, fullRows = m.imageSize(v.md, e, m.contentWidth())
+		}
+		visTop := max(v.firstRow, minRow)
+		visBot := min(v.firstRow+fullRows-1, maxRow)
+		if visTop > visBot {
+			continue
+		}
+		visRows := visBot - visTop + 1
+		cropTop := visTop - v.firstRow
+		p := placement{
 			key:   key,
 			frame: e.currentFrameIdx(),
-			row:   v.firstRow,
-			col:   m.msgOriginCol() + v.span.Col + 2,
+			row:   visTop,
+			col:   col,
 			cols:  cols,
-			rows:  rows,
-		})
+			rows:  visRows,
+		}
+		if cropTop > 0 || visRows < fullRows {
+			p.cropTop = cropTop
+			p.fullRows = fullRows
+		}
+		out = append(out, p)
 	}
 	return out
 }
@@ -975,7 +1235,11 @@ func (m Model) placements(vis []visibleSpan) []placement {
 func placementLayoutSig(ps []placement) string {
 	var b strings.Builder
 	for _, p := range ps {
-		fmt.Fprintf(&b, "%s@%d,%d,%d,%d;", p.key, p.row, p.col, p.cols, p.rows)
+		if p.isCropped() {
+			fmt.Fprintf(&b, "%s@%d,%d,%d,%d:%d/%d;", p.key, p.row, p.col, p.cols, p.rows, p.cropTop, p.fullRows)
+		} else {
+			fmt.Fprintf(&b, "%s@%d,%d,%d,%d;", p.key, p.row, p.col, p.cols, p.rows)
+		}
 	}
 	return b.String()
 }
@@ -983,9 +1247,153 @@ func placementLayoutSig(ps []placement) string {
 func placementSig(ps []placement) string {
 	var b strings.Builder
 	for _, p := range ps {
-		fmt.Fprintf(&b, "%s#%d@%d,%d,%d,%d;", p.key, p.frame, p.row, p.col, p.cols, p.rows)
+		if p.isCropped() {
+			fmt.Fprintf(&b, "%s#%d@%d,%d,%d,%d:%d/%d;", p.key, p.frame, p.row, p.col, p.cols, p.rows, p.cropTop, p.fullRows)
+		} else {
+			fmt.Fprintf(&b, "%s#%d@%d,%d,%d,%d;", p.key, p.frame, p.row, p.col, p.cols, p.rows)
+		}
 	}
 	return b.String()
+}
+
+func kittyPlaceFor(id, pid uint32, p placement, img image.Image) string {
+	if p.isCropped() && img != nil {
+		b := img.Bounds()
+		sx, sy, sw, sh := termimg.CropRect(b.Dx(), b.Dy(), p.cropTop, p.rows, p.fullRows)
+		if sw > 0 && sh > 0 {
+			return termimg.KittyPlaceCrop(id, pid, p.row, p.col, p.cols, p.rows, sx, sy, sw, sh)
+		}
+	}
+	return termimg.KittyPlace(id, pid, p.row, p.col, p.cols, p.rows)
+}
+
+func (m Model) kittyEncodeCmd(p placement, frame int) tea.Cmd {
+	e := m.lookupPlacementEntry(p.key)
+	if e == nil {
+		return nil
+	}
+	img := e.frameImage(frame)
+	if img == nil {
+		return nil
+	}
+	id := m.gfx.kittyIDForFrame(e, frame)
+	if m.gfx.transmitted[id] || m.gfx.kittyEncoding[id] || m.gfx.kittyFailed[id] || m.gfx.kittyPayloads[id] != "" {
+		return nil
+	}
+	if m.gfx.kittyEncoding == nil {
+		m.gfx.kittyEncoding = map[uint32]bool{}
+	}
+	m.gfx.kittyEncoding[id] = true
+	return func() tea.Msg {
+		seq, err := termimg.KittyTransmit(id, img)
+		return kittyEncodedMsg{id: id, seq: seq, err: err}
+	}
+}
+
+func (m Model) handleKittyEncoded(msg kittyEncodedMsg) (Model, tea.Cmd) {
+	delete(m.gfx.kittyEncoding, msg.id)
+	if msg.err != nil || msg.seq == "" {
+		if m.gfx.kittyFailed == nil {
+			m.gfx.kittyFailed = map[uint32]bool{}
+		}
+		m.gfx.kittyFailed[msg.id] = true
+		return m, nil
+	}
+	if m.gfx.caps.Mode != termimg.ModeKitty || m.gfx.transmitted[msg.id] {
+		return m, nil
+	}
+	if m.gfx.kittyPayloads == nil {
+		m.gfx.kittyPayloads = map[uint32]string{}
+	}
+	if len(m.gfx.kittyPayloads) >= maxKittyPayloadCache {
+		keep := map[uint32]bool{}
+		for _, p := range m.placements(m.visibleMedia()) {
+			e := m.lookupPlacementEntry(p.key)
+			if e == nil {
+				continue
+			}
+			keep[m.gfx.kittyIDForFrame(e, p.frame)] = true
+			if e.animated() && len(e.frames) > 0 {
+				keep[m.gfx.kittyIDForFrame(e, (p.frame+1)%len(e.frames))] = true
+			}
+		}
+		for k := range m.gfx.kittyPayloads {
+			if !keep[k] {
+				delete(m.gfx.kittyPayloads, k)
+			}
+		}
+	}
+	m.gfx.kittyPayloads[msg.id] = msg.seq
+	return m, nil
+}
+
+func (m Model) kittyReadyFor(e *mediaEntry, frame int) bool {
+	if e == nil || e.frameImage(frame) == nil {
+		return false
+	}
+	id := m.gfx.kittyIDForFrame(e, frame)
+	return m.gfx.transmitted[id] || m.gfx.kittyPayloads[id] != ""
+}
+
+func (m Model) readyPlacements(places []placement) []placement {
+	if len(places) == 0 || m.gfx == nil {
+		return nil
+	}
+	prevFrameByRect := map[placementRect]int{}
+	for i, r := range m.gfx.placedRects {
+		if i < len(m.gfx.placedFrames) {
+			prevFrameByRect[r] = m.gfx.placedFrames[i]
+		}
+	}
+	out := make([]placement, 0, len(places))
+	mode := m.gfx.caps.Mode
+	for _, p := range places {
+		e := m.lookupPlacementEntry(p.key)
+		if e == nil {
+			continue
+		}
+		switch mode {
+		case termimg.ModeKitty:
+			if m.kittyReadyFor(e, p.frame) {
+				out = append(out, p)
+				continue
+			}
+			if e.animated() {
+				if prev, ok := prevFrameByRect[p.rect()]; ok && m.kittyReadyFor(e, prev) {
+					p.frame = prev
+					out = append(out, p)
+				}
+			}
+		case termimg.ModeSixel:
+			if e.sixelFor(p, p.frame) != "" {
+				out = append(out, p)
+				continue
+			}
+			if e.animated() {
+				if prev, ok := prevFrameByRect[p.rect()]; ok && e.sixelFor(p, prev) != "" {
+					p.frame = prev
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func (m Model) placedRectsChanged(next []placement) bool {
+	if len(m.gfx.placedRects) == 0 {
+		return false
+	}
+	nextSet := make(map[placementRect]bool, len(next))
+	for _, p := range next {
+		nextSet[p.rect()] = true
+	}
+	for _, r := range m.gfx.placedRects {
+		if !nextSet[r] {
+			return true
+		}
+	}
+	return false
 }
 
 func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
@@ -996,6 +1404,28 @@ func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
 	img := e.frameImage(frame)
 	if img == nil {
 		return nil
+	}
+	cw, chh, key, size := m.gfx.caps.CellW, m.gfx.caps.CellH, p.key, [2]int{p.cols, p.rows}
+	if p.isCropped() {
+		if e.sixelCrop == nil {
+			e.sixelCrop = map[[5]int]string{}
+		}
+		if e.sixingCrop == nil {
+			e.sixingCrop = map[[5]int]bool{}
+		}
+		ckey := [5]int{frame, p.cols, p.rows, p.cropTop, p.fullRows}
+		if e.sixelCrop[ckey] != "" || e.sixingCrop[ckey] {
+			return nil
+		}
+		e.sixingCrop[ckey] = true
+		cropTop, fullRows := p.cropTop, p.fullRows
+		return func() tea.Msg {
+			b := img.Bounds()
+			sx, sy, sw, sh := termimg.CropRect(b.Dx(), b.Dy(), cropTop, size[1], fullRows)
+			sr := image.Rect(b.Min.X+sx, b.Min.Y+sy, b.Min.X+sx+sw, b.Min.Y+sy+sh)
+			scaled := termimg.ScaleRect(img, sr, size[0]*cw, size[1]*chh)
+			return sixelReadyMsg{key: key, frame: frame, size: size, cropTop: cropTop, fullRows: fullRows, seq: termimg.Sixel(scaled)}
+		}
 	}
 	if e.sixel == nil {
 		e.sixel = map[[3]int]string{}
@@ -1008,7 +1438,6 @@ func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
 		return nil
 	}
 	e.sixing[skey] = true
-	cw, chh, key, size := m.gfx.caps.CellW, m.gfx.caps.CellH, p.key, [2]int{p.cols, p.rows}
 	return func() tea.Msg {
 		scaled := termimg.Scale(img, size[0]*cw, size[1]*chh)
 		return sixelReadyMsg{key: key, frame: frame, size: size, seq: termimg.Sixel(scaled)}
@@ -1019,34 +1448,43 @@ func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
 func (m Model) kittyFrameSync(places []placement) tea.Cmd {
 	var b strings.Builder
 	ids := make([]uint32, len(places))
+	frames := make([]int, len(places))
+	rects := make([]placementRect, len(places))
 	copy(ids, m.gfx.placedIDs)
+	copy(frames, m.gfx.placedFrames)
 	for i, p := range places {
+		rects[i] = p.rect()
 		e := m.lookupPlacementEntry(p.key)
-		if e == nil || e.currentImage() == nil {
+		img := e.frameImage(p.frame)
+		if img == nil {
 			continue
 		}
-		id := m.gfx.kittyID(e)
+		id := m.gfx.kittyIDForFrame(e, p.frame)
 		oldID := ids[i]
 		if oldID == id {
 			continue
 		}
 		if !m.gfx.transmitted[id] {
-			tx, err := termimg.KittyTransmit(id, e.currentImage())
-			if err != nil {
+			payload := m.gfx.kittyPayloads[id]
+			if payload == "" {
 				continue
 			}
-			b.WriteString(tx)
+			b.WriteString(payload)
+			delete(m.gfx.kittyPayloads, id)
 			m.gfx.transmitted[id] = true
 		}
 		pid := uint32(i + 1)
-		b.WriteString(termimg.KittyPlace(id, pid, p.row, p.col, p.cols, p.rows))
+		b.WriteString(kittyPlaceFor(id, pid, p, img))
 		if oldID != 0 {
 			// Delete only the previous frame's placement (lowercase d=i keeps image data cached).
 			fmt.Fprintf(&b, "\x1b_Ga=d,d=i,i=%d,p=%d,q=2\x1b\\", oldID, pid)
 		}
 		ids[i] = id
+		frames[i] = p.frame
 	}
 	m.gfx.placedIDs = ids
+	m.gfx.placedFrames = frames
+	m.gfx.placedRects = rects
 	m.gfx.sig = placementSig(places)
 	if b.Len() == 0 {
 		return nil
@@ -1060,7 +1498,9 @@ func (m Model) sixelFrameSync(places []placement) tea.Cmd {
 	drawn := make([]placement, len(places))
 	copy(drawn, places)
 	frames := make([]int, len(places))
-	for i := range frames {
+	rects := make([]placementRect, len(places))
+	for i, p := range places {
+		rects[i] = p.rect()
 		if i < len(m.gfx.placedFrames) {
 			frames[i] = m.gfx.placedFrames[i]
 		} else {
@@ -1072,17 +1512,16 @@ func (m Model) sixelFrameSync(places []placement) tea.Cmd {
 			continue
 		}
 		e := m.lookupPlacementEntry(p.key)
-		if e != nil && e.sixel != nil {
-			if s := e.sixel[[3]int{p.frame, p.cols, p.rows}]; s != "" {
-				b.WriteString(termimg.SixelAt(s, p.row, p.col))
-				frames[i] = p.frame
-				continue
-			}
+		if s := e.sixelFor(p, p.frame); s != "" {
+			b.WriteString(termimg.SixelAt(s, p.row, p.col))
+			frames[i] = p.frame
+			continue
 		}
 		// Keep previous frame in sig so sixelReadyMsg triggers a draw once ready.
 		drawn[i].frame = frames[i]
 	}
 	m.gfx.placedFrames = frames
+	m.gfx.placedRects = rects
 	m.gfx.sig = placementSig(drawn)
 	if b.Len() == 0 {
 		return nil
@@ -1095,55 +1534,92 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 	if seq != m.gfx.seq || m.video != nil {
 		return nil
 	}
-	places := m.placements(m.visibleMedia())
+	m.gfx.syncPending = false
+	places := m.readyPlacements(m.placements(m.visibleMedia()))
 	var b strings.Builder
 	switch m.gfx.caps.Mode {
 	case termimg.ModeKitty:
 		b.WriteString(termimg.KittyClear)
-		ids := make([]uint32, len(places))
-		for i, p := range places {
-			e := m.lookupPlacementEntry(p.key)
-			if e == nil || e.currentImage() == nil {
-				continue
-			}
-			id := m.gfx.kittyID(e)
-			if !m.gfx.transmitted[id] {
-				tx, err := termimg.KittyTransmit(id, e.currentImage())
-				if err != nil {
-					continue
-				}
-				b.WriteString(tx)
-				m.gfx.transmitted[id] = true
-			}
-			b.WriteString(termimg.KittyPlace(id, uint32(i+1), p.row, p.col, p.cols, p.rows))
-			ids[i] = id
-		}
-		m.gfx.placedIDs = ids
-		m.gfx.sig = placementSig(places)
-		m.gfx.layoutSig = placementLayoutSig(places)
-		m.gfx.dirty = false
-	case termimg.ModeSixel:
-		drawn := places[:0:0]
-		var frames []int
+		drawn := make([]placement, 0, len(places))
+		ids := make([]uint32, 0, len(places))
+		frames := make([]int, 0, len(places))
+		rects := make([]placementRect, 0, len(places))
 		for _, p := range places {
 			e := m.lookupPlacementEntry(p.key)
-			if e != nil && e.sixel != nil {
-				if s := e.sixel[[3]int{p.frame, p.cols, p.rows}]; s != "" {
-					b.WriteString(termimg.SixelAt(s, p.row, p.col))
-					drawn = append(drawn, p)
-					frames = append(frames, p.frame)
+			img := e.frameImage(p.frame)
+			if img == nil {
+				continue
+			}
+			id := m.gfx.kittyIDForFrame(e, p.frame)
+			if !m.gfx.transmitted[id] {
+				payload := m.gfx.kittyPayloads[id]
+				if payload == "" {
+					continue
 				}
+				b.WriteString(payload)
+				delete(m.gfx.kittyPayloads, id)
+				m.gfx.transmitted[id] = true
+			}
+			pid := uint32(len(drawn) + 1)
+			b.WriteString(kittyPlaceFor(id, pid, p, img))
+			drawn = append(drawn, p)
+			ids = append(ids, id)
+			frames = append(frames, p.frame)
+			rects = append(rects, p.rect())
+		}
+		m.gfx.placedIDs = ids
+		m.gfx.placedFrames = frames
+		m.gfx.placedRects = rects
+		m.gfx.sig = placementSig(drawn)
+		m.gfx.layoutSig = placementLayoutSig(drawn)
+		m.gfx.pendingLayoutSig = m.gfx.layoutSig
+		m.gfx.cleared = len(drawn) == 0
+		m.gfx.dirty = false
+	case termimg.ModeSixel:
+		drawn := make([]placement, 0, len(places))
+		frames := make([]int, 0, len(places))
+		rects := make([]placementRect, 0, len(places))
+		for _, p := range places {
+			e := m.lookupPlacementEntry(p.key)
+			if s := e.sixelFor(p, p.frame); s != "" {
+				b.WriteString(termimg.SixelAt(s, p.row, p.col))
+				drawn = append(drawn, p)
+				frames = append(frames, p.frame)
+				rects = append(rects, p.rect())
 			}
 		}
 		m.gfx.placedFrames = frames
+		m.gfx.placedRects = rects
 		m.gfx.sig = placementSig(drawn)
 		m.gfx.layoutSig = placementLayoutSig(drawn)
+		m.gfx.pendingLayoutSig = m.gfx.layoutSig
+		m.gfx.cleared = len(drawn) == 0
 		m.gfx.dirty = false
 	}
 	if b.Len() == 0 {
 		return nil
 	}
 	return tea.Raw(b.String())
+}
+
+func (m Model) handleGfxSync(seq int) tea.Cmd {
+	if seq != m.gfx.seq || m.video != nil {
+		return nil
+	}
+	rawCmd := m.syncGraphics(seq)
+	if !m.gfx.cleared && !m.gfx.lastLayoutChange.IsZero() {
+		now := m.gfx.now()
+		if !now.Before(m.gfx.lastLayoutChange) && now.Sub(m.gfx.lastLayoutChange) < gfxSettleDelay {
+			m.gfx.seq++
+			settleSeq := m.gfx.seq
+			m.gfx.syncPending = true
+			settleCmd := tea.Tick(gfxSettleDelay, func(time.Time) tea.Msg {
+				return gfxSyncMsg{seq: settleSeq}
+			})
+			return tea.Batch(rawCmd, settleCmd)
+		}
+	}
+	return rawCmd
 }
 
 // --- full-size viewer ---

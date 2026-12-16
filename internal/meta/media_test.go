@@ -3,6 +3,8 @@ package meta
 import (
 	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,9 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
+	"go.mau.fi/whatsmeow/proto/waArmadilloBackupCommon"
+	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
 	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMediaTransport"
@@ -20,6 +25,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
+	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 
@@ -505,5 +511,227 @@ func TestSendVideoPlainAndE2EEEndToEnd(t *testing.T) {
 	chE2EE := findChat(t, c, 402)
 	if chE2EE.Snippet != "[video]" || chE2EE.Unread || chE2EE.UnreadCount != 0 {
 		t.Fatalf("recordOutgoing e2ee chat = %+v, want snippet=[video] read", chE2EE)
+	}
+}
+
+func TestConsumerMediaReceiverFetchSticker(t *testing.T) {
+	// Ancillary.ReceiverFetchID with unset dimensions defaults to 96x96.
+	stk1 := &waConsumerApplication.ConsumerApplication_StickerMessage{}
+	if err := stk1.Set(&waMediaTransport.StickerTransport{
+		Ancillary: &waMediaTransport.StickerTransport_Ancillary{ReceiverFetchID: proto.String("rf-111")},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msg1 := &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+				Content: &waConsumerApplication.ConsumerApplication_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content_StickerMessage{StickerMessage: stk1},
+				},
+			},
+		},
+	}
+	text, body, att := fbMessageContent(msg1)
+	if text != "[sticker]" || body != "" || len(att) != 1 {
+		t.Fatalf("rf ancillary sticker: text=%q body=%q att=%+v", text, body, att)
+	}
+	if a := att[0]; a.Kind != MediaSticker || !a.Downloadable() || a.Key() != "rf:rf-111" || a.Width != 96 || a.Height != 96 {
+		t.Fatalf("rf ancillary sticker att = %+v", a)
+	}
+
+	// Integral.ReceiverFetchID with explicit dimensions.
+	stk2 := &waConsumerApplication.ConsumerApplication_StickerMessage{}
+	if err := stk2.Set(&waMediaTransport.StickerTransport{
+		Integral:  &waMediaTransport.StickerTransport_Integral{ReceiverFetchID: proto.String("rf-222")},
+		Ancillary: &waMediaTransport.StickerTransport_Ancillary{Width: proto.Uint32(128), Height: proto.Uint32(128)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	msg2 := &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+				Content: &waConsumerApplication.ConsumerApplication_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content_StickerMessage{StickerMessage: stk2},
+				},
+			},
+		},
+	}
+	_, _, att2 := fbMessageContent(msg2)
+	if len(att2) != 1 || att2[0].Key() != "rf:rf-222" || att2[0].Width != 128 || !att2[0].Downloadable() {
+		t.Fatalf("rf integral sticker = %+v", att2)
+	}
+}
+
+func TestMediaPathReceiverFetchAndCaching(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	webpBytes := []byte{
+		82, 73, 70, 70, 28, 0, 0, 0, 87, 69, 66, 80,
+		86, 80, 56, 76, 15, 0, 0, 0, 47, 3, 192, 0, 0, 7, 16, 245, 143, 254, 7, 34, 162, 255, 1, 0,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/webp")
+		_, _ = w.Write(webpBytes)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(100)
+	hookCalls := 0
+	c.receiverFetchHook = func(_ context.Context, id string) (string, string, error) {
+		hookCalls++
+		return srv.URL + "/stk/" + id + ".webp", "image/webp", nil
+	}
+	md := Media{Kind: MediaSticker, key: "rf:test-99", receiverFetchID: "test-99"}
+	p1, err := c.MediaPath(context.Background(), md)
+	if err != nil {
+		t.Fatalf("MediaPath 1: %v", err)
+	}
+	if !strings.HasSuffix(p1, ".webp") || hookCalls != 1 {
+		t.Fatalf("p1=%q hookCalls=%d", p1, hookCalls)
+	}
+	got, err := os.ReadFile(p1)
+	if err != nil || !bytes.Equal(got, webpBytes) {
+		t.Fatalf("cached file mismatch: err=%v len=%d", err, len(got))
+	}
+
+	// Second call must hit local cache without calling receiverFetchHook again.
+	p2, err := c.MediaPath(context.Background(), md)
+	if err != nil || p2 != p1 || hookCalls != 1 {
+		t.Fatalf("cache hit failed: p2=%q err=%v hookCalls=%d", p2, err, hookCalls)
+	}
+}
+
+func TestPlainStickerFallbackAndThumbsUp(t *testing.T) {
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	c := newTestClient(100)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/primary" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte("PNGDATA"))
+	}))
+	defer srv.Close()
+
+	wm := &table.WrappedMessage{
+		LSInsertMessage: &table.LSInsertMessage{ThreadKey: 1, MessageId: "st-1", SenderId: 2},
+		Stickers: []*table.LSInsertStickerAttachment{{
+			PlayableUrl:         srv.URL + "/primary",
+			PlayableUrlMimeType: "image/png",
+			PreviewUrl:          srv.URL + "/fallback",
+			PreviewUrlMimeType:  "image/png",
+		}},
+	}
+	att := plainMediaOf(wm)
+	if len(att) != 1 || att[0].fallbackURL != srv.URL+"/fallback" {
+		t.Fatalf("plainMediaOf sticker = %+v", att)
+	}
+	p, err := c.MediaPath(context.Background(), att[0])
+	if err != nil {
+		t.Fatalf("MediaPath fallback failed: %v", err)
+	}
+	if got, _ := os.ReadFile(p); string(got) != "PNGDATA" {
+		t.Fatalf("fallback bytes = %q", string(got))
+	}
+
+	// Thumbs-up plain sticker without media URL renders as 👍.
+	c.mu.Lock()
+	thumbMsg := c.plainMessageLocked(&table.WrappedMessage{
+		LSInsertMessage: &table.LSInsertMessage{ThreadKey: 1, MessageId: "like-1", SenderId: 2, StickerId: 369239263222822},
+	})
+	c.mu.Unlock()
+	if thumbMsg.Text != "👍" || thumbMsg.Body != "👍" {
+		t.Fatalf("plain thumbs-up = %+v", thumbMsg)
+	}
+
+	// E2EE Armadillo CommonSticker renders as 👍.
+	likeType := waArmadilloApplication.Armadillo_Content_CommonSticker_LARGE_LIKE
+	armLike := &waArmadilloApplication.Armadillo{
+		Payload: &waArmadilloApplication.Armadillo_Payload{
+			Payload: &waArmadilloApplication.Armadillo_Payload_Content{
+				Content: &waArmadilloApplication.Armadillo_Content{
+					Content: &waArmadilloApplication.Armadillo_Content_CommonSticker_{
+						CommonSticker: &waArmadilloApplication.Armadillo_Content_CommonSticker{StickerType: &likeType},
+					},
+				},
+			},
+		},
+	}
+	if txt, _, _, _ := fbMessageContentWithLinks(armLike); txt != "👍" {
+		t.Fatalf("armadillo CommonSticker = %q, want 👍", txt)
+	}
+}
+
+func TestArchiveMessagePatchesDirectPathFromAttachments(t *testing.T) {
+	c := newTestClient(100)
+	stk := &waConsumerApplication.ConsumerApplication_StickerMessage{}
+	if err := stk.Set(&waMediaTransport.StickerTransport{
+		Integral: &waMediaTransport.StickerTransport_Integral{
+			Transport: &waMediaTransport.WAMediaTransport{
+				Integral: &waMediaTransport.WAMediaTransport_Integral{
+					FileSHA256: []byte{0x11, 0x22},
+				},
+				Ancillary: &waMediaTransport.WAMediaTransport_Ancillary{
+					ObjectID: proto.String("obj-99"),
+					Mimetype: proto.String("image/webp"),
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ca := &waConsumerApplication.ConsumerApplication{
+		Payload: &waConsumerApplication.ConsumerApplication_Payload{
+			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
+				Content: &waConsumerApplication.ConsumerApplication_Content{
+					Content: &waConsumerApplication.ConsumerApplication_Content_StickerMessage{StickerMessage: stk},
+				},
+			},
+		},
+	}
+	payload, err := proto.Marshal(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appBytes, err := proto.Marshal(&waMsgApplication.MessageApplication{
+		Payload: &waMsgApplication.MessageApplication_Payload{
+			Content: &waMsgApplication.MessageApplication_Payload_SubProtocol{
+				SubProtocol: &waMsgApplication.MessageApplication_SubProtocolPayload{
+					FutureProof: waCommon.FutureProofBehavior_PLACEHOLDER.Enum(),
+					SubProtocol: &waMsgApplication.MessageApplication_SubProtocolPayload_ConsumerMessage{
+						ConsumerMessage: &waCommon.SubProtocol{Payload: payload, Version: proto.Int32(whatsmeow.FBConsumerMessageVersion)},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dm := &securehistory.DecryptedMessage{
+		ID: "arch-stk-1",
+		Message: &securehistory.DecryptedProtobuf{
+			TimestampMS: 2000,
+			Message: &waArmadilloBackupMessage.BackupMessage{
+				Metadata: &waArmadilloBackupCommon.Metadata{
+					SenderID:    proto.String("201"),
+					MessageID:   proto.String("arch-stk-1"),
+					TimestampMS: proto.Int64(2000),
+				},
+				Payload: &waArmadilloBackupMessage.BackupMessage_EncryptedTransportMessage{
+					EncryptedTransportMessage: appBytes,
+				},
+			},
+		},
+		Attachments: []securehistory.ArchiveAttachment{{ObjectID: "obj-99", URL: "/direct/stk/99"}},
+	}
+	c.mu.Lock()
+	msg, ok := c.archiveMessageLocked(Chat{ID: 201, Encrypted: true}, dm)
+	c.mu.Unlock()
+	if !ok || len(msg.Media) != 1 {
+		t.Fatalf("archive sticker = ok=%v media=%+v", ok, msg.Media)
+	}
+	if msg.Media[0].transport.GetDirectPath() != "/direct/stk/99" {
+		t.Fatalf("DirectPath = %q, want /direct/stk/99", msg.Media[0].transport.GetDirectPath())
 	}
 }

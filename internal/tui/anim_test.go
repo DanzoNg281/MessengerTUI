@@ -314,6 +314,7 @@ func TestInlineGIFAnimationKittyAndSixel(t *testing.T) {
 		ge := m.gfx.entry(mediaKey(gifMD))
 
 		// Initial layout sync places static photo (p=1) and GIF frame 0 (p=2).
+		primeKittyEncodes(&m)
 		_ = m.afterUpdate()
 		syncCmd := m.syncGraphics(m.gfx.seq)
 		if syncCmd == nil {
@@ -344,8 +345,10 @@ func TestInlineGIFAnimationKittyAndSixel(t *testing.T) {
 		}
 		var tickRaw strings.Builder
 		for _, msg := range collectImmediateMsgs(cmd) {
-			if s := fmt.Sprint(msg); strings.Contains(s, "\x1b_G") {
-				tickRaw.WriteString(s)
+			if rm, ok := msg.(tea.RawMsg); ok {
+				if s := fmt.Sprint(rm.Msg); strings.Contains(s, "\x1b_G") {
+					tickRaw.WriteString(s)
+				}
 			}
 		}
 		got1 := tickRaw.String()
@@ -369,6 +372,7 @@ func TestInlineGIFAnimationKittyAndSixel(t *testing.T) {
 		}
 
 		// Tick through frame 2 and wrap back to frame 0: frame 0 must NOT re-transmit.
+		primeKittyEncodes(&m)
 		now = now.Add(100 * time.Millisecond)
 		res, _ = m.Update(animTickMsg{seq: m.gfx.animSeq, at: now})
 		m = res.(Model)
@@ -385,8 +389,10 @@ func TestInlineGIFAnimationKittyAndSixel(t *testing.T) {
 		}
 		var wrapRaw strings.Builder
 		for _, msg := range collectImmediateMsgs(cmd) {
-			if s := fmt.Sprint(msg); strings.Contains(s, "\x1b_G") {
-				wrapRaw.WriteString(s)
+			if rm, ok := msg.(tea.RawMsg); ok {
+				if s := fmt.Sprint(rm.Msg); strings.Contains(s, "\x1b_G") {
+					wrapRaw.WriteString(s)
+				}
 			}
 		}
 		if strings.Contains(wrapRaw.String(), "a=t,") {
@@ -542,6 +548,7 @@ func TestViewerGIFAnimationAndSpacePause(t *testing.T) {
 	// Kitty mode also animates centered viewer placement with distinct frame IDs.
 	m.gfx.caps.Mode = termimg.ModeKitty
 	m.gfx.sig, m.gfx.layoutSig, m.gfx.placedIDs, m.gfx.dirty = "", "", nil, true
+	primeKittyEncodes(&m)
 	_ = m.afterUpdate()
 	rawInit := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 	if !strings.Contains(rawInit, fmt.Sprintf("a=p,i=%d,p=1,", e.kittyIDs[2])) {
@@ -555,7 +562,7 @@ func TestViewerGIFAnimationAndSpacePause(t *testing.T) {
 	}
 	foundSwap := false
 	for _, msg := range collectImmediateMsgs(cmd) {
-		if strings.Contains(fmt.Sprint(msg), fmt.Sprintf("a=p,i=%d,p=1,", e.kittyIDs[0])) {
+		if rm, ok := msg.(tea.RawMsg); ok && strings.Contains(fmt.Sprint(rm.Msg), fmt.Sprintf("a=p,i=%d,p=1,", e.kittyIDs[0])) {
 			foundSwap = true
 		}
 	}
@@ -981,6 +988,7 @@ func TestPickerPopupKittySixelAndAnimatedGIF(t *testing.T) {
 			bgEntry := m.gfx.entry(mediaKey(bgMD))
 			bgEntry.state = mediaReady
 			bgEntry.img = testImg(80, 80)
+			primeKittyEncodes(&m)
 			_ = m.afterUpdate()
 			_ = m.syncGraphics(m.gfx.seq)
 
@@ -1031,6 +1039,8 @@ func TestPickerPopupKittySixelAndAnimatedGIF(t *testing.T) {
 				t.Fatalf("pickPhoto metadata missing below image:\n%s", belowPhoto)
 			}
 			photoEntry := m.gfx.previews[photoPath]
+			primeKittyEncodes(&m)
+			_ = m.afterUpdate()
 			rawPhoto := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 			if !strings.Contains(rawPhoto, termimg.KittyPlace(photoEntry.kitty, 1, p.row, p.col, p.cols, p.rows)) {
 				t.Fatalf("pickPhoto KittyPlace mismatch: %q", rawPhoto)
@@ -1069,6 +1079,8 @@ func TestPickerPopupKittySixelAndAnimatedGIF(t *testing.T) {
 			if len(gPlaces) != 1 || gPlaces[0].row != gRow || gPlaces[0].col != gCol || gPlaces[0].cols != gCols || gPlaces[0].rows != gRows {
 				t.Fatalf("pickGIF placement %+v != (%d,%d %dx%d)", gPlaces, gRow, gCol, gCols, gRows)
 			}
+			primeKittyEncodes(&m)
+			_ = m.afterUpdate()
 			rawGIF0 := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 			gid0 := gifEntry.kittyIDs[0]
 			if gid0 == 0 || !strings.Contains(rawGIF0, termimg.KittyPlace(gid0, 1, gRow, gCol, gCols, gRows)) {
@@ -1085,8 +1097,10 @@ func TestPickerPopupKittySixelAndAnimatedGIF(t *testing.T) {
 			gid1 := gifEntry.kittyIDs[1]
 			var gifSwap strings.Builder
 			for _, msg := range collectImmediateMsgs(tickCmd) {
-				if s := fmt.Sprint(msg); strings.Contains(s, "\x1b_G") {
-					gifSwap.WriteString(s)
+				if rm, ok := msg.(tea.RawMsg); ok {
+					if s := fmt.Sprint(rm.Msg); strings.Contains(s, "\x1b_G") {
+						gifSwap.WriteString(s)
+					}
 				}
 			}
 			if strings.Contains(gifSwap.String(), termimg.KittyClear) || !strings.Contains(gifSwap.String(), termimg.KittyPlace(gid1, 1, gRow, gCol, gCols, gRows)) {
@@ -1145,6 +1159,8 @@ func TestPickerPopupKittySixelAndAnimatedGIF(t *testing.T) {
 				}
 			}
 			vidEntry := m.gfx.previews[vidPath]
+			primeKittyEncodes(&m)
+			_ = m.afterUpdate()
 			rawVid := fmt.Sprint(m.syncGraphics(m.gfx.seq)())
 			if !strings.Contains(rawVid, termimg.KittyPlace(vidEntry.kitty, 1, vRow, vCol, vCols, vRows)) {
 				t.Fatalf("pickVideo KittyPlace mismatch: %q", rawVid)

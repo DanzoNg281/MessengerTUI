@@ -88,6 +88,7 @@ func (g *gifSearch) cancelAnim() {
 }
 
 func (m *Model) closeGifSearch() {
+	m.resetVN()
 	if m.gif != nil {
 		m.gif.cancelAnim()
 		m.gif = nil
@@ -140,6 +141,12 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	ti := textinput.New()
 	ti.Prompt = Icons.Search + " "
 	ti.Placeholder = "Search GIPHY or paste a giphy.com link…"
+	ti.SetVirtualCursor(false)
+	tiStyles := ti.Styles()
+	tiStyles.Cursor.Color = nil
+	tiStyles.Cursor.Shape = tea.CursorBar
+	tiStyles.Cursor.Blink = true
+	ti.SetStyles(tiStyles)
 	focusCmd := ti.Focus()
 
 	cleanup := m.closeVideo()
@@ -147,6 +154,10 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	m.picker = nil
 	gc := m.giphyClient()
 	gs := &gifSearch{input: ti}
+	if m.width > 0 {
+		_, _, _, _, listW, _, _, _ := m.gifBoxGeometry()
+		gs.input.SetWidth(max(listW-4, 8))
+	}
 	m.gif = gs
 	m.errText = ""
 	if !gc.HasAPIKey() {
@@ -496,6 +507,9 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	k := msg.String()
 	page := max(min(26, m.height-2)-8, 1)
 	switch k {
+	case "ctrl+\\":
+		m.toggleVietnamese()
+		return m, nil
 	case "esc":
 		m.closeGifSearch()
 		return m, nil
@@ -541,12 +555,13 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		return m, nil
 	}
 	var inputCmd tea.Cmd
-	gs.input, inputCmd = gs.input.Update(msg)
+	gs.input, inputCmd = m.updateGifInputKey(gs.input, msg)
 	m, changeCmd := m.onGifInputChanged()
 	return m, tea.Batch(inputCmd, changeCmd)
 }
 
 func (m Model) handleGifPaste(msg tea.PasteMsg) (Model, tea.Cmd) {
+	m.resetVN()
 	gs := m.gif
 	text := strings.TrimSpace(sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")))
 	if text == "" {
