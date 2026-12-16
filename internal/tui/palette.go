@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/sahilm/fuzzy"
 )
 
@@ -81,9 +82,18 @@ type palette struct {
 
 func (p *palette) items() []Command { return FilterCommands(p.query) }
 
-// key handles a key press. It returns the command to run, if any, and
+// key handles a key press by name. It returns the command to run, if any, and
 // whether the palette should close.
 func (p *palette) key(k string) (cmd *Command, closePalette bool) {
+	return p.keyWithText(k, "", 0)
+}
+
+// handleKey handles a Bubble Tea KeyPressMsg, including multi-rune IME commits.
+func (p *palette) handleKey(msg tea.KeyPressMsg) (cmd *Command, closePalette bool) {
+	return p.keyWithText(msg.String(), msg.Text, msg.Mod)
+}
+
+func (p *palette) keyWithText(k, text string, mod tea.KeyMod) (cmd *Command, closePalette bool) {
 	items := p.items()
 	switch k {
 	case "esc", "ctrl+c", "ctrl+space", "ctrl+@":
@@ -117,18 +127,31 @@ func (p *palette) key(k string) (cmd *Command, closePalette bool) {
 		p.sel, p.top = 0, 0
 		return nil, false
 	}
-	if !p.searching && p.query == "" {
+	if !p.searching && p.query == "" && mod&(tea.ModCtrl|tea.ModAlt) == 0 {
 		if c, ok := CommandByKey(k); ok {
 			return &c, true
 		}
 	}
-	if k == "space" {
-		k = " "
-	}
-	if len([]rune(k)) == 1 {
+	if ins := printableKeyText(k, text, mod); ins != "" {
 		p.searching = true
-		p.query += k
+		p.query += ins
 		p.sel, p.top = 0, 0
 	}
 	return nil, false
+}
+
+func printableKeyText(k, text string, mod tea.KeyMod) string {
+	if mod&(tea.ModCtrl|tea.ModAlt) != 0 {
+		return ""
+	}
+	if text != "" {
+		return sanitize(strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", " "), "\n", " "))
+	}
+	if k == "space" {
+		return " "
+	}
+	if len([]rune(k)) == 1 {
+		return k
+	}
+	return ""
 }

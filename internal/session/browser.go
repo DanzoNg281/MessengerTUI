@@ -31,6 +31,10 @@ func BrowserLogin(ctx context.Context, p Paths, status func(string)) (*Session, 
 		chromedp.NoDefaultBrowserCheck,
 		chromedp.UserDataDir(p.ProfileDir),
 		chromedp.VisibleWindow,
+		chromedp.Flag("disable-component-update", true),
+		chromedp.Flag("disable-background-networking", true),
+		chromedp.Flag("disable-default-apps", true),
+		chromedp.Flag("no-pings", true),
 	}
 	if exe := os.Getenv("MESSENGER_TUI_BROWSER"); exe != "" {
 		opts = append(opts, chromedp.ExecPath(exe))

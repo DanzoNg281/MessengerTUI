@@ -217,9 +217,12 @@ func bubble(text string, mine, selected bool, width, maxW int, st Styles) []stri
 			}
 		}
 	}
+	widths := make([]int, len(body))
 	inner := 0
-	for _, l := range body {
-		inner = max(inner, ansi.StringWidth(l))
+	for i, l := range body {
+		w := ansi.StringWidth(l)
+		widths[i] = w
+		inner = max(inner, w)
 	}
 	marker := "  "
 	if selected {
@@ -230,7 +233,7 @@ func bubble(text string, mine, selected bool, width, maxW int, st Styles) []stri
 	}
 	out := make([]string, len(body))
 	for i, l := range body {
-		cell := style.Render(" " + l + strings.Repeat(" ", inner-ansi.StringWidth(l)) + " ")
+		cell := style.Render(" " + l + strings.Repeat(" ", inner-widths[i]) + " ")
 		if mine {
 			pad := max(0, width-(inner+2)-2)
 			out[i] = strings.Repeat(" ", pad) + cell + marker

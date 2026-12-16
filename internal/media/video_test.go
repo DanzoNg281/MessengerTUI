@@ -465,7 +465,7 @@ func TestPlayVideoExternalMocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlayVideoExternal(ffplay): %v", err)
 	}
-	wantFFplay := []string{"/usr/bin/ffplay", "-autoexit", "-loglevel", "error", "-window_title", "My Video", "/tmp/clip.mp4"}
+	wantFFplay := []string{"/usr/bin/ffplay", "-autoexit", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-window_title", "My Video", "/tmp/clip.mp4"}
 	if !slices.Equal(cmd.Args, wantFFplay) {
 		t.Fatalf("ffplay args = %q, want %q", cmd.Args, wantFFplay)
 	}
@@ -475,7 +475,7 @@ func TestPlayVideoExternalMocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlayVideoExternal(default title): %v", err)
 	}
-	wantDefault := []string{"/usr/bin/ffplay", "-autoexit", "-loglevel", "error", "-window_title", "vacation.mp4", "/tmp/vacation.mp4"}
+	wantDefault := []string{"/usr/bin/ffplay", "-autoexit", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-window_title", "vacation.mp4", "/tmp/vacation.mp4"}
 	if !slices.Equal(cmd.Args, wantDefault) {
 		t.Fatalf("ffplay default-title args = %q, want %q", cmd.Args, wantDefault)
 	}
@@ -532,7 +532,7 @@ func TestPlayAudioAtMocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlayAudioAt(ffplay negative): %v", err)
 	}
-	wantZero := []string{"/usr/bin/ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", "0", "/tmp/clip.mp4"}
+	wantZero := []string{"/usr/bin/ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-protocol_whitelist", "file,pipe", "-ss", "0", "/tmp/clip.mp4"}
 	if !slices.Equal(cmd.Args, wantZero) {
 		t.Fatalf("ffplay args = %q, want %q", cmd.Args, wantZero)
 	}
@@ -541,7 +541,7 @@ func TestPlayAudioAtMocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlayAudioAt(ffplay): %v", err)
 	}
-	wantSeek := []string{"/usr/bin/ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", "3.5", "/tmp/clip.mp4"}
+	wantSeek := []string{"/usr/bin/ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", "-protocol_whitelist", "file,pipe", "-ss", "3.5", "/tmp/clip.mp4"}
 	if !slices.Equal(cmd.Args, wantSeek) {
 		t.Fatalf("ffplay seek args = %q, want %q", cmd.Args, wantSeek)
 	}

@@ -10,6 +10,7 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -227,7 +228,6 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
 		return path, nil
 	}
-	var data []byte
 	if m.transport != nil {
 		c.e2eeMu.Lock()
 		cli := c.e2ee
@@ -235,22 +235,27 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 		if cli == nil {
 			return "", errors.New("encrypted chats aren't connected yet")
 		}
-		data, err = cli.DownloadFB(ctx, m.transport, m.waType)
-	} else {
-		if err = checkAttachmentURL(m.url); err == nil {
-			data, err = downloadURLWith(ctx, attachmentHTTP, m.url, m.MimeType)
+		data, derr := cli.DownloadFB(ctx, m.transport, m.waType)
+		if derr != nil {
+			return "", fmt.Errorf("downloading attachment: %w", derr)
 		}
+		if err := media.WriteFileAtomic(path, data); err != nil {
+			return "", err
+		}
+		return path, nil
 	}
+	if m.url == "local" {
+		return "", errors.New("local attachment is no longer in cache")
+	}
+	if err := checkAttachmentURL(m.url); err != nil {
+		return "", fmt.Errorf("downloading attachment: %w", err)
+	}
+	dst, err := downloadURLToFile(ctx, attachmentHTTP, m.url, m.MimeType, dir, func(string) string { return path }, MaxMediaSize)
 	if err != nil {
 		return "", fmt.Errorf("downloading attachment: %w", err)
 	}
-	if err := media.WriteFileAtomic(path, data); err != nil {
-		return "", err
-	}
-	return path, nil
+	return dst, nil
 }
-
-var mediaHTTP = &http.Client{Timeout: 2 * time.Minute}
 
 // attachmentHostSuffixes lists the hosts server-provided attachment URLs may
 // point at. Anything else is refused so a crafted message cannot make the
@@ -259,7 +264,7 @@ var attachmentHostSuffixes = []string{
 	"fbcdn.net", "facebook.com", "fbsbx.com", "messenger.com", "cdninstagram.com", "fb.com",
 }
 
-// attachmentHTTP is mediaHTTP plus a per-hop host and https check on redirects.
+// attachmentHTTP applies a per-hop host and https check on redirects.
 var attachmentHTTP = &http.Client{
 	Timeout: 2 * time.Minute,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -287,14 +292,78 @@ func checkAttachmentURL(raw string) error {
 	return fmt.Errorf("refusing attachment from unexpected host %q", host)
 }
 
-func downloadURL(ctx context.Context, url, mime string) ([]byte, error) {
-	return downloadURLWith(ctx, mediaHTTP, url, mime)
+func checkFetchURL(raw string) error {
+	u, err := neturl.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("bad URL: %w", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return fmt.Errorf("refusing non-http(s) URL scheme %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return errors.New("refusing URL with empty host")
+	}
+	return nil
 }
 
-func downloadURLWith(ctx context.Context, client *http.Client, url, mime string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func isBlockedFetchIP(ip net.IP) bool {
+	return ip == nil || !ip.IsGlobalUnicast() ||
+		ip.IsLoopback() || ip.IsPrivate() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified()
+}
+
+var fetchDialer = &net.Dialer{
+	Timeout:   30 * time.Second,
+	KeepAlive: 30 * time.Second,
+}
+
+var fetchHTTP = &http.Client{
+	Timeout: 2 * time.Minute,
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil {
+				return nil, err
+			}
+			for _, ip := range ips {
+				if isBlockedFetchIP(ip.IP) {
+					return nil, fmt.Errorf("refusing connection to non-public IP %s", ip.IP)
+				}
+			}
+			for _, ip := range ips {
+				conn, derr := fetchDialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				err = derr
+			}
+			if err == nil {
+				err = errors.New("no addresses returned for host")
+			}
+			return nil, err
+		},
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		return checkFetchURL(req.URL.String())
+	},
+}
+
+func downloadURLToFile(ctx context.Context, client *http.Client, rawURL, mime, dstDir string, finalPath func(sniffMIME string) string, maxBytes int64) (string, error) {
+	if maxBytes <= 0 {
+		return "", errors.New("download size limit must be positive")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	req.Header.Set("Accept", "*/*")
 	if strings.HasPrefix(mime, "image/") {
@@ -305,20 +374,96 @@ func downloadURLWith(ctx context.Context, client *http.Client, url, mime string)
 	req.Header.Set("Sec-Fetch-Site", "cross-site")
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d (the link may have expired; reopen the chat)", resp.StatusCode)
+		return "", fmt.Errorf("HTTP %d (the link may have expired; reopen the chat)", resp.StatusCode)
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, MaxMediaSize))
+	if resp.ContentLength > maxBytes {
+		return "", fmt.Errorf("attachment is too large (%d bytes, limit %d)", resp.ContentLength, maxBytes)
+	}
+
+	var head [512]byte
+	headLimit := len(head)
+	if maxBytes < int64(len(head)) {
+		headLimit = int(maxBytes) + 1
+	}
+	n, err := io.ReadFull(resp.Body, head[:headLimit])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return "", err
+	}
+	if int64(n) > maxBytes {
+		return "", fmt.Errorf("attachment exceeds %d byte limit", maxBytes)
+	}
+	sniff := http.DetectContentType(head[:n])
+
+	f, err := os.CreateTemp(dstDir, ".dl-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if n > 0 {
+		if _, err := f.Write(head[:n]); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+	}
+	remaining := maxBytes - int64(n) + 1
+	written, err := io.Copy(f, io.LimitReader(resp.Body, remaining))
+	if err != nil {
+		_ = f.Close()
+		return "", err
+	}
+	if int64(n)+written > maxBytes {
+		_ = f.Close()
+		return "", fmt.Errorf("attachment exceeds %d byte limit", maxBytes)
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	dst := finalPath(sniff)
+	if err := os.Rename(tmp, dst); err != nil {
+		return "", err
+	}
+	cleanup = false
+	return dst, nil
+}
+
+func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() > maxBytes {
+		return nil, fmt.Errorf("%s is too large (%d bytes, limit %d)", filepath.Base(path), st.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s is too large (exceeds %d byte limit)", filepath.Base(path), maxBytes)
+	}
+	return data, nil
 }
 
 // --- sending ---
 
 // SendImage sends a photo from a local file.
 func (c *Client) SendImage(ctx context.Context, chat Chat, path string) (Message, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxMediaSize)
 	if err != nil {
 		return Message{}, err
 	}
@@ -333,7 +478,7 @@ func (c *Client) SendImage(ctx context.Context, chat Chat, path string) (Message
 
 // SendVoice sends a voice clip (AAC in MP4, "audio/mp4").
 func (c *Client) SendVoice(ctx context.Context, chat Chat, path string, duration time.Duration, waveform []byte) (Message, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxMediaSize)
 	if err != nil {
 		return Message{}, err
 	}
@@ -343,7 +488,7 @@ func (c *Client) SendVoice(ctx context.Context, chat Chat, path string, duration
 
 // SendGIF sends an animated GIF from a local file.
 func (c *Client) SendGIF(ctx context.Context, chat Chat, path string) (Message, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxMediaSize)
 	if err != nil {
 		return Message{}, err
 	}
@@ -356,7 +501,7 @@ func (c *Client) SendGIF(ctx context.Context, chat Chat, path string) (Message, 
 
 // SendFile sends any file as a document attachment.
 func (c *Client) SendFile(ctx context.Context, chat Chat, path string) (Message, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxMediaSize)
 	if err != nil {
 		return Message{}, err
 	}
@@ -369,7 +514,7 @@ func (c *Client) SendFile(ctx context.Context, chat Chat, path string) (Message,
 
 // SendVideo sends a video clip from a local file.
 func (c *Client) SendVideo(ctx context.Context, chat Chat, path string) (Message, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxMediaSize)
 	if err != nil {
 		return Message{}, err
 	}
@@ -496,16 +641,16 @@ func isImageExt(ext string) bool {
 // FetchURL downloads a GIF or image link (for example a GIPHY link) into
 // the cache so it can be sent like a local file.
 func FetchURL(ctx context.Context, url string) (string, error) {
-	data, err := downloadURL(ctx, url, "image/gif")
-	if err != nil {
+	if err := checkFetchURL(url); err != nil {
 		return "", err
 	}
 	dir, err := media.CacheDir()
 	if err != nil {
 		return "", err
 	}
-	path := media.CachePath(dir, "link:"+url, media.ExtFor(http.DetectContentType(data)))
-	return path, media.WriteFileAtomic(path, data)
+	return downloadURLToFile(ctx, fetchHTTP, url, "image/gif", dir, func(sniff string) string {
+		return media.CachePath(dir, "link:"+url, media.ExtFor(sniff))
+	}, MaxMediaSize)
 }
 
 var sentMediaSeq atomic.Int64
@@ -818,7 +963,7 @@ func extractVideoThumb(ctx context.Context, path string) ([]byte, int, int) {
 	if err != nil {
 		return nil, 0, 0
 	}
-	data, err := os.ReadFile(posterPath)
+	data, err := readFileBounded(posterPath, MaxMediaSize)
 	if err != nil || len(data) == 0 {
 		return nil, 0, 0
 	}

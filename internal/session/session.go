@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/truong/messenger-tui/internal/media"
 )
 
 // ErrNotSignedIn means there is no saved session.
@@ -97,32 +99,7 @@ func Save(p Paths, s *Session) error {
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(p.Dir, ".session-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		cleanup()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, p.SessionFile); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return media.WriteFileAtomic(p.SessionFile, data)
 }
 
 // Remove deletes the session, the sign-in browser profile and the local

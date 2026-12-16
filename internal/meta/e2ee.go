@@ -25,6 +25,8 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+
+	"github.com/truong/messenger-tui/internal/media"
 )
 
 // State is the small amount of per-account state we keep next to the key
@@ -57,11 +59,7 @@ func saveState(path string, s *State) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return media.WriteFileAtomic(path, data)
 }
 
 func (c *Client) openStoreLocked(ctx context.Context) error {
@@ -80,7 +78,7 @@ func (c *Client) openStoreLocked(ctx context.Context) error {
 	if err := os.Chmod(c.paths.E2EEDB, 0o600); err != nil {
 		return err
 	}
-	dsn := "file:" + c.paths.E2EEDB + "?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000"
+	dsn := "file:" + c.paths.E2EEDB + "?_foreign_keys=on&_journal_mode=WAL&_busy_timeout=5000&_cache_size=-1024"
 	c.store, err = sqlstore.New(ctx, "sqlite3", dsn, waLog.Zerolog(c.log.With().Str("component", "keystore").Logger()))
 	if err != nil {
 		return fmt.Errorf("opening key store: %w", err)

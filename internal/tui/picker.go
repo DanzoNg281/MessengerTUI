@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -187,8 +188,17 @@ func (p *picker) cd(dir string) {
 	p.load()
 }
 
-// key handles a key. It returns a chosen file path or URL, or cancel=true.
+// key handles a key by name. It returns a chosen file path or URL, or cancel=true.
 func (p *picker) key(k string, page int) (chosen string, cancel bool) {
+	return p.keyWithText(k, "", 0, page)
+}
+
+// handleKey handles a Bubble Tea KeyPressMsg, including multi-rune IME commits.
+func (p *picker) handleKey(msg tea.KeyPressMsg, page int) (chosen string, cancel bool) {
+	return p.keyWithText(msg.String(), msg.Text, msg.Mod, page)
+}
+
+func (p *picker) keyWithText(k, text string, mod tea.KeyMod, page int) (chosen string, cancel bool) {
 	if p.typing {
 		switch k {
 		case "esc":
@@ -217,12 +227,9 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 				p.input = string(r[:len(r)-1])
 			}
 		default:
-			if k == "space" {
-				k = " "
-			}
-			if len([]rune(k)) == 1 {
+			if ins := printableKeyText(k, text, mod); ins != "" {
 				p.err = ""
-				p.input += k
+				p.input += ins
 			}
 		}
 		return "", false
@@ -279,11 +286,8 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 			return filepath.Join(p.dir, e.name), false
 		}
 	default:
-		if k == "space" {
-			k = " "
-		}
-		if len([]rune(k)) == 1 {
-			p.filter += k
+		if ins := printableKeyText(k, text, mod); ins != "" {
+			p.filter += ins
 			p.sel = 0
 		}
 	}

@@ -667,3 +667,65 @@ func TestRGBToImageAndSixelRGB(t *testing.T) {
 		t.Error("SixelRGB should return empty string on invalid input")
 	}
 }
+
+func TestDecodeGIFWithLimit(t *testing.T) {
+	pal := color.Palette{color.Black, color.White, color.RGBA{255, 0, 0, 255}}
+	g := &gif.GIF{}
+	for i := 0; i < 5; i++ {
+		fr := image.NewPaletted(image.Rect(0, 0, 200, 100), pal)
+		fr.SetColorIndex(i*10, 10, uint8(1+i%2))
+		g.Image = append(g.Image, fr)
+		g.Delay = append(g.Delay, 5)
+	}
+	var buf bytes.Buffer
+	if err := gif.EncodeAll(&buf, g); err != nil {
+		t.Fatalf("gif.EncodeAll: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "sample.gif")
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	anim, err := DecodeGIFWithLimit(path, 80, 3)
+	if err != nil {
+		t.Fatalf("DecodeGIFWithLimit: %v", err)
+	}
+	if anim.OrigWidth != 200 || anim.OrigHeight != 100 {
+		t.Fatalf("OrigWidthxOrigHeight = %dx%d, want 200x100", anim.OrigWidth, anim.OrigHeight)
+	}
+	if len(anim.Frames) != 3 {
+		t.Fatalf("len(Frames) = %d, want 3 (capped)", len(anim.Frames))
+	}
+	b := anim.Frames[0].Image.Bounds()
+	if b.Dx() > 80 || b.Dy() > 80 {
+		t.Fatalf("decoded frame %dx%d exceeds maxSide 80", b.Dx(), b.Dy())
+	}
+}
+
+func TestKittyTransmitPNGAndFree(t *testing.T) {
+	img := testImage(8, 8)
+	rawTX, err := KittyTransmit(42, img)
+	if err != nil {
+		t.Fatalf("KittyTransmit: %v", err)
+	}
+	pngTX := KittyTransmitPNG(42, []byte("pngdata"))
+	wantEnc := base64.StdEncoding.EncodeToString([]byte("pngdata"))
+	if !strings.Contains(pngTX, "i=42") || !strings.Contains(pngTX, wantEnc) || !strings.Contains(rawTX, "i=42") {
+		t.Fatalf("unexpected kitty transmit output: png=%q raw=%q", pngTX, rawTX)
+	}
+	if got := KittyFreeImage(42); got != "\x1b_Ga=d,d=I,i=42,q=2\x1b\\" {
+		t.Fatalf("KittyFreeImage(42) = %q", got)
+	}
+	if got := KittyFreeImage(0); got != "" {
+		t.Fatalf("KittyFreeImage(0) = %q, want empty", got)
+	}
+}
+
+func BenchmarkHalfBlocks(b *testing.B) {
+	img := testImage(200, 150)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		_ = HalfBlocks(img, 30, 8)
+	}
+}

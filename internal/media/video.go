@@ -79,7 +79,7 @@ func ProbeVideo(ctx context.Context, path string) (VideoInfo, error) {
 		"-show_entries", "stream=codec_type,width,height,r_frame_rate:format=duration",
 		"-of", "json",
 		"-protocol_whitelist", "file,pipe",
-		"-i", path,
+		"-i", safeLocalPath(path),
 	)
 	cmd.Stdin = nil
 	var stdout, stderr bytes.Buffer
@@ -175,7 +175,7 @@ func ExtractVideoPoster(ctx context.Context, videoPath, cacheDir, cacheKey strin
 		}
 	}
 
-	if err := writeFileAtomicUnique(outPath, data); err != nil {
+	if err := WriteFileAtomic(outPath, data); err != nil {
 		return "", err
 	}
 	return outPath, nil
@@ -188,7 +188,7 @@ func extractPosterFrame(ctx context.Context, ffmpegPath, videoPath string, seek 
 	}
 	args = append(args,
 		"-protocol_whitelist", "file,pipe",
-		"-i", videoPath,
+		"-i", safeLocalPath(videoPath),
 		"-frames:v", "1",
 		"-vf", posterScaleFilter,
 		"-strict", "-1",
@@ -274,7 +274,7 @@ func StartVideoStream(ctx context.Context, path string, width, height, fps int, 
 	}
 	args = append(args,
 		"-protocol_whitelist", "file,pipe",
-		"-i", path,
+		"-i", safeLocalPath(path),
 		"-an", "-sn", "-dn",
 		"-f", "rawvideo",
 		"-pix_fmt", "rgb24",
@@ -394,14 +394,15 @@ func videoExternalCommand(path, title string) (string, []string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", nil, errors.New("video path is empty")
 	}
+	safe := safeLocalPath(path)
 	if bin, err := lookPath("ffplay"); err == nil {
 		if strings.TrimSpace(title) == "" {
 			title = filepath.Base(path)
 		}
-		return bin, []string{"-autoexit", "-loglevel", "error", "-window_title", title, path}, nil
+		return bin, []string{"-autoexit", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-window_title", title, safe}, nil
 	}
 	if bin, err := lookPath("xdg-open"); err == nil {
-		return bin, []string{path}, nil
+		return bin, []string{safe}, nil
 	}
 	return "", nil, errors.New("no video player found (install ffmpeg or xdg-utils)")
 }
@@ -436,11 +437,12 @@ func audioAtCommand(path string, startAt time.Duration) (string, []string, error
 		startAt = 0
 	}
 	sec := formatFFmpegSeconds(startAt)
+	safe := safeLocalPath(path)
 	if bin, err := lookPath("ffplay"); err == nil {
-		return bin, []string{"-nodisp", "-autoexit", "-loglevel", "quiet", "-ss", sec, path}, nil
+		return bin, []string{"-nodisp", "-autoexit", "-loglevel", "quiet", "-protocol_whitelist", "file,pipe", "-ss", sec, safe}, nil
 	}
 	if bin, err := lookPath("mpv"); err == nil {
-		return bin, []string{"--no-video", "--really-quiet", "--start=" + sec, path}, nil
+		return bin, []string{"--no-video", "--really-quiet", "--start=" + sec, safe}, nil
 	}
 	return "", nil, errors.New("no audio player found (install ffmpeg or mpv)")
 }
@@ -488,35 +490,6 @@ func ignoreSignalExit(err error) error {
 		return nil
 	}
 	return err
-}
-
-func writeFileAtomicUnique(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".poster-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	ok := false
-	defer func() {
-		if !ok {
-			_ = os.Remove(tmp)
-		}
-	}()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return err
-	}
-	ok = true
-	return nil
 }
 
 func formatFFmpegSeconds(d time.Duration) string {

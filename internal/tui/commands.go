@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,15 +33,16 @@ const (
 
 // voiceRec is the voice-message recorder popup.
 type voiceRec struct {
-	state   recState
-	chat    meta.Chat
-	cmd     *exec.Cmd
-	path    string
-	started time.Time
-	dur     time.Duration
-	levels  []float64
-	playing bool
-	player  *exec.Cmd
+	state    recState
+	chat     meta.Chat
+	cmd      *exec.Cmd
+	path     string
+	started  time.Time
+	dur      time.Duration
+	levels   []float64
+	playing  bool
+	player   *exec.Cmd
+	playDone chan struct{}
 }
 
 type spinMsg struct{}
@@ -365,12 +365,16 @@ func (m Model) previewCmd() tea.Cmd {
 		return nil
 	}
 	if e, ok := m.gfx.previews[path]; ok {
-		if e != nil && e.animated() {
-			e.nextFrame = time.Time{}
+		if e != nil {
+			e.lastUsed = m.gfx.nextTouch()
+			if e.animated() {
+				e.nextFrame = time.Time{}
+			}
 		}
 		return nil
 	}
 	m.gfx.previews[path] = newMediaEntry()
+	wantKitty := m.gfx != nil && m.gfx.caps.Mode == termimg.ModeKitty
 	if isVid {
 		ctx := m.ctx
 		if ctx == nil {
@@ -386,8 +390,9 @@ func (m Model) previewCmd() tea.Cmd {
 			}
 			if dir, err := media.CacheDir(); err == nil {
 				if posterPath, err := hooks.extractPoster(ctx, path, dir, "pick:"+path); err == nil {
-					if img, _, err := decodeImage(posterPath); err == nil {
+					if img, _, ow, oh, err := decodeImageSized(posterPath, maxInlinePhotoSide, maxInlineGIFSide, maxInlineGIFFrames); err == nil {
 						e.img = img
+						e.origW, e.origH = ow, oh
 					}
 				}
 			}
@@ -396,36 +401,38 @@ func (m Model) previewCmd() tea.Cmd {
 				e.err = probeErr
 			} else {
 				e.state = mediaReady
+				if wantKitty && e.img != nil {
+					e.setKittyPNG(0, encodePNG(e.img))
+				} else {
+					e.byteSize = estimateEntryBytes(e)
+				}
 			}
 			return previewMsg{path: path, e: e}
 		}
 	}
 	return func() tea.Msg {
-		img, frames, err := decodeImage(path)
-		e := newMediaEntry()
-		e.state = mediaReady
-		e.path = path
-		e.img = img
-		e.err = err
-		if err != nil {
-			e.state = mediaFailed
-		} else if len(frames) > 1 {
-			e.frames = frames
-			e.kittyIDs = make([]uint32, len(frames))
-		}
-		return previewMsg{path: path, e: e}
+		return previewMsg{path: path, e: decodePreviewEntry(path, wantKitty)}
 	}
 }
 
 func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
+	return m.handlePickerKeyInput(k, "", 0)
+}
+
+func (m Model) handlePickerKeyMsg(msg tea.KeyPressMsg) (Model, tea.Cmd) {
+	return m.handlePickerKeyInput(msg.String(), msg.Text, msg.Mod)
+}
+
+func (m Model) handlePickerKeyInput(k, text string, mod tea.KeyMod) (Model, tea.Cmd) {
 	if k == "ctrl+g" {
 		m.picker = nil
 		return m.openGifSearch()
 	}
 	page := max(min(26, m.height-2)-7, 1)
-	chosen, cancel := m.picker.key(k, page)
+	chosen, cancel := m.picker.keyWithText(k, text, mod, page)
 	if cancel {
 		m.picker = nil
+		m.gfx.purgePreviews()
 		return m, nil
 	}
 	if chosen == "" {
@@ -434,6 +441,7 @@ func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
 	kind := m.picker.kind
 	m.lastDir[kind] = m.picker.dir
 	m.picker = nil
+	m.gfx.purgePreviews()
 	return m, m.sendFileCmd(kind, chosen)
 }
 
@@ -536,7 +544,7 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 		switch k {
 		case "p", "space", " ":
 			if r.playing {
-				media.Stop(r.player)
+				media.SignalStop(r.player, r.playDone)
 				r.playing = false
 				return m, nil
 			}
@@ -545,25 +553,30 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 				m.errText = err.Error()
 				return m, nil
 			}
-			r.player, r.playing = cmd, true
-			return m, func() tea.Msg { _ = cmd.Wait(); return recPlayDoneMsg{} }
+			done := make(chan struct{})
+			r.player, r.playing, r.playDone = cmd, true, done
+			return m, func() tea.Msg {
+				defer close(done)
+				_ = cmd.Wait()
+				return recPlayDoneMsg{}
+			}
 		case "r":
 			if r.playing {
-				media.Stop(r.player)
+				media.SignalStop(r.player, r.playDone)
 			}
 			_ = os.Remove(r.path)
 			m.vrec = nil
 			return m, m.startVoice()
 		case "esc":
 			if r.playing {
-				media.Stop(r.player)
+				media.SignalStop(r.player, r.playDone)
 			}
 			_ = os.Remove(r.path)
 			m.vrec = nil
 			m.notice = "Recording discarded"
 		case "enter":
 			if r.playing {
-				media.Stop(r.player)
+				media.SignalStop(r.player, r.playDone)
 				r.playing = false
 			}
 			if r.dur < time.Second {
@@ -595,41 +608,4 @@ func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
 		}
 		return sentMsg{chat: chat, msg: msg, err: err, voice: true}
 	}
-}
-
-// --- config: persist theme and video_player ---
-
-var (
-	themeLine       = regexp.MustCompile(`(?m)^\s*#?\s*theme\s*=.*$`)
-	videoPlayerLine = regexp.MustCompile(`(?m)^\s*#?\s*video_player\s*=.*$`)
-)
-
-// saveThemeSetting writes `theme = "name"` into config.toml, replacing an
-// existing (even commented-out) theme line or adding one at the top.
-func saveThemeSetting(path, name string) error {
-	return saveStringSetting(path, "theme", name, themeLine)
-}
-
-// WriteVideoPlayer writes `video_player = "mode"` into config.toml, replacing
-// an existing (even commented-out) video_player line or adding one at the top.
-func WriteVideoPlayer(path, mode string) error {
-	return saveStringSetting(path, "video_player", mode, videoPlayerLine)
-}
-
-func saveStringSetting(path, key, value string, re *regexp.Regexp) error {
-	data, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	line := fmt.Sprintf("%s = %q", key, value)
-	s := string(data)
-	if loc := re.FindStringIndex(s); loc != nil {
-		s = s[:loc[0]] + line + s[loc[1]:]
-	} else {
-		s = line + "\n" + s
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return media.WriteFileAtomic(path, []byte(s))
 }

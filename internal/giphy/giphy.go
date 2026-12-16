@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/truong/messenger-tui/internal/media"
 )
 
 const (
@@ -951,18 +953,7 @@ func findCached(dir, hash string) string {
 }
 
 func extForMIME(mime string) string {
-	switch strings.ToLower(strings.TrimSpace(strings.Split(mime, ";")[0])) {
-	case "image/gif":
-		return ".gif"
-	case "image/png":
-		return ".png"
-	case "image/jpeg", "image/jpg":
-		return ".jpg"
-	case "image/webp":
-		return ".webp"
-	default:
-		return ".bin"
-	}
+	return media.ExtFor(mime)
 }
 
 func writeCached(dir, hash, ext string, data []byte) (string, error) {
@@ -970,32 +961,9 @@ func writeCached(dir, hash, ext string, data []byte) (string, error) {
 		return "", err
 	}
 	dst := filepath.Join(dir, hash+ext)
-	tmp, err := os.CreateTemp(dir, hash+".*.tmp")
-	if err != nil {
+	if err := media.WriteFileAtomic(dst, data); err != nil {
 		return "", err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return "", err
-	}
-	if err := tmp.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmpPath, dst); err != nil {
-		return "", err
-	}
-	cleanup = false
 	return dst, nil
 }
 

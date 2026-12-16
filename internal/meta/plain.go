@@ -134,6 +134,9 @@ func (c *Client) plainHistory(ctx context.Context, thread, beforeTS int64, befor
 func (c *Client) plainHistoryOnce(ctx context.Context, thread, beforeTS int64, beforeID string, latest bool) (HistoryPage, error) {
 	c.mu.Lock()
 	initial := c.initialUpserts[thread]
+	if latest && initial != nil {
+		delete(c.initialUpserts, thread)
+	}
 	c.mu.Unlock()
 	if latest && initial != nil && len(initial.Messages) > 0 {
 		return c.pageFromUpsert(thread, initial, ""), nil

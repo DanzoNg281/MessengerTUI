@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -84,13 +85,105 @@ func ExtFor(mime string) string {
 	return ".bin"
 }
 
-// WriteFileAtomic writes data with 0600 permissions.
+// safeLocalPath shields local file arguments from tools that interpret a
+// leading '-' as an option flag.
+func safeLocalPath(path string) string {
+	if strings.HasPrefix(path, "-") {
+		return "./" + path
+	}
+	return path
+}
+
+// WriteFileAtomic writes data with 0600 permissions using a unique temp file.
 func WriteFileAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// PruneCache trims dir to at most maxBytes by removing the oldest regular
+// files first while ignoring active recent temp files.
+func PruneCache(dir string, maxBytes int64) error {
+	if dir == "" || maxBytes <= 0 {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	type cacheFile struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []cacheFile
+	var total int64
+	cutoff := time.Now().Add(-30 * time.Second)
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		name := de.Name()
+		if strings.HasSuffix(name, ".tmp") && info.ModTime().After(cutoff) {
+			continue
+		}
+		total += info.Size()
+		files = append(files, cacheFile{
+			path:    filepath.Join(dir, name),
+			size:    info.Size(),
+			modTime: info.ModTime(),
+		})
+	}
+	if total <= maxBytes {
+		return nil
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if !files[i].modTime.Equal(files[j].modTime) {
+			return files[i].modTime.Before(files[j].modTime)
+		}
+		return files[i].path < files[j].path
+	})
+	for _, f := range files {
+		if total <= maxBytes {
+			break
+		}
+		if err := os.Remove(f.path); err == nil || os.IsNotExist(err) {
+			total -= f.size
+		}
+	}
+	return nil
 }
 
 // --- playback ---
@@ -106,7 +199,9 @@ type Player struct {
 
 var players = []Player{
 	{Name: "mpv", Args: func(p string) []string { return []string{"--no-video", "--really-quiet", p} }},
-	{Name: "ffplay", Args: func(p string) []string { return []string{"-nodisp", "-autoexit", "-loglevel", "quiet", p} }},
+	{Name: "ffplay", Args: func(p string) []string {
+		return []string{"-nodisp", "-autoexit", "-loglevel", "quiet", "-protocol_whitelist", "file,pipe", p}
+	}},
 	{Name: "pw-play", Args: func(p string) []string { return []string{p} }, NeedsWAV: true},
 	{Name: "paplay", Args: func(p string) []string { return []string{p} }, NeedsWAV: true},
 	{Name: "aplay", Args: func(p string) []string { return []string{"-q", p} }, NeedsWAV: true},
@@ -147,7 +242,7 @@ func Play(ctx context.Context, path string) (*exec.Cmd, error) {
 		}
 		path = wav
 	}
-	cmd := exec.Command(p.Name, p.Args(path)...)
+	cmd := exec.Command(p.Name, p.Args(safeLocalPath(path))...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, io.Discard, io.Discard
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -174,13 +269,36 @@ func Stop(cmd *exec.Cmd) {
 	}
 }
 
+// SignalStop sends SIGINT to cmd's process group without blocking the caller or
+// calling Process.Wait when another goroutine is already waiting on cmd.Wait. If
+// done does not close within 2s, it escalates to SIGKILL asynchronously.
+func SignalStop(cmd *exec.Cmd, done <-chan struct{}) {
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	pid := cmd.Process.Pid
+	_ = syscall.Kill(-pid, syscall.SIGINT)
+	go func() {
+		if done != nil {
+			select {
+			case <-done:
+				return
+			case <-time.After(2 * time.Second):
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+			}
+			return
+		}
+		_, _ = cmd.Process.Wait()
+	}()
+}
+
 // Convert runs ffmpeg to convert src into dst with extra output args.
 func Convert(ctx context.Context, src, dst string, outArgs ...string) error {
 	if _, err := lookPath("ffmpeg"); err != nil {
 		return errors.New("ffmpeg is required to convert audio")
 	}
-	args := append([]string{"-y", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", src}, outArgs...)
-	args = append(args, dst)
+	args := append([]string{"-y", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", safeLocalPath(src)}, outArgs...)
+	args = append(args, safeLocalPath(dst))
 	out, err := exec.CommandContext(ctx, "ffmpeg", args...).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("ffmpeg: %v: %s", err, strings.TrimSpace(string(out)))
@@ -225,7 +343,7 @@ func Record(path string) (*exec.Cmd, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(r.Name, r.Args(path)...)
+	cmd := exec.Command(r.Name, r.Args(safeLocalPath(path))...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, io.Discard, io.Discard
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -385,7 +503,7 @@ func FormatDuration(d time.Duration) string {
 
 // OpenExternal opens path in the desktop's default application.
 func OpenExternal(path string) error {
-	cmd := exec.Command("xdg-open", path)
+	cmd := exec.Command("xdg-open", safeLocalPath(path))
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, io.Discard, io.Discard
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {

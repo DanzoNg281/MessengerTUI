@@ -184,3 +184,42 @@ func TestWriteGiphyAPIKeyRejectsControlCharsWithoutLeaking(t *testing.T) {
 	}
 }
 
+func TestSaveThemeAndVideoPlayerPreserveCategoriesAndValidate(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	initial := "recent_count = 5\n\n[[category]]\nname = \"Work\"\nchats = [\"theme = inside-table\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveThemeSetting(cfgPath, "dracula"); err != nil {
+		t.Fatalf("saveThemeSetting: %v", err)
+	}
+	if err := WriteVideoPlayer(cfgPath, "ffplay"); err != nil {
+		t.Fatalf("WriteVideoPlayer: %v", err)
+	}
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := ParseConfig(raw)
+	if err != nil {
+		t.Fatalf("ParseConfig: %v\n%s", err, raw)
+	}
+	if cfg.Theme != "dracula" || cfg.EffectiveVideoPlayer() != VideoPlayerFFplay || cfg.RecentCount != 5 {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	if len(cfg.Categories) != 1 || cfg.Categories[0].Name != "Work" || cfg.Categories[0].Chats[0] != "theme = inside-table" {
+		t.Fatalf("categories altered: %+v", cfg.Categories)
+	}
+
+	if err := WriteVideoPlayer(cfgPath, "vlc"); err == nil {
+		t.Fatal("expected WriteVideoPlayer to reject unsupported mode")
+	}
+	if err := saveThemeSetting(cfgPath, "bad\ntheme"); err == nil {
+		t.Fatal("expected saveThemeSetting to reject control character")
+	}
+	after, _ := os.ReadFile(cfgPath)
+	if string(after) != string(raw) {
+		t.Fatal("failed validation modified config.toml on disk")
+	}
+}

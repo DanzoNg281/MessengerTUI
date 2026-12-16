@@ -203,18 +203,33 @@ func Shrink(img image.Image, maxSide int) image.Image {
 // HalfBlocks renders img into rows lines of cols cells using "▀" with the
 // top pixel as foreground and the bottom pixel as background.
 func HalfBlocks(img image.Image, cols, rows int) []string {
+	if cols <= 0 || rows <= 0 {
+		return nil
+	}
 	small := Scale(img, cols, rows*2)
 	lines := make([]string, rows)
-	var b strings.Builder
+	buf := make([]byte, 0, cols*41+4)
 	for y := 0; y < rows; y++ {
-		b.Reset()
+		buf = buf[:0]
 		for x := 0; x < cols; x++ {
 			t := over(small.RGBAAt(x, 2*y))
 			u := over(small.RGBAAt(x, 2*y+1))
-			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm▀", t.R, t.G, t.B, u.R, u.G, u.B)
+			buf = append(buf, "\x1b[38;2;"...)
+			buf = strconv.AppendUint(buf, uint64(t.R), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(t.G), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(t.B), 10)
+			buf = append(buf, "m\x1b[48;2;"...)
+			buf = strconv.AppendUint(buf, uint64(u.R), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(u.G), 10)
+			buf = append(buf, ';')
+			buf = strconv.AppendUint(buf, uint64(u.B), 10)
+			buf = append(buf, "m▀"...)
 		}
-		b.WriteString("\x1b[0m")
-		lines[y] = b.String()
+		buf = append(buf, "\x1b[0m"...)
+		lines[y] = string(buf)
 	}
 	return lines
 }
@@ -338,15 +353,12 @@ func over(c color.RGBA) color.RGBA {
 
 // --- kitty graphics protocol ---
 
-// KittyTransmit uploads img as PNG under id without displaying it.
-func KittyTransmit(id uint32, img image.Image) (string, error) {
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return "", err
-	}
-	data := base64.StdEncoding.EncodeToString(buf.Bytes())
+// KittyTransmitPNG uploads already-encoded PNG bytes under id without displaying it.
+func KittyTransmitPNG(id uint32, pngData []byte) string {
+	data := base64.StdEncoding.EncodeToString(pngData)
 	var b strings.Builder
 	const chunk = 4096
+	b.Grow(len(data) + (len(data)/chunk+1)*24 + 32)
 	for i := 0; i < len(data); i += chunk {
 		end := min(i+chunk, len(data))
 		more := 1
@@ -359,7 +371,16 @@ func KittyTransmit(id uint32, img image.Image) (string, error) {
 			fmt.Fprintf(&b, "\x1b_Gm=%d,q=2;%s\x1b\\", more, data[i:end])
 		}
 	}
-	return b.String(), nil
+	return b.String()
+}
+
+// KittyTransmit uploads img as PNG under id without displaying it.
+func KittyTransmit(id uint32, img image.Image) (string, error) {
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		return "", err
+	}
+	return KittyTransmitPNG(id, buf.Bytes()), nil
 }
 
 // KittyTransmitRGB transmits a raw RGB24 frame (w x h, 3 bytes per pixel) and
@@ -420,6 +441,14 @@ func KittyPlace(id, placementID uint32, row, col, cols, rows int) string {
 
 // KittyClear removes all placements but keeps uploaded images.
 const KittyClear = "\x1b_Ga=d,d=a,q=2\x1b\\"
+
+// KittyFreeImage removes placements and frees uploaded image data for id.
+func KittyFreeImage(id uint32) string {
+	if id == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\x1b_Ga=d,d=I,i=%d,q=2\x1b\\", id)
+}
 
 // KittyFreeAll removes all placements and frees all uploaded image data.
 const KittyFreeAll = "\x1b_Ga=d,d=A,q=2\x1b\\"

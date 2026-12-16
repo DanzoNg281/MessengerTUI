@@ -34,30 +34,46 @@ type Frame struct {
 
 // AnimatedImage holds the composited frames and pixel dimensions of a decoded GIF.
 type AnimatedImage struct {
-	Frames []Frame
-	Width  int
-	Height int
+	Frames     []Frame
+	Width      int
+	Height     int
+	OrigWidth  int
+	OrigHeight int
 }
 
-// DecodeGIF opens path and decodes all frames of a GIF image, compositing
-// disposal methods onto a full RGBA canvas and optionally shrinking frames so
-// neither side exceeds maxSide (when maxSide > 0).
+// DecodeGIF opens path and decodes up to MaxGIFFrames frames of a GIF image,
+// compositing disposal methods onto a full RGBA canvas and optionally
+// shrinking frames so neither side exceeds maxSide (when maxSide > 0).
 func DecodeGIF(path string, maxSide int) (*AnimatedImage, error) {
+	return DecodeGIFWithLimit(path, maxSide, MaxGIFFrames)
+}
+
+// DecodeGIFWithLimit opens path and decodes up to maxFrames frames (or
+// MaxGIFFrames when maxFrames <= 0), shrinking frames when maxSide > 0.
+func DecodeGIFWithLimit(path string, maxSide, maxFrames int) (*AnimatedImage, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return DecodeGIFReader(f, maxSide)
+	return DecodeGIFReaderWithLimit(f, maxSide, maxFrames)
 }
 
-// DecodeGIFReader decodes a GIF stream from r, compositing all disposal methods
-// onto a full RGBA canvas, normalizing frame delays, subsampling frames above
-// MaxGIFFrames while preserving total duration, and shrinking frames when
-// maxSide > 0.
+// DecodeGIFReader decodes a GIF stream from r up to MaxGIFFrames frames.
 func DecodeGIFReader(r io.Reader, maxSide int) (*AnimatedImage, error) {
+	return DecodeGIFReaderWithLimit(r, maxSide, MaxGIFFrames)
+}
+
+// DecodeGIFReaderWithLimit decodes a GIF stream from r, compositing all
+// disposal methods onto a full RGBA canvas, normalizing frame delays,
+// subsampling frames above maxFrames while preserving total duration, and
+// shrinking frames when maxSide > 0.
+func DecodeGIFReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedImage, error) {
 	if r == nil {
 		return nil, errors.New("decode gif: nil reader")
+	}
+	if maxFrames <= 0 {
+		maxFrames = MaxGIFFrames
 	}
 	g, err := gif.DecodeAll(r)
 	if err != nil {
@@ -98,8 +114,8 @@ func DecodeGIFReader(r io.Reader, maxSide int) (*AnimatedImage, error) {
 
 	// Build the list of kept source frame indices and their merged durations.
 	keepCount := n
-	if keepCount > MaxGIFFrames {
-		keepCount = MaxGIFFrames
+	if keepCount > maxFrames {
+		keepCount = maxFrames
 	}
 	keepIdx := make([]int, keepCount)
 	keepDelay := make([]time.Duration, keepCount)
@@ -169,8 +185,10 @@ func DecodeGIFReader(r io.Reader, maxSide int) (*AnimatedImage, error) {
 
 	outBounds := frames[0].Image.Bounds()
 	return &AnimatedImage{
-		Frames: frames,
-		Width:  outBounds.Dx(),
-		Height: outBounds.Dy(),
+		Frames:     frames,
+		Width:      outBounds.Dx(),
+		Height:     outBounds.Dy(),
+		OrigWidth:  w,
+		OrigHeight: h,
 	}, nil
 }

@@ -13,6 +13,7 @@ import (
 
 	"github.com/truong/messenger-tui/internal/giphy"
 	"github.com/truong/messenger-tui/internal/media"
+	"github.com/truong/messenger-tui/internal/termimg"
 )
 
 const (
@@ -140,14 +141,20 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	ti := textinput.New()
 	ti.Prompt = Icons.Search + " "
 	ti.Placeholder = "Search GIPHY or paste a giphy.com link…"
+	ti.SetVirtualCursor(false)
 	focusCmd := ti.Focus()
 
 	cleanup := m.closeVideo()
-	m.closeGifSearch()
+	if m.gif != nil {
+		m.gif.cancelAnim()
+		m.gif = nil
+	}
 	m.picker = nil
 	gc := m.giphyClient()
 	gs := &gifSearch{input: ti}
 	m.gif = gs
+	_, _, _, _, listW, _, _, _ := m.gifBoxGeometry()
+	gs.input.SetWidth(max(listW-4, 8))
 	m.errText = ""
 	if !gc.HasAPIKey() {
 		gs.missingKey = true
@@ -209,9 +216,10 @@ func (m Model) gifPreviewCmd() tea.Cmd {
 	prevURL := strings.TrimSpace(g.PreviewURL)
 	animURL := strings.TrimSpace(g.AnimPreviewURL)
 
+	wantKitty := m.gfx != nil && m.gfx.caps.Mode == termimg.ModeKitty
 	if prevURL != "" {
 		key := gifPreviewKey(g)
-		if _, exists := m.gfx.previews[key]; !exists {
+		if pe, exists := m.gfx.previews[key]; !exists {
 			m.gfx.previews[key] = newMediaEntry()
 			gc, ctx := m.giphyClient(), m.ctx
 			if ctx == nil {
@@ -226,20 +234,10 @@ func (m Model) gifPreviewCmd() tea.Cmd {
 				if err != nil {
 					return gifPreviewMsg{key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 				}
-				img, frames, err := decodeImage(path)
-				e := newMediaEntry()
-				e.state = mediaReady
-				e.path = path
-				e.img = img
-				e.err = err
-				if err != nil {
-					e.state = mediaFailed
-				} else if len(frames) > 1 {
-					e.frames = frames
-					e.kittyIDs = make([]uint32, len(frames))
-				}
-				return gifPreviewMsg{key: key, e: e}
+				return gifPreviewMsg{key: key, e: decodePreviewEntry(path, wantKitty)}
 			})
+		} else if pe != nil {
+			pe.lastUsed = m.gfx.nextTouch()
 		}
 	}
 
@@ -262,6 +260,7 @@ func (m Model) gifPreviewCmd() tea.Cmd {
 		return tea.Batch(cmds...)
 	}
 	if ae := m.gfx.previews[animKey]; ae != nil {
+		ae.lastUsed = m.gfx.nextTouch()
 		if gs.animKey != animKey {
 			gs.cancelAnim()
 			gs.animKey = animKey
@@ -288,6 +287,7 @@ func (m Model) gifPreviewCmd() tea.Cmd {
 
 func (m Model) gifAnimPreviewCmd(g giphy.GIF, seq int, key string, dlCtx context.Context) tea.Cmd {
 	gc := m.giphyClient()
+	wantKitty := m.gfx != nil && m.gfx.caps.Mode == termimg.ModeKitty
 	return func() tea.Msg {
 		dir, err := media.CacheDir()
 		if err != nil {
@@ -303,19 +303,7 @@ func (m Model) gifAnimPreviewCmd(g giphy.GIF, seq int, key string, dlCtx context
 		if dlCtx.Err() != nil {
 			return gifAnimPreviewMsg{seq: seq, key: key, canceled: true}
 		}
-		img, frames, err := decodeImage(path)
-		if err != nil {
-			return gifAnimPreviewMsg{seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
-		}
-		e := newMediaEntry()
-		e.state = mediaReady
-		e.path = path
-		e.img = img
-		if len(frames) > 1 {
-			e.frames = frames
-			e.kittyIDs = make([]uint32, len(frames))
-		}
-		return gifAnimPreviewMsg{seq: seq, key: key, e: e}
+		return gifAnimPreviewMsg{seq: seq, key: key, e: decodePreviewEntry(path, wantKitty)}
 	}
 }
 
@@ -336,7 +324,11 @@ func (m Model) handleGifAnimPreview(msg gifAnimPreviewMsg) (Model, tea.Cmd) {
 		return m, nil
 	}
 	if msg.e != nil {
-		m.gfx.previews[msg.key] = msg.e
+		if m.gfx != nil {
+			msg.e.lastUsed = m.gfx.nextTouch()
+			m.gfx.previews[msg.key] = msg.e
+			m.gfx.evictPreviews(msg.key)
+		}
 	}
 	return m, nil
 }
@@ -498,6 +490,9 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	switch k {
 	case "esc":
 		m.closeGifSearch()
+		if m.gfx != nil {
+			m.gfx.purgePreviews()
+		}
 		return m, nil
 	case "tab":
 		m.closeGifSearch()
@@ -518,6 +513,9 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 		if !giphy.IsPageURL(in) && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
 			m.closeGifSearch()
+			if m.gfx != nil {
+				m.gfx.purgePreviews()
+			}
 			return m, m.sendFileCmd(pickGIF, in)
 		}
 		if !giphy.IsPageURL(in) && (in != gs.query || (gs.loading && len(gs.items) == 0)) && m.giphyClient().HasAPIKey() {
@@ -535,6 +533,9 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		if !gs.loading {
 			if g, ok := gs.current(); ok {
 				m.closeGifSearch()
+				if m.gfx != nil {
+					m.gfx.purgePreviews()
+				}
 				return m, m.sendGiphyCmd(g)
 			}
 		}
@@ -591,6 +592,9 @@ func (m Model) handleGifClick(msg tea.MouseClickMsg) (Model, tea.Cmd) {
 			if idx == gs.sel {
 				g := gs.items[idx]
 				m.closeGifSearch()
+				if m.gfx != nil {
+					m.gfx.purgePreviews()
+				}
 				return m, m.sendGiphyCmd(g)
 			}
 			return m.gifMove(idx - gs.sel)

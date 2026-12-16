@@ -12,6 +12,8 @@ import (
 	"unicode"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/truong/messenger-tui/internal/media"
 )
 
 // Category is a user-defined sidebar group.
@@ -142,11 +144,7 @@ func LoadConfig(path string) (cfg Config, created bool, err error) {
 	return cfg, false, nil
 }
 
-var (
-	activeGiphyKeyLine    = regexp.MustCompile(`(?m)^[ \t]*giphy_api_key[ \t]*=.*$`)
-	commentedGiphyKeyLine = regexp.MustCompile(`(?m)^[ \t]*#[ \t]*giphy_api_key[ \t]*=.*$`)
-	tomlTableHeaderLine   = regexp.MustCompile(`(?m)^[ \t]*\[`)
-)
+var tomlTableHeaderLine = regexp.MustCompile(`(?m)^[ \t]*\[`)
 
 // WriteGiphyAPIKey writes or updates giphy_api_key in config.toml atomically
 // with 0600 permissions (creating the parent directory with 0700 and seeding
@@ -154,10 +152,30 @@ var (
 // categories are preserved, and the result is validated with ParseConfig
 // before touching disk.
 func WriteGiphyAPIKey(path, key string) error {
-	key = strings.TrimSpace(key)
-	for _, r := range key {
+	return writeConfigStringSetting(path, "giphy_api_key", strings.TrimSpace(key), true, func(c Config) string {
+		return c.GiphyAPIKey
+	})
+}
+
+// saveThemeSetting writes `theme = "name"` into config.toml atomically.
+func saveThemeSetting(path, name string) error {
+	return writeConfigStringSetting(path, "theme", strings.TrimSpace(name), false, func(c Config) string {
+		return c.Theme
+	})
+}
+
+// WriteVideoPlayer writes `video_player = "mode"` into config.toml atomically.
+func WriteVideoPlayer(path, mode string) error {
+	v := strings.ToLower(strings.TrimSpace(mode))
+	return writeConfigStringSetting(path, "video_player", v, false, func(c Config) string {
+		return c.VideoPlayer
+	})
+}
+
+func writeConfigStringSetting(path, key, value string, redact bool, readBack func(Config) string) error {
+	for _, r := range value {
 		if unicode.IsControl(r) {
-			return errors.New("invalid GIPHY API key: contains control characters")
+			return fmt.Errorf("invalid %s: contains control characters", key)
 		}
 	}
 	data, err := os.ReadFile(path)
@@ -167,23 +185,19 @@ func WriteGiphyAPIKey(path, key string) error {
 		return err
 	}
 
-	line := "giphy_api_key = " + strconv.Quote(key)
+	line := key + " = " + strconv.Quote(value)
 	s := string(data)
 	preambleEnd := len(s)
 	if loc := tomlTableHeaderLine.FindStringIndex(s); loc != nil {
 		preambleEnd = loc[0]
 	}
 
-	if loc := activeGiphyKeyLine.FindStringIndex(s[:preambleEnd]); loc != nil {
+	activeRe := regexp.MustCompile(`(?m)^[ \t]*` + regexp.QuoteMeta(key) + `[ \t]*=.*$`)
+	commentedRe := regexp.MustCompile(`(?m)^[ \t]*#[ \t]*` + regexp.QuoteMeta(key) + `[ \t]*=.*$`)
+	if loc := activeRe.FindStringIndex(s[:preambleEnd]); loc != nil {
 		s = s[:loc[0]] + line + s[loc[1]:]
-	} else if loc := commentedGiphyKeyLine.FindStringIndex(s[:preambleEnd]); loc != nil {
+	} else if loc := commentedRe.FindStringIndex(s[:preambleEnd]); loc != nil {
 		s = s[:loc[0]] + line + s[loc[1]:]
-	} else if strings.HasSuffix(s[:preambleEnd], "\n") || preambleEnd == 0 {
-		if preambleEnd == 0 {
-			s = line + "\n\n" + s
-		} else {
-			s = line + "\n" + s
-		}
 	} else {
 		s = line + "\n" + s
 	}
@@ -194,14 +208,14 @@ func WriteGiphyAPIKey(path, key string) error {
 	parsed, err := ParseConfig([]byte(s))
 	if err != nil {
 		msg := err.Error()
-		if key != "" {
-			msg = strings.ReplaceAll(msg, strconv.Quote(key), `"[REDACTED]"`)
-			msg = strings.ReplaceAll(msg, key, "[REDACTED]")
+		if redact && value != "" {
+			msg = strings.ReplaceAll(msg, strconv.Quote(value), `"[REDACTED]"`)
+			msg = strings.ReplaceAll(msg, value, "[REDACTED]")
 		}
 		return fmt.Errorf("validating updated config: %s", msg)
 	}
-	if parsed.GiphyAPIKey != key {
-		return errors.New("validating updated config: giphy_api_key round-trip mismatch")
+	if readBack(parsed) != value {
+		return fmt.Errorf("validating updated config: %s round-trip mismatch", key)
 	}
 
 	dir := filepath.Dir(path)
@@ -212,31 +226,5 @@ func WriteGiphyAPIKey(path, key string) error {
 	if errors.Is(dirStatErr, os.ErrNotExist) {
 		_ = os.Chmod(dir, 0o700)
 	}
-
-	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		cleanup()
-		return err
-	}
-	if _, err := tmp.WriteString(s); err != nil {
-		cleanup()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return media.WriteFileAtomic(path, []byte(s))
 }

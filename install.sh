@@ -340,7 +340,7 @@ build_and_install() {
 	rm -f "$BIN"
 	(
 		cd "$SCRIPT_DIR"
-		CGO_ENABLED=1 go build -trimpath -o "$BIN" ./cmd/messenger-tui
+		CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$BIN" ./cmd/messenger-tui
 	)
 	chmod 0755 "$BIN"
 	ok "Installed ${BIN}"

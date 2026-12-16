@@ -17,18 +17,18 @@ import (
 )
 
 type fakeSetupClient struct {
-	me            meta.Me
-	chats         []meta.Chat
-	connectErr    error
-	connectCalls  int
-	connectEnc    bool
-	hasHistory    bool
-	backupExists  bool
-	backupErr     error
-	restoreFn     func(pin []byte) error
-	restoreCalls  int
-	restoredPINs  []string
-	closed        bool
+	me           meta.Me
+	chats        []meta.Chat
+	connectErr   error
+	connectCalls int
+	connectEnc   bool
+	hasHistory   bool
+	backupExists bool
+	backupErr    error
+	restoreFn    func(pin []byte) error
+	restoreCalls int
+	restoredPINs []string
+	closed       bool
 }
 
 func (f *fakeSetupClient) Me() meta.Me        { return f.me }

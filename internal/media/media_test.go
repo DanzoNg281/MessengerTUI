@@ -5,7 +5,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -143,5 +148,124 @@ func TestTailLevel(t *testing.T) {
 	l, q := TailLevel(loud), TailLevel(quiet)
 	if l < 0.8 || q > 0.3 || TailLevel(dir+"/missing.wav") != 0 {
 		t.Fatalf("loud=%.2f quiet=%.2f", l, q)
+	}
+}
+
+func TestWriteFileAtomicConcurrentAndPerms(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "state.json")
+	payloadA := bytes.Repeat([]byte("A"), 256)
+	payloadB := bytes.Repeat([]byte("B"), 256)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		p := payloadA
+		if i%2 == 1 {
+			p = payloadB
+		}
+		go func(data []byte) {
+			defer wg.Done()
+			if err := WriteFileAtomic(dst, data); err != nil {
+				errs <- err
+			}
+		}(p)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent WriteFileAtomic failed: %v", err)
+	}
+
+	got, err := os.ReadFile(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payloadA) && !bytes.Equal(got, payloadB) {
+		t.Fatalf("file contents corrupted across concurrent writes: len=%d", len(got))
+	}
+	st, err := os.Stat(dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o600 {
+		t.Fatalf("mode = %04o, want 0600", st.Mode().Perm())
+	}
+	entries, _ := os.ReadDir(dir)
+	if len(entries) != 1 {
+		t.Fatalf("expected only target file in dir, got %d entries", len(entries))
+	}
+}
+
+func TestPruneCacheOldestFirst(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Now()
+	mk := func(name string, size int, age time.Duration) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, make([]byte, size), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := now.Add(-age)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	oldFile := mk("oldest.bin", 120, 3*time.Hour)
+	midFile := mk("middle.bin", 100, 2*time.Hour)
+	newFile := mk("newest.bin", 80, 1*time.Hour)
+	recentTmp := mk("active.tmp", 300, 0)
+
+	if err := PruneCache(dir, 200); err != nil {
+		t.Fatalf("PruneCache: %v", err)
+	}
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Fatalf("oldest file should be pruned, err=%v", err)
+	}
+	if _, err := os.Stat(midFile); err != nil {
+		t.Fatalf("middle file should survive (100+80 <= 200): %v", err)
+	}
+	if _, err := os.Stat(newFile); err != nil {
+		t.Fatalf("newest file should survive: %v", err)
+	}
+	if _, err := os.Stat(recentTmp); err != nil {
+		t.Fatalf("recent .tmp file should be spared: %v", err)
+	}
+}
+
+func TestSafeLocalPath(t *testing.T) {
+	if got := safeLocalPath("-leading.mp4"); got != "./-leading.mp4" {
+		t.Fatalf("safeLocalPath(-leading.mp4) = %q", got)
+	}
+	if got := safeLocalPath("/tmp/-ok.mp4"); got != "/tmp/-ok.mp4" {
+		t.Fatalf("safeLocalPath(/tmp/-ok.mp4) = %q", got)
+	}
+	if got := safeLocalPath(""); got != "" {
+		t.Fatalf("safeLocalPath empty = %q", got)
+	}
+}
+
+func TestSignalStopDoesNotBlock(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "sleep 30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+
+	start := time.Now()
+	SignalStop(cmd, done)
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("SignalStop blocked for %v", elapsed)
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("child process did not exit after SignalStop")
 	}
 }

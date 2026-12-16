@@ -20,7 +20,65 @@ func (m Model) View() tea.View {
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion // mouse wheel scrolling
 	v.WindowTitle = "messenger-tui"
+	v.Cursor = m.cursor()
 	return v
+}
+
+func (m Model) cursor() *tea.Cursor {
+	if m.width < 60 || m.height < 16 || m.fatal != "" {
+		return nil
+	}
+	if m.pal != nil {
+		if !m.pal.searching && m.pal.query == "" {
+			return nil
+		}
+		x, y, w, _ := m.paletteBoxGeometry()
+		curX := min(x+1+ansi.StringWidth(" › "+m.pal.query), x+w-2)
+		return tea.NewCursor(curX, y+1)
+	}
+	if m.picker != nil {
+		x, y, _, _, listW, _, _, _ := m.pickerBoxGeometry()
+		if m.picker.typing {
+			curX := min(x+1+ansi.StringWidth(" "+pickerInputLabel(m.picker.kind)+": "+m.picker.input), x+listW)
+			return tea.NewCursor(curX, y+1)
+		}
+		head := pickerHeaderText(m.picker, listW)
+		curX := min(x+1+ansi.StringWidth(head), x+listW)
+		return tea.NewCursor(curX, y+1)
+	}
+	if m.gif != nil {
+		x, y, _, _, listW, _, _, _ := m.gifBoxGeometry()
+		if c := m.gif.input.Cursor(); c != nil {
+			c.X = min(x+2+c.X, x+listW)
+			c.Y = y + 1 + c.Y
+			return c
+		}
+		return nil
+	}
+	if m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
+		return nil
+	}
+	if m.filtering {
+		if c := m.filter.Cursor(); c != nil {
+			c.X = min(2+c.X, m.sidebarWidth()-2)
+			c.Y = 2 + c.Y
+			return c
+		}
+		return nil
+	}
+	if m.focus == focusCompose {
+		if _, ok := m.openChat(); !ok {
+			return nil
+		}
+		if c := m.compose.Cursor(); c != nil {
+			composeX := m.msgOriginCol() - 1
+			composeY := m.msgOriginRow() - 1 + m.msgAreaHeight() + 1
+			c.X = min(composeX+c.X, m.sidebarWidth()+m.rightWidth()-3)
+			c.Y = min(composeY+c.Y, composeY+m.composeH()-1)
+			return c
+		}
+	}
+	return nil
 }
 
 // --- layout ---
@@ -66,9 +124,13 @@ func rowLines(r row) int {
 }
 
 func (m *Model) layout() {
-	m.compose.SetWidth(max(m.contentWidth(), 10))
+	m.compose.SetWidth(max(m.contentWidth()-1, 10))
 	m.compose.SetHeight(m.composeH())
 	m.filter.SetWidth(max(m.sidebarWidth()-8, 5))
+	if m.gif != nil {
+		_, _, _, _, listW, _, _, _ := m.gifBoxGeometry()
+		m.gif.input.SetWidth(max(listW-4, 8))
+	}
 	m.clampSidebar()
 }
 
@@ -156,8 +218,11 @@ func (m Model) frameTop(title string, w int, focused bool) string {
 }
 
 func (m Model) frameMid(content string, w int, focused bool) string {
-	bs := m.borderStyle(focused)
-	return bs.Render("│") + " " + fit(content, w-4) + " " + bs.Render("│")
+	return m.frameMidWith(content, w, m.borderStyle(focused).Render("│"))
+}
+
+func (m Model) frameMidWith(content string, w int, border string) string {
+	return border + " " + fit(content, w-4) + " " + border
 }
 
 func (m Model) frameDivider(title string, w int, focused bool) string {
@@ -176,13 +241,14 @@ func (m Model) frameBottom(w int, focused bool) string {
 
 func (m Model) renderSidebar(w, h int) []string {
 	focused := m.focus == focusSidebar && !m.overlayOpen()
+	border := m.borderStyle(focused).Render("│")
 	lines := []string{m.frameTop(m.st.Title.Render("Chats"), w, focused)}
 	inner := w - 4
 	if m.filtering {
-		lines = append(lines, m.frameMid(m.filter.View(), w, focused))
+		lines = append(lines, m.frameMidWith(m.filter.View(), w, border))
 	} else {
 		hint := Icons.Search + " Search chats"
-		lines = append(lines, m.frameMid(m.st.Dim.Render(hint)+fitRight(m.st.Key.Render(" / "), max(inner-ansi.StringWidth(hint), 3)), w, focused))
+		lines = append(lines, m.frameMidWith(m.st.Dim.Render(hint)+fitRight(m.st.Key.Render(" / "), max(inner-ansi.StringWidth(hint), 3)), w, border))
 	}
 	rowsH := h - 3
 	var body []string
@@ -200,7 +266,7 @@ func (m Model) renderSidebar(w, h int) []string {
 		body = append(body, "")
 	}
 	for _, l := range body[:rowsH] {
-		lines = append(lines, m.frameMid(l, w, focused))
+		lines = append(lines, m.frameMidWith(l, w, border))
 	}
 	lines = append(lines, m.frameBottom(w, focused))
 	return lines
@@ -372,7 +438,7 @@ func (m Model) renderRight(w, h int) []string {
 		return frame(m.videoHeader(), m.videoBody(cw, area))
 	case m.viewer != "":
 		title := m.st.Title.Render("Photo") + m.st.Dim.Render(" · Esc close · O open in image viewer")
-		if e := m.gfx.entries[m.viewer]; e != nil && e.animated() {
+		if e := m.viewerMediaEntry(); e != nil && e.animated() {
 			if m.viewerPaused {
 				title = m.st.Accent.Render(Icons.GIF+" GIF") + m.st.Warn.Render(" (paused)") + m.st.Dim.Render(" · Space play · Esc close · O open")
 			} else {
@@ -401,6 +467,8 @@ func (m Model) renderRight(w, h int) []string {
 
 	msgFocused := m.focus == focusMessages && !m.overlayOpen()
 	compFocused := m.focus == focusCompose && !m.overlayOpen()
+	msgBorder := m.borderStyle(msgFocused).Render("│")
+	compBorder := m.borderStyle(compFocused).Render("│")
 	lines = append(lines, m.frameTop(header, w, msgFocused))
 
 	st := m.states[ch.ID]
@@ -415,13 +483,16 @@ func (m Model) renderRight(w, h int) []string {
 		off := min(st.offset, max(0, len(all)-msgH))
 		end := len(all) - off
 		start := max(0, end-msgH)
-		body = all[start:end]
-		for len(body) < msgH {
-			body = append([]string{""}, body...)
+		if end-start < msgH {
+			padded := make([]string, msgH)
+			copy(padded[msgH-(end-start):], all[start:end])
+			body = padded
+		} else {
+			body = all[start:end]
 		}
 	}
 	for _, l := range body {
-		lines = append(lines, m.frameMid(l, w, msgFocused))
+		lines = append(lines, m.frameMidWith(l, w, msgBorder))
 	}
 
 	// divider: typing indicator or scroll position
@@ -440,10 +511,10 @@ func (m Model) renderRight(w, h int) []string {
 		if i < len(cl) {
 			l = cl[i]
 		}
-		lines = append(lines, m.frameMid(l, w, compFocused))
+		lines = append(lines, m.frameMidWith(l, w, compBorder))
 	}
 	plus := m.renderAttachBar(cw)
-	lines = append(lines, m.frameMid(plus, w, compFocused))
+	lines = append(lines, m.frameMidWith(plus, w, compBorder))
 	lines = append(lines, m.frameBottom(w, compFocused))
 	return padLines(lines, w, h)
 }
@@ -851,10 +922,18 @@ func (m Model) popup() ([]string, int, int) {
 	return nil, 0, 0
 }
 
-func (m Model) renderPalette() ([]string, int, int) {
-	w := min(64, m.width-4)
+func (m Model) paletteBoxGeometry() (x, y, w, h int) {
+	w = min(64, m.width-4)
 	items := m.pal.items()
-	h := min(max(len(items), 1)+5, m.height-2)
+	h = min(max(len(items), 1)+5, m.height-2)
+	x = max((m.width-w)/2, 0)
+	y = max((m.height-h)/2, 1)
+	return
+}
+
+func (m Model) renderPalette() ([]string, int, int) {
+	_, _, w, h := m.paletteBoxGeometry()
+	items := m.pal.items()
 	listRows := max(h-4, 1)
 	if len(items) > 0 {
 		m.pal.sel = min(max(m.pal.sel, 0), len(items)-1)
@@ -874,7 +953,7 @@ func (m Model) renderPalette() ([]string, int, int) {
 	var body []string
 	prompt := m.st.Dim.Render("press a key, or Tab to search")
 	if m.pal.searching || m.pal.query != "" {
-		prompt = m.st.FocusBorder.Render("› ") + m.pal.query + m.st.FocusBorder.Render("▏")
+		prompt = m.st.FocusBorder.Render("› ") + m.pal.query
 	}
 	body = append(body, " "+prompt, m.st.Border.Render(" "+strings.Repeat("─", w-4)))
 	if len(items) == 0 {
@@ -898,19 +977,33 @@ func (m Model) renderPalette() ([]string, int, int) {
 	return box(m.st.Accent.Render(Icons.Command+" Commands")+m.st.Dim.Render(" · Ctrl+Space"), body, w, h, m.st, true), w, h
 }
 
+func pickerInputLabel(kind pickKind) string {
+	switch kind {
+	case pickGIF:
+		return "Path or GIF link"
+	case pickVideo:
+		return "Path or video link"
+	default:
+		return "Path"
+	}
+}
+
+func pickerHeaderText(p *picker, listW int) string {
+	loc := strings.Replace(p.dir, homeDir(), "~", 1)
+	head := " " + Icons.Folder + " " + ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…")
+	if p.filter != "" {
+		head += "  filter: " + p.filter
+	}
+	return head
+}
+
 func (m Model) renderPicker() ([]string, int, int) {
 	p := m.picker
 	_, _, w, h, listW, rows, listLimit, showPreview := m.pickerBoxGeometry()
 	var left []string
 	if p.typing {
-		label := "Path"
-		switch p.kind {
-		case pickGIF:
-			label = "Path or GIF link"
-		case pickVideo:
-			label = "Path or video link"
-		}
-		left = append(left, " "+label+": "+p.input+m.st.FocusBorder.Render("▏"))
+		label := pickerInputLabel(p.kind)
+		left = append(left, " "+label+": "+p.input)
 		if len(p.complete) > 1 && len(left) < listLimit {
 			left = append(left, m.st.Dim.Render(" "+strings.Join(p.complete, "  ")))
 		}

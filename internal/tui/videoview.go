@@ -284,7 +284,12 @@ func (m *Model) closeVideo() tea.Cmd {
 		return nil
 	}
 	vp := m.video
-	vp.stopActive(m.getVideoHooks())
+	hooks := m.getVideoHooks()
+	if m.videoHooks == nil {
+		go vp.stopActive(hooks)
+	} else {
+		vp.stopActive(hooks)
+	}
 	kittyID := vp.kittyID
 	m.video = nil
 	if m.gfx != nil {
@@ -324,11 +329,10 @@ func mergeVideoInfo(base, probed media.VideoInfo) media.VideoInfo {
 func (m Model) openVideoPlayer(key, path string) (Model, tea.Cmd) {
 	cleanupCmd := m.closeVideo()
 	if m.player != nil {
-		media.Stop(m.player.cmd)
+		media.SignalStop(m.player.cmd, m.player.done)
 		m.player = nil
 	}
-	m.viewer = ""
-	m.viewerPaused = false
+	m.closeViewer()
 	m.errText = ""
 
 	vp := &videoPlayer{
@@ -672,7 +676,7 @@ const ffplayNoticeText = "Playing video in ffplay · Ctrl+Space p switches to in
 
 func (m *Model) launchVideoExternal(path, title string) tea.Cmd {
 	if m.player != nil {
-		media.Stop(m.player.cmd)
+		media.SignalStop(m.player.cmd, m.player.done)
 		m.player = nil
 	}
 	hooks, ctx := m.getVideoHooks(), m.ctx

@@ -5,9 +5,12 @@ package tui
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"time"
@@ -89,8 +92,8 @@ type Model struct {
 	openID      int64
 	states      map[int64]*chatState
 	unread      map[int64]int
-	readHere    map[int64]bool // opened here since the last incoming message
-	markingRead map[int64]bool // per-chat in-flight MarkRead dedup
+	readHere    map[int64]bool                         // opened here since the last incoming message
+	markingRead map[int64]bool                         // per-chat in-flight MarkRead dedup
 	markReadFn  func(context.Context, meta.Chat) error // optional override for tests
 
 	compose textarea.Model
@@ -110,18 +113,18 @@ type Model struct {
 	video        *videoPlayer
 	videoHooks   *videoHooks
 	player       *playback
-	pal        *palette
-	picker     *picker
-	gif        *gifSearch
-	giphy      *giphy.Client
-	vrec       *voiceRec
-	showManual bool
-	docTop     int
-	selMsg     string // key of the selected message
-	typing     map[int64]typingInfo
-	spin       int
-	lastDir    map[pickKind]string
-	cfgPath    string
+	pal          *palette
+	picker       *picker
+	gif          *gifSearch
+	giphy        *giphy.Client
+	vrec         *voiceRec
+	showManual   bool
+	docTop       int
+	selMsg       string // key of the selected message
+	typing       map[int64]typingInfo
+	spin         int
+	lastDir      map[pickKind]string
+	cfgPath      string
 }
 
 // --- messages produced by commands ---
@@ -160,6 +163,7 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 	ti := textinput.New()
 	ti.Prompt = "/ "
 	ti.Placeholder = "filter chats"
+	ti.SetVirtualCursor(false)
 
 	ta := textarea.New()
 	ta.Prompt = ""
@@ -167,29 +171,30 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 	ta.Placeholder = "Aa  Type a message…"
 	ta.SetHeight(2)
 	ta.CharLimit = 0
+	ta.SetVirtualCursor(false)
 	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"))
 	ta.Blur()
 
 	st := stylesFor(ThemeByName(cfg.Theme))
 	m := Model{
-		ctx:       ctx,
-		paths:     paths,
-		opts:      opts,
-		cfg:       cfg,
-		st:        st,
-		collapsed: map[string]bool{},
+		ctx:         ctx,
+		paths:       paths,
+		opts:        opts,
+		cfg:         cfg,
+		st:          st,
+		collapsed:   map[string]bool{},
 		states:      map[int64]*chatState{},
 		unread:      map[int64]int{},
 		readHere:    map[int64]bool{},
 		markingRead: map[int64]bool{},
-		filter:    ti,
-		compose:   ta,
-		phase:     "Loading your inbox…",
-		notice:    cfgNote,
-		gfx:       newGfx(caps),
-		giphy:     giphy.New(giphy.ResolveAPIKey(cfg.GiphyAPIKey)),
-		typing:    map[int64]typingInfo{},
-		lastDir:   map[pickKind]string{},
+		filter:      ti,
+		compose:     ta,
+		phase:       "Loading your inbox…",
+		notice:      cfgNote,
+		gfx:         newGfx(caps),
+		giphy:       giphy.New(giphy.ResolveAPIKey(cfg.GiphyAPIKey)),
+		typing:      map[int64]typingInfo{},
+		lastDir:     map[pickKind]string{},
 	}
 	m.applyComposeStyles()
 	return m
@@ -227,22 +232,14 @@ func Run(ctx context.Context, paths session.Paths, opts meta.Options) error {
 	caps := termimg.Detect(os.Getenv("MESSENGER_TUI_IMAGES"))
 	m := New(ctx, paths, cfg, note, opts, caps)
 	m.cfgPath = cfgPath
+	go func() {
+		if dir, err := media.CacheDir(); err == nil {
+			_ = media.PruneCache(dir, 100<<20)
+		}
+	}()
 	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
 	if fm, ok := final.(Model); ok {
-		if fm.gif != nil {
-			fm.gif.cancelAnim()
-		}
-		fm.closeVideo()
-		if fm.player != nil {
-			media.Stop(fm.player.cmd)
-		}
-		if fm.vrec != nil {
-			media.Stop(fm.vrec.cmd)
-			if fm.vrec.player != nil {
-				media.Stop(fm.vrec.player)
-			}
-			_ = os.Remove(fm.vrec.path)
-		}
+		fm.cleanup()
 		if fm.client != nil {
 			fm.client.Close()
 		}
@@ -357,12 +354,17 @@ func (m *Model) markReadCmd(ch meta.Chat, force bool) tea.Cmd {
 // Update handles a message, then lazily loads visible media and keeps
 // inline pictures in sync with the layout.
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg.(type) {
+	case tea.MouseMotionMsg, tea.MouseReleaseMsg:
+		return m, nil
+	}
 	res, cmd := m.update(msg)
 	nm, ok := res.(Model)
 	if !ok || nm.gfx == nil {
 		return res, cmd
 	}
-	if _, isSync := msg.(gfxSyncMsg); isSync {
+	switch msg.(type) {
+	case gfxSyncMsg, spinMsg, tickMsg, clipMsg, kittyReadyMsg:
 		return nm, cmd
 	}
 	cmds := []tea.Cmd{cmd, nm.afterUpdate()}
@@ -377,6 +379,22 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case mediaReadyMsg:
 		return m.handleMediaReady(msg)
+	case viewerReadyMsg:
+		if m.viewer == msg.key && msg.e != nil && m.gfx != nil {
+			m.gfx.freeEntryKitty(m.gfx.viewerEntry)
+			m.gfx.viewerKey = msg.key
+			m.gfx.viewerEntry = msg.e
+			m.gfx.dirty = true
+		}
+		return m, nil
+	case kittyReadyMsg:
+		if e := m.lookupPlacementEntry(msg.key); e != nil {
+			delete(e.kittyEncoding, msg.frame)
+			if len(msg.png) > 0 {
+				e.setKittyPNG(msg.frame, msg.png)
+			}
+		}
+		return m, nil
 	case sixelReadyMsg:
 		if e := m.lookupPlacementEntry(msg.key); e != nil {
 			if e.sixel == nil {
@@ -438,14 +456,22 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case previewMsg:
-		m.gfx.previews[msg.path] = msg.e
+		if m.picker != nil && msg.e != nil && m.gfx != nil {
+			msg.e.lastUsed = m.gfx.nextTouch()
+			m.gfx.previews[msg.path] = msg.e
+			m.gfx.evictPreviews(msg.path)
+		}
 		return m, nil
 	case gifDebounceMsg:
 		return m.handleGifDebounce(msg)
 	case gifResultsMsg:
 		return m.handleGifResults(msg)
 	case gifPreviewMsg:
-		m.gfx.previews[msg.key] = msg.e
+		if m.gif != nil && msg.e != nil && m.gfx != nil {
+			msg.e.lastUsed = m.gfx.nextTouch()
+			m.gfx.previews[msg.key] = msg.e
+			m.gfx.evictPreviews(msg.key)
+		}
 		return m, nil
 	case gifAnimPreviewMsg:
 		return m.handleGifAnimPreview(msg)
@@ -479,7 +505,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.me = msg.client.Me()
 		m.refreshChats()
 		m.phase = "Connecting…"
-		return m, m.connectCmd()
+		return m, tea.Batch(m.connectCmd(), freeMemoryCmd())
 
 	case connectedMsg:
 		if msg.err != nil {
@@ -754,28 +780,60 @@ func (m Model) handleHistory(msg historyMsg) (tea.Model, tea.Cmd) {
 // sender+text within a minute for messages without an ID) and sorts by time.
 func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 	out := slices.Clone(existing)
+	idSet := make(map[string]struct{}, len(out)+len(msgs))
+	var noIDIdx []int
+	for i := range out {
+		if out[i].ID != "" {
+			idSet[out[i].ID] = struct{}{}
+		} else {
+			noIDIdx = append(noIDIdx, i)
+		}
+	}
 	for _, n := range msgs {
+		if n.ID != "" {
+			if _, ok := idSet[n.ID]; ok {
+				continue
+			}
+			matched := false
+			for pos, idx := range noIDIdx {
+				o := &out[idx]
+				if o.FromMe == n.FromMe && o.Text == n.Text && absDur(o.Time.Sub(n.Time)) < time.Minute {
+					o.ID = n.ID
+					idSet[n.ID] = struct{}{}
+					noIDIdx[pos] = noIDIdx[len(noIDIdx)-1]
+					noIDIdx = noIDIdx[:len(noIDIdx)-1]
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				out = append(out, n)
+				idSet[n.ID] = struct{}{}
+			}
+			continue
+		}
 		dup := false
 		for i := range out {
 			o := &out[i]
-			if n.ID != "" && o.ID == n.ID {
-				dup = true
-				break
-			}
-			if (n.ID == "" || o.ID == "") && o.FromMe == n.FromMe && o.Text == n.Text && absDur(o.Time.Sub(n.Time)) < time.Minute {
-				if o.ID == "" {
-					o.ID = n.ID
-				}
+			if o.FromMe == n.FromMe && o.Text == n.Text && absDur(o.Time.Sub(n.Time)) < time.Minute {
 				dup = true
 				break
 			}
 		}
 		if !dup {
 			out = append(out, n)
+			noIDIdx = append(noIDIdx, len(out)-1)
 		}
 	}
 	slices.SortStableFunc(out, func(a, b meta.Message) int { return a.Time.Compare(b.Time) })
 	return out
+}
+
+func freeMemoryCmd() tea.Cmd {
+	return func() tea.Msg {
+		debug.FreeOSMemory()
+		return clipMsg{}
+	}
 }
 
 func absDur(d time.Duration) time.Duration {
@@ -833,6 +891,7 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 	if m.openID != ch.ID {
 		m.selMsg = ""
 		m.selAtt = ""
+		m.closeViewer()
 	}
 	hadUnread := ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0
 	m.openID = ch.ID
@@ -963,7 +1022,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openPalette()
 	}
 	if m.pal != nil {
-		c, closePal := m.pal.key(k)
+		c, closePal := m.pal.handleKey(msg)
 		if closePal {
 			m.pal = nil
 		}
@@ -973,7 +1032,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.picker != nil {
-		return m.handlePickerKey(k)
+		return m.handlePickerKeyMsg(msg)
 	}
 	if m.gif != nil {
 		return m.handleGifKey(msg)
@@ -1013,19 +1072,26 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.viewer != "" {
 		switch k {
 		case "esc", "q", "o", "enter", "backspace":
-			m.viewer = ""
-			m.viewerPaused = false
+			m.closeViewer()
 		case "space", " ":
-			if e := m.gfx.entries[m.viewer]; e != nil && e.animated() {
+			if e := m.viewerMediaEntry(); e != nil && e.animated() {
 				m.viewerPaused = !m.viewerPaused
 				if !m.viewerPaused {
 					e.nextFrame = time.Time{}
 				}
 			}
 		case "O":
-			if e := m.gfx.entries[m.viewer]; e != nil && e.path != "" {
-				if err := media.OpenExternal(e.path); err != nil {
-					m.errText = err.Error()
+			if e := m.viewerMediaEntry(); e != nil {
+				path := e.path
+				if path == "" && m.gfx != nil {
+					if orig := m.gfx.entries[m.viewer]; orig != nil {
+						path = orig.path
+					}
+				}
+				if path != "" {
+					if err := media.OpenExternal(path); err != nil {
+						m.errText = err.Error()
+					}
 				}
 			}
 		}
@@ -1239,7 +1305,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, m.togglePlay(md)
 		}
 		if m.player != nil {
-			media.Stop(m.player.cmd)
+			media.SignalStop(m.player.cmd, m.player.done)
 			m.player = nil
 		}
 	case "esc":
@@ -1478,6 +1544,9 @@ func (m *Model) scroll(d int) tea.Cmd {
 	if !ok {
 		return nil
 	}
+	if d != 0 && m.gfx != nil {
+		m.gfx.scrollUntil = m.gfx.now().Add(120 * time.Millisecond)
+	}
 	st := m.state(ch.ID)
 	lines := m.messageLines(ch, st)
 	maxOff := max(0, len(lines)-m.msgAreaHeight())
@@ -1508,6 +1577,50 @@ func (m Model) messageLinesEx(ch meta.Chat, st *chatState) ([]string, []MediaSpa
 // messageLinesFull also returns the first line of each message.
 func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaSpan, []int, int) {
 	w := m.contentWidth()
+	now := time.Now()
+	if m.gfx != nil {
+		now = m.gfx.now()
+	}
+	errStr := ""
+	if st.err != nil {
+		errStr = st.err.Error()
+	}
+	var playingKey string
+	var playingSec int
+	if m.player != nil {
+		playingKey = m.player.key
+		playingSec = int(now.Sub(m.player.started) / (250 * time.Millisecond))
+	}
+	var cacheKey chatRenderKey
+	if m.gfx != nil {
+		cacheKey = chatRenderKey{
+			chatID:       ch.ID,
+			width:        w,
+			themeName:    m.st.Theme.Name,
+			mono:         m.st.mono,
+			imgMode:      m.gfx.caps.Mode,
+			cellW:        m.gfx.caps.CellW,
+			cellH:        m.gfx.caps.CellH,
+			videoPlayer:  m.cfg.EffectiveVideoPlayer(),
+			selMsg:       m.selMsg,
+			selAtt:       m.selAtt,
+			playingKey:   playingKey,
+			playingSec:   playingSec,
+			minuteBucket: now.Unix() / 60,
+			loading:      st.loading,
+			hasMore:      st.hasMore,
+			loaded:       st.loaded,
+			note:         st.note,
+			errText:      errStr,
+			msgCount:     len(st.msgs),
+			msgHash:      m.hashChatMessages(st.msgs),
+		}
+		if m.gfx.chatCache != nil && m.gfx.chatCache.key == cacheKey {
+			c := m.gfx.chatCache
+			return c.lines, c.spans, c.starts, c.prefix
+		}
+	}
+
 	var lines []string
 	switch {
 	case st.loading && st.hasMore:
@@ -1529,7 +1642,7 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 			sel = i
 		}
 	}
-	body, spans, starts := RenderMessagesEx(st.msgs, w, time.Now(), m.st, RenderOpts{
+	body, spans, starts := RenderMessagesEx(st.msgs, w, now, m.st, RenderOpts{
 		Selected: sel,
 		Media: func(_, _ int, md meta.Media, width int) []string {
 			return m.mediaLines(md, width)
@@ -1537,7 +1650,88 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 	})
 	lines = append(lines, body...)
 	if st.err != nil {
-		lines = append(lines, m.st.Err.Render("  Couldn't load messages: "+st.err.Error()))
+		lines = append(lines, m.st.Err.Render("  Couldn't load messages: "+errStr))
+	}
+	if m.gfx != nil {
+		m.gfx.renderCalls++
+		m.gfx.chatCache = &chatRenderCache{
+			key:    cacheKey,
+			lines:  lines,
+			spans:  spans,
+			starts: starts,
+			prefix: prefix,
+		}
 	}
 	return lines, spans, starts, prefix
+}
+
+func (m Model) hashChatMessages(msgs []meta.Message) uint64 {
+	h := fnv.New64a()
+	var buf [8]byte
+	writeInt := func(v int64) {
+		binary.LittleEndian.PutUint64(buf[:], uint64(v))
+		_, _ = h.Write(buf[:])
+	}
+	writeStr := func(s string) {
+		writeInt(int64(len(s)))
+		_, _ = h.Write([]byte(s))
+	}
+	writeBool := func(b bool) {
+		if b {
+			buf[0] = 1
+		} else {
+			buf[0] = 0
+		}
+		_, _ = h.Write(buf[:1])
+	}
+	writeInt(int64(len(msgs)))
+	for _, msg := range msgs {
+		writeStr(msg.ID)
+		writeBool(msg.FromMe)
+		writeInt(msg.SenderID)
+		writeStr(msg.SenderName)
+		writeInt(msg.Time.UnixNano())
+		writeStr(msg.Text)
+		writeBool(msg.Encrypted)
+		writeInt(int64(len(msg.Media)))
+		for _, md := range msg.Media {
+			writeInt(int64(md.Kind))
+			key := mediaKey(md)
+			writeStr(key)
+			writeStr(md.MimeType)
+			writeStr(md.FileName)
+			writeInt(int64(md.Width))
+			writeInt(int64(md.Height))
+			writeInt(int64(md.Duration))
+			writeInt(int64(len(md.Waveform)))
+			writeBool(md.Downloadable())
+			if m.gfx != nil && key != "" {
+				if e := m.gfx.entries[key]; e != nil {
+					writeInt(int64(e.state))
+					writeInt(int64(e.origW))
+					writeInt(int64(e.origH))
+					writeInt(int64(e.currentFrameIdx()))
+					writeBool(e.img != nil)
+					if e.img != nil {
+						b := e.img.Bounds()
+						writeInt(int64(b.Dx()))
+						writeInt(int64(b.Dy()))
+					}
+					writeInt(int64(len(e.frames)))
+					if e.videoInfo != nil {
+						writeBool(true)
+						writeInt(int64(e.videoInfo.Duration))
+						writeInt(int64(e.videoInfo.Width))
+						writeInt(int64(e.videoInfo.Height))
+					} else {
+						writeBool(false)
+					}
+					if e.err != nil {
+						writeStr(e.err.Error())
+					}
+				}
+			}
+		}
+	}
+	return h.Sum64()
 }
