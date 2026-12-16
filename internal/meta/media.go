@@ -10,7 +10,6 @@ import (
 	"image/jpeg"
 	"io"
 	"math"
-	"net"
 	"net/http"
 	neturl "net/url"
 	"os"
@@ -213,6 +212,36 @@ func consumerMedia(c *waConsumerApplication.ConsumerApplication_Content) []Media
 // MaxMediaSize caps downloads.
 const MaxMediaSize = 100 << 20
 
+type limitedFile struct {
+	*os.File
+	max int64
+}
+
+func (lf *limitedFile) Write(p []byte) (int, error) {
+	off, err := lf.File.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return 0, err
+	}
+	if off < 0 || off > lf.max || int64(len(p)) > lf.max-off {
+		return 0, fmt.Errorf("attachment exceeds %d byte limit", lf.max)
+	}
+	return lf.File.Write(p)
+}
+
+func (lf *limitedFile) WriteAt(p []byte, off int64) (int, error) {
+	if off < 0 || off > lf.max || int64(len(p)) > lf.max-off {
+		return 0, fmt.Errorf("attachment exceeds %d byte limit", lf.max)
+	}
+	return lf.File.WriteAt(p, off)
+}
+
+func (lf *limitedFile) Truncate(size int64) error {
+	if size < 0 || size > lf.max {
+		return fmt.Errorf("attachment exceeds %d byte limit", lf.max)
+	}
+	return lf.File.Truncate(size)
+}
+
 // MediaPath downloads (and for encrypted chats decrypts) an attachment into
 // ~/.cache/messenger-tui/media and returns the local file path. Files that
 // are already cached are returned immediately.
@@ -220,28 +249,64 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 	if !m.Downloadable() {
 		return "", errors.New("this attachment can't be downloaded")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	dir, err := media.CacheDir()
 	if err != nil {
 		return "", err
 	}
 	path := media.CachePath(dir, m.key, media.ExtFor(m.MimeType))
 	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+		now := time.Now()
+		_ = os.Chtimes(path, now, now)
 		return path, nil
 	}
 	if m.transport != nil {
-		c.e2eeMu.Lock()
-		cli := c.e2ee
-		c.e2eeMu.Unlock()
+		cli := c.e2eeClient()
 		if cli == nil {
 			return "", errors.New("encrypted chats aren't connected yet")
 		}
-		data, derr := cli.DownloadFB(ctx, m.transport, m.waType)
-		if derr != nil {
-			return "", fmt.Errorf("downloading attachment: %w", derr)
-		}
-		if err := media.WriteFileAtomic(path, data); err != nil {
+		f, err := os.CreateTemp(dir, ".e2ee-*.tmp")
+		if err != nil {
 			return "", err
 		}
+		tmp := f.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				_ = os.Remove(tmp)
+			}
+		}()
+		if err := f.Chmod(0o600); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		lf := &limitedFile{File: f, max: MaxMediaSize}
+		if derr := cli.DownloadFBToFile(ctx, m.transport, m.waType, lf); derr != nil {
+			_ = f.Close()
+			return "", fmt.Errorf("downloading attachment: %w", derr)
+		}
+		st, serr := f.Stat()
+		if serr != nil {
+			_ = f.Close()
+			return "", fmt.Errorf("downloading attachment: %w", serr)
+		}
+		if st.Size() <= 0 {
+			_ = f.Close()
+			return "", errors.New("downloading attachment: encrypted payload was empty")
+		}
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			return "", err
+		}
+		if err := os.Rename(tmp, path); err != nil {
+			return "", err
+		}
+		cleanup = false
 		return path, nil
 	}
 	if m.url == "local" {
@@ -292,74 +357,14 @@ func checkAttachmentURL(raw string) error {
 	return fmt.Errorf("refusing attachment from unexpected host %q", host)
 }
 
-func checkFetchURL(raw string) error {
-	u, err := neturl.Parse(raw)
-	if err != nil {
-		return fmt.Errorf("bad URL: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return fmt.Errorf("refusing non-http(s) URL scheme %q", u.Scheme)
-	}
-	if u.Hostname() == "" {
-		return errors.New("refusing URL with empty host")
-	}
-	return nil
-}
-
-func isBlockedFetchIP(ip net.IP) bool {
-	return ip == nil || !ip.IsGlobalUnicast() ||
-		ip.IsLoopback() || ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsMulticast() || ip.IsUnspecified()
-}
-
-var fetchDialer = &net.Dialer{
-	Timeout:   30 * time.Second,
-	KeepAlive: 30 * time.Second,
-}
-
-var fetchHTTP = &http.Client{
-	Timeout: 2 * time.Minute,
-	Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
-				if isBlockedFetchIP(ip.IP) {
-					return nil, fmt.Errorf("refusing connection to non-public IP %s", ip.IP)
-				}
-			}
-			for _, ip := range ips {
-				conn, derr := fetchDialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-				if derr == nil {
-					return conn, nil
-				}
-				err = derr
-			}
-			if err == nil {
-				err = errors.New("no addresses returned for host")
-			}
-			return nil, err
-		},
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 {
-			return errors.New("too many redirects")
-		}
-		return checkFetchURL(req.URL.String())
-	},
-}
+var fetchHTTP = media.NewSafeHTTPClient(2 * time.Minute)
 
 func downloadURLToFile(ctx context.Context, client *http.Client, rawURL, mime, dstDir string, finalPath func(sniffMIME string) string, maxBytes int64) (string, error) {
 	if maxBytes <= 0 {
 		return "", errors.New("download size limit must be positive")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -389,9 +394,19 @@ func downloadURLToFile(ctx context.Context, client *http.Client, rawURL, mime, d
 	if maxBytes < int64(len(head)) {
 		headLimit = int(maxBytes) + 1
 	}
-	n, err := io.ReadFull(resp.Body, head[:headLimit])
-	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return "", err
+	n := 0
+	for n < headLimit {
+		nr, rerr := resp.Body.Read(head[n:headLimit])
+		n += nr
+		if errors.Is(rerr, io.EOF) {
+			break
+		}
+		if rerr != nil {
+			return "", rerr
+		}
+	}
+	if n == 0 {
+		return "", errors.New("attachment download returned empty body")
 	}
 	if int64(n) > maxBytes {
 		return "", fmt.Errorf("attachment exceeds %d byte limit", maxBytes)
@@ -429,6 +444,10 @@ func downloadURLToFile(ctx context.Context, client *http.Client, rawURL, mime, d
 		_ = f.Close()
 		return "", fmt.Errorf("attachment exceeds %d byte limit", maxBytes)
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", err
+	}
 	if err := f.Close(); err != nil {
 		return "", err
 	}
@@ -441,13 +460,30 @@ func downloadURLToFile(ctx context.Context, client *http.Client, rawURL, mime, d
 }
 
 func readFileBounded(path string, maxBytes int64) ([]byte, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if st.Size() > maxBytes {
+		return nil, fmt.Errorf("%s is too large (%d bytes, limit %d)", filepath.Base(path), st.Size(), maxBytes)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	if st, err := f.Stat(); err == nil && st.Size() > maxBytes {
-		return nil, fmt.Errorf("%s is too large (%d bytes, limit %d)", filepath.Base(path), st.Size(), maxBytes)
+	stOpen, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !stOpen.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if stOpen.Size() > maxBytes {
+		return nil, fmt.Errorf("%s is too large (%d bytes, limit %d)", filepath.Base(path), stOpen.Size(), maxBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
@@ -641,7 +677,7 @@ func isImageExt(ext string) bool {
 // FetchURL downloads a GIF or image link (for example a GIPHY link) into
 // the cache so it can be sent like a local file.
 func FetchURL(ctx context.Context, url string) (string, error) {
-	if err := checkFetchURL(url); err != nil {
+	if err := media.CheckPublicHTTPURL(url); err != nil {
 		return "", err
 	}
 	dir, err := media.CacheDir()
@@ -978,9 +1014,7 @@ func (c *Client) sendMediaE2EE(ctx context.Context, chat Chat, data []byte, att 
 	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
 		return "", time.Time{}, nil, fmt.Errorf("not connected to encrypted chats: %w", err)
 	}
-	c.e2eeMu.Lock()
-	cli := c.e2ee
-	c.e2eeMu.Unlock()
+	cli := c.e2eeClient()
 	if cli == nil {
 		return "", time.Time{}, nil, errors.New("encrypted chats aren't connected yet")
 	}

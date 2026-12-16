@@ -216,6 +216,21 @@ func BenchmarkScroll60Messages(b *testing.B) {
 	}
 }
 
+func BenchmarkScroll1000Messages(b *testing.B) {
+	m, _, _ := testScrollModel(1000)
+	_ = m.render()
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		delta := 1
+		if i%2 == 1 {
+			delta = -1
+		}
+		_ = m.scroll(delta)
+		_ = m.render()
+	}
+}
+
 func BenchmarkRenderMessages60(b *testing.B) {
 	m, _, st := testScrollModel(60)
 	w := m.contentWidth()
@@ -228,5 +243,63 @@ func BenchmarkRenderMessages60(b *testing.B) {
 				return m.mediaLines(md, width)
 			},
 		})
+	}
+}
+
+func TestHashChatMessagesZeroAllocsAndFieldSensitivity(t *testing.T) {
+	m, _, st := testScrollModel(30)
+	st.msgs[0].Media[0].FileName = "img0.png"
+	st.msgs[1].Body = "original body"
+	st.msgs[2].Media = []meta.Media{{Kind: meta.MediaVoice, Duration: 3 * time.Second, Waveform: []byte{10, 20, 30}}}
+	e := m.gfx.entry(mediaKey(st.msgs[0].Media[0]))
+	e.state = mediaReady
+	e.img = testImg(32, 32)
+	e.imgGen = 1
+
+	allocs := testing.AllocsPerRun(20, func() {
+		_ = m.hashChatMessages(st.msgs)
+	})
+	if allocs != 0 {
+		t.Fatalf("hashChatMessages allocated %.1f times per call, want 0", allocs)
+	}
+
+	h0 := m.hashChatMessages(st.msgs)
+	st.msgs[1].Body = "edited body"
+	h1 := m.hashChatMessages(st.msgs)
+	if h1 == h0 {
+		t.Fatal("hashChatMessages missed msg.Body mutation")
+	}
+
+	st.msgs[2].Media[0].Waveform[1] = 99
+	h2 := m.hashChatMessages(st.msgs)
+	if h2 == h1 {
+		t.Fatal("hashChatMessages missed md.Waveform byte mutation")
+	}
+
+	e.imgGen++
+	h3 := m.hashChatMessages(st.msgs)
+	if h3 == h2 {
+		t.Fatal("hashChatMessages missed e.imgGen mutation")
+	}
+}
+
+func TestExactRenderExpiryTransitions(t *testing.T) {
+	base := time.Date(2026, 12, 16, 10, 0, 10, 0, time.Local)
+	now := base.Add(20 * time.Second) // age 20s ("now")
+	msgs := []meta.Message{
+		{ID: "1", SenderName: "Alice", Text: "hi", Time: base},
+	}
+	until := nextRenderExpiry(msgs, now)
+	wantFirst := base.Add(time.Minute)
+	if !until.Equal(wantFirst) {
+		t.Fatalf("first validUntil = %v, want %v", until, wantFirst)
+	}
+
+	// Still cached at +39s, invalidates at exact 1m boundary (+40s).
+	if !now.Add(39 * time.Second).Before(until) {
+		t.Fatal("expected cache hit just before 1m transition")
+	}
+	if now.Add(40 * time.Second).Before(until) {
+		t.Fatal("expected cache invalidation at exact 1m boundary")
 	}
 }

@@ -195,6 +195,23 @@ func (p *picker) key(k string, page int) (chosen string, cancel bool) {
 
 // handleKey handles a Bubble Tea KeyPressMsg, including multi-rune IME commits.
 func (p *picker) handleKey(msg tea.KeyPressMsg, page int) (chosen string, cancel bool) {
+	if isCommittedTextKey(msg) {
+		ins := sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Text, "\r\n", " "), "\n", " "))
+		if ins != "" {
+			if p.typing {
+				p.err = ""
+				p.input += ins
+				p.complete = nil
+				return "", false
+			}
+			if len([]rune(msg.Text)) > 1 || (msg.Text != ":" && msg.Text != "~") {
+				p.err = ""
+				p.filter += ins
+				p.sel = 0
+				return "", false
+			}
+		}
+	}
 	return p.keyWithText(msg.String(), msg.Text, msg.Mod, page)
 }
 
@@ -211,7 +228,7 @@ func (p *picker) keyWithText(k, text string, mod tea.KeyMod, page int) (chosen s
 			in = expandHome(in)
 			if st, err := os.Stat(in); err == nil {
 				if st.IsDir() {
-					p.typing, p.input, p.err = false, "", ""
+					p.typing, p.input, p.complete, p.err = false, "", nil, ""
 					p.cd(in)
 					return "", false
 				}
@@ -221,8 +238,9 @@ func (p *picker) keyWithText(k, text string, mod tea.KeyMod, page int) (chosen s
 		case "tab":
 			p.err = ""
 			p.input, p.complete = CompletePath(p.input)
-		case "backspace":
+		case "backspace", "shift+backspace", "ctrl+h":
 			p.err = ""
+			p.complete = nil
 			if r := []rune(p.input); len(r) > 0 {
 				p.input = string(r[:len(r)-1])
 			}
@@ -230,6 +248,7 @@ func (p *picker) keyWithText(k, text string, mod tea.KeyMod, page int) (chosen s
 			if ins := printableKeyText(k, text, mod); ins != "" {
 				p.err = ""
 				p.input += ins
+				p.complete = nil
 			}
 		}
 		return "", false
@@ -262,11 +281,11 @@ func (p *picker) keyWithText(k, text string, mod tea.KeyMod, page int) (chosen s
 			p.cd(home)
 		}
 	case "ctrl+l", ":", "tab":
-		p.typing, p.input, p.err = true, p.dir+"/", ""
+		p.typing, p.input, p.complete, p.err = true, p.dir+"/", nil, ""
 		if p.kind == pickGIF {
 			p.input = ""
 		}
-	case "backspace":
+	case "backspace", "shift+backspace", "ctrl+h":
 		if r := []rune(p.filter); len(r) > 0 {
 			p.filter = string(r[:len(r)-1])
 			p.sel = 0

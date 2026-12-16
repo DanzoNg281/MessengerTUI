@@ -141,6 +141,9 @@ func RenderMessagesEx(msgs []meta.Message, width int, now time.Time, st Styles, 
 		width = 12
 	}
 	maxBubble := max(16, width*3/4)
+	if width < 64 {
+		maxBubble = max(16, width*84/100)
+	}
 	var lines []string
 	var spans []MediaSpan
 	starts := make([]int, len(msgs))

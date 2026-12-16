@@ -82,10 +82,11 @@ const exampleConfig = `# messenger-tui configuration
 
 // ParseConfig parses config.toml contents.
 func ParseConfig(data []byte) (Config, error) {
+	raw := strings.TrimPrefix(string(data), "\xef\xbb\xbf")
 	cfg := DefaultConfig()
-	md, err := toml.Decode(string(data), &cfg)
+	md, err := toml.Decode(raw, &cfg)
 	if err != nil {
-		return DefaultConfig(), err
+		return DefaultConfig(), errors.New(scrubConfigSecrets(err.Error()))
 	}
 	if undec := md.Undecoded(); len(undec) > 0 {
 		keys := make([]string, len(undec))
@@ -139,12 +140,77 @@ func LoadConfig(path string) (cfg Config, created bool, err error) {
 	}
 	cfg, err = ParseConfig(data)
 	if err != nil {
-		return cfg, false, fmt.Errorf("%s: %w", path, err)
+		return cfg, false, fmt.Errorf("%s: %s", path, scrubConfigSecrets(err.Error()))
 	}
 	return cfg, false, nil
 }
 
-var tomlTableHeaderLine = regexp.MustCompile(`(?m)^[ \t]*\[`)
+var (
+	tomlTableHeaderLine = regexp.MustCompile(`(?m)^[ \t]*\[`)
+	giphyKeyAssignRe    = regexp.MustCompile(`(?i)(giphy_api_key\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)`)
+)
+
+func scrubConfigSecrets(msg string, secrets ...string) string {
+	for _, s := range secrets {
+		if s == "" {
+			continue
+		}
+		msg = strings.ReplaceAll(msg, strconv.Quote(s), `"[REDACTED]"`)
+		msg = strings.ReplaceAll(msg, s, "[REDACTED]")
+	}
+	return giphyKeyAssignRe.ReplaceAllString(msg, `${1}"[REDACTED]"`)
+}
+
+// extractTOMLInlineComment returns any trailing whitespace+comment (starting at
+// an unquoted '#') on an active TOML key-value line.
+func extractTOMLInlineComment(line string) string {
+	idx := strings.IndexByte(line, '=')
+	if idx < 0 {
+		return ""
+	}
+	inDouble := false
+	inSingle := false
+	escaped := false
+	commentStart := -1
+	for i := idx + 1; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inDouble {
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inDouble = true
+		case '\'':
+			inSingle = true
+		case '#':
+			commentStart = i
+			i = len(line)
+		}
+	}
+	if commentStart < 0 {
+		return ""
+	}
+	wsStart := commentStart
+	for wsStart > idx+1 && (line[wsStart-1] == ' ' || line[wsStart-1] == '\t') {
+		wsStart--
+	}
+	return line[wsStart:]
+}
 
 // WriteGiphyAPIKey writes or updates giphy_api_key in config.toml atomically
 // with 0600 permissions (creating the parent directory with 0700 and seeding
@@ -178,15 +244,27 @@ func writeConfigStringSetting(path, key, value string, redact bool, readBack fun
 			return fmt.Errorf("invalid %s: contains control characters", key)
 		}
 	}
-	data, err := os.ReadFile(path)
+	savePath := path
+	if info, lerr := os.Lstat(path); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		if resolved, rerr := filepath.EvalSymlinks(path); rerr == nil {
+			savePath = resolved
+		}
+	}
+	data, err := os.ReadFile(savePath)
 	if errors.Is(err, os.ErrNotExist) {
 		data = []byte(exampleConfig)
 	} else if err != nil {
 		return err
 	}
 
-	line := key + " = " + strconv.Quote(value)
+	const utf8BOM = "\xef\xbb\xbf"
 	s := string(data)
+	hasBOM := strings.HasPrefix(s, utf8BOM)
+	if hasBOM {
+		s = strings.TrimPrefix(s, utf8BOM)
+	}
+
+	line := key + " = " + strconv.Quote(value)
 	preambleEnd := len(s)
 	if loc := tomlTableHeaderLine.FindStringIndex(s); loc != nil {
 		preambleEnd = loc[0]
@@ -195,7 +273,8 @@ func writeConfigStringSetting(path, key, value string, redact bool, readBack fun
 	activeRe := regexp.MustCompile(`(?m)^[ \t]*` + regexp.QuoteMeta(key) + `[ \t]*=.*$`)
 	commentedRe := regexp.MustCompile(`(?m)^[ \t]*#[ \t]*` + regexp.QuoteMeta(key) + `[ \t]*=.*$`)
 	if loc := activeRe.FindStringIndex(s[:preambleEnd]); loc != nil {
-		s = s[:loc[0]] + line + s[loc[1]:]
+		origLine := s[loc[0]:loc[1]]
+		s = s[:loc[0]] + line + extractTOMLInlineComment(origLine) + s[loc[1]:]
 	} else if loc := commentedRe.FindStringIndex(s[:preambleEnd]); loc != nil {
 		s = s[:loc[0]] + line + s[loc[1]:]
 	} else {
@@ -205,20 +284,24 @@ func writeConfigStringSetting(path, key, value string, redact bool, readBack fun
 		s += "\n"
 	}
 
+	secrets := []string(nil)
+	if redact && value != "" {
+		secrets = append(secrets, value)
+	}
 	parsed, err := ParseConfig([]byte(s))
 	if err != nil {
-		msg := err.Error()
-		if redact && value != "" {
-			msg = strings.ReplaceAll(msg, strconv.Quote(value), `"[REDACTED]"`)
-			msg = strings.ReplaceAll(msg, value, "[REDACTED]")
-		}
-		return fmt.Errorf("validating updated config: %s", msg)
+		return fmt.Errorf("validating updated config: %s", scrubConfigSecrets(err.Error(), secrets...))
 	}
 	if readBack(parsed) != value {
 		return fmt.Errorf("validating updated config: %s round-trip mismatch", key)
 	}
 
-	dir := filepath.Dir(path)
+	out := s
+	if hasBOM {
+		out = utf8BOM + out
+	}
+
+	dir := filepath.Dir(savePath)
 	_, dirStatErr := os.Stat(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -226,5 +309,5 @@ func writeConfigStringSetting(path, key, value string, redact bool, readBack fun
 	if errors.Is(dirStatErr, os.ErrNotExist) {
 		_ = os.Chmod(dir, 0o700)
 	}
-	return media.WriteFileAtomic(path, []byte(s))
+	return media.WriteFileAtomic(savePath, []byte(out))
 }

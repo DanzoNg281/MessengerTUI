@@ -88,7 +88,7 @@ var (
 
 var (
 	defaultAPIClient      = &http.Client{Timeout: DefaultTimeout}
-	defaultDownloadClient = &http.Client{Timeout: DefaultDownloadTimeout}
+	defaultDownloadClient = media.NewSafeHTTPClient(DefaultDownloadTimeout)
 )
 
 // APIError describes a non-200 error response from GIPHY or its media CDN.
@@ -207,7 +207,7 @@ func New(apiKey string) *Client {
 		BaseURL:        DefaultBaseURL,
 		OEmbedURL:      DefaultOEmbedURL,
 		HTTPClient:     &http.Client{Timeout: DefaultTimeout},
-		DownloadClient: &http.Client{Timeout: DefaultDownloadTimeout},
+		DownloadClient: defaultDownloadClient,
 		UserAgent:      DefaultUserAgent,
 	}
 }

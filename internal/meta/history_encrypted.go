@@ -31,7 +31,9 @@ func (c *Client) HasEncryptedHistory() bool {
 	if err := c.ensureState(); err != nil {
 		return false
 	}
-	return c.state.HistoryDevice != nil && c.state.HistoryDevice.ID != ""
+	c.e2eeMu.Lock()
+	defer c.e2eeMu.Unlock()
+	return c.state != nil && c.state.HistoryDevice != nil && c.state.HistoryDevice.ID != ""
 }
 
 func (c *Client) ensureState() error {
@@ -154,8 +156,14 @@ func (c *Client) encryptedHistory(ctx context.Context, chat Chat, cursor string,
 	}
 
 	c.e2eeMu.Lock()
-	device := c.state.HistoryDevice
+	var device *securehistory.Device
+	if c.state != nil {
+		device = c.state.HistoryDevice
+	}
 	c.e2eeMu.Unlock()
+	if device == nil {
+		return HistoryPage{}, ErrNeedHistoryPIN
+	}
 	jid := chatJID(chat)
 	history := c.mx.GetSecureHistoryClient()
 	res, err := history.FetchMessages(ctx, device, jid.User, true, ts, limit)

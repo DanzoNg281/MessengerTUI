@@ -91,20 +91,28 @@ func (c *Client) openStoreLocked(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) connectE2EE(ctx context.Context) error {
+func (c *Client) e2eeClient() *whatsmeow.Client {
 	c.e2eeMu.Lock()
 	defer c.e2eeMu.Unlock()
+	return c.e2ee
+}
+
+func (c *Client) connectE2EE(ctx context.Context) error {
+	c.e2eeMu.Lock()
 	if c.e2ee != nil {
+		c.e2eeMu.Unlock()
 		return nil
 	}
 	ctx = c.log.With().Str("component", "e2ee").Logger().WithContext(ctx)
 	if err := c.openStoreLocked(ctx); err != nil {
+		c.e2eeMu.Unlock()
 		return err
 	}
 	if c.state.WADeviceID != 0 {
 		jid := waTypes.JID{User: strconv.FormatInt(c.me.FBID, 10), Device: c.state.WADeviceID, Server: waTypes.MessengerServer}
 		dev, err := c.store.GetDevice(ctx, jid)
 		if err != nil {
+			c.e2eeMu.Unlock()
 			return fmt.Errorf("loading device keys: %w", err)
 		}
 		c.device = dev
@@ -114,13 +122,16 @@ func (c *Client) connectE2EE(ctx context.Context) error {
 		c.mx.SetDevice(c.device)
 		c.status("Registering messenger-tui as a new Messenger device (your phone may show a notice)...")
 		if err := c.mx.RegisterE2EE(ctx, c.me.FBID); err != nil {
+			c.e2eeMu.Unlock()
 			return fmt.Errorf("registering device: %w", err)
 		}
 		if err := c.device.Save(ctx); err != nil {
+			c.e2eeMu.Unlock()
 			return fmt.Errorf("saving device keys: %w", err)
 		}
 		c.state.WADeviceID = c.device.ID.Device
 		if err := saveState(c.paths.StateFile, c.state); err != nil {
+			c.e2eeMu.Unlock()
 			return err
 		}
 	} else {
@@ -128,15 +139,25 @@ func (c *Client) connectE2EE(ctx context.Context) error {
 	}
 	cli, err := c.mx.PrepareE2EEClient()
 	if err != nil {
+		c.e2eeMu.Unlock()
 		return err
 	}
 	cli.AddEventHandlerWithSuccessStatus(c.handleWAEvent)
 	c.e2ee = cli
 	if err := cli.Connect(); err != nil {
 		c.e2ee = nil
+		c.e2eeMu.Unlock()
 		return err
 	}
+	c.e2eeMu.Unlock()
+
 	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
+		c.e2eeMu.Lock()
+		if c.e2ee == cli {
+			cli.Disconnect()
+			c.e2ee = nil
+		}
+		c.e2eeMu.Unlock()
 		return fmt.Errorf("waiting for the encrypted connection: %w", err)
 	}
 	return nil
@@ -145,6 +166,8 @@ func (c *Client) connectE2EE(ctx context.Context) error {
 // forgetDevice drops the local device after Messenger logged it out, so the
 // next run registers a fresh one.
 func (c *Client) forgetDevice() {
+	c.e2eeMu.Lock()
+	defer c.e2eeMu.Unlock()
 	if c.device != nil {
 		_ = c.device.Delete(context.Background())
 	}
@@ -299,7 +322,11 @@ func (c *Client) Send(ctx context.Context, chat Chat, text string) (Message, err
 	id := makeWAMessageID(methods.GenerateEpochID())
 	jid := chatJID(chat)
 	meta := &waMsgApplication.MessageApplication_Metadata{}
-	resp, err := c.e2ee.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
+	cli := c.e2eeClient()
+	if cli == nil {
+		return Message{}, errors.New("encrypted chats aren't connected yet")
+	}
+	resp, err := cli.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
 	if err != nil {
 		return Message{}, fmt.Errorf("sending encrypted message: %w", err)
 	}

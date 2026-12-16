@@ -442,7 +442,7 @@ func audioAtCommand(path string, startAt time.Duration) (string, []string, error
 		return bin, []string{"-nodisp", "-autoexit", "-loglevel", "quiet", "-protocol_whitelist", "file,pipe", "-ss", sec, safe}, nil
 	}
 	if bin, err := lookPath("mpv"); err == nil {
-		return bin, []string{"--no-video", "--really-quiet", "--start=" + sec, safe}, nil
+		return bin, []string{"--no-video", "--really-quiet", "--ytdl=no", "--load-unsafe-playlists=no", "--demuxer-lavf-o=protocol_whitelist=file,pipe", "--start=" + sec, "--", safe}, nil
 	}
 	return "", nil, errors.New("no audio player found (install ffmpeg or mpv)")
 }

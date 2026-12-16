@@ -86,18 +86,25 @@ func ExtFor(mime string) string {
 }
 
 // safeLocalPath shields local file arguments from tools that interpret a
-// leading '-' as an option flag.
+// leading '-' as an option flag or a leading colon segment as a URL/protocol.
 func safeLocalPath(path string) string {
-	if strings.HasPrefix(path, "-") {
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	firstSeg := path
+	if idx := strings.IndexRune(path, '/'); idx >= 0 {
+		firstSeg = path[:idx]
+	}
+	if strings.HasPrefix(path, "-") || strings.ContainsRune(firstSeg, ':') {
 		return "./" + path
 	}
 	return path
 }
 
-// WriteFileAtomic writes data with 0600 permissions using a unique temp file.
+// WriteFileAtomic writes data with 0600 permissions using a short unique temp file and fsync.
 func WriteFileAtomic(path string, data []byte) error {
 	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	f, err := os.CreateTemp(dir, ".tmp-*")
 	if err != nil {
 		return err
 	}
@@ -116,6 +123,10 @@ func WriteFileAtomic(path string, data []byte) error {
 		_ = f.Close()
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -127,7 +138,7 @@ func WriteFileAtomic(path string, data []byte) error {
 }
 
 // PruneCache trims dir to at most maxBytes by removing the oldest regular
-// files first while ignoring active recent temp files.
+// files first while ignoring active temp/recording/playback files.
 func PruneCache(dir string, maxBytes int64) error {
 	if dir == "" || maxBytes <= 0 {
 		return nil
@@ -146,7 +157,9 @@ func PruneCache(dir string, maxBytes int64) error {
 	}
 	var files []cacheFile
 	var total int64
-	cutoff := time.Now().Add(-30 * time.Second)
+	now := time.Now()
+	activeCutoff := now.Add(-1 * time.Hour)
+	recentCutoff := now.Add(-5 * time.Minute)
 	for _, de := range entries {
 		if de.IsDir() {
 			continue
@@ -156,10 +169,18 @@ func PruneCache(dir string, maxBytes int64) error {
 			continue
 		}
 		name := de.Name()
-		if strings.HasSuffix(name, ".tmp") && info.ModTime().After(cutoff) {
+		isActiveName := strings.HasSuffix(name, ".tmp") ||
+			strings.HasPrefix(name, ".dl-") ||
+			strings.HasPrefix(name, ".e2ee-") ||
+			strings.HasPrefix(name, "recording-") ||
+			strings.HasSuffix(name, ".play.wav")
+		if isActiveName && info.ModTime().After(activeCutoff) {
 			continue
 		}
 		total += info.Size()
+		if maxBytes >= 1<<20 && info.ModTime().After(recentCutoff) {
+			continue
+		}
 		files = append(files, cacheFile{
 			path:    filepath.Join(dir, name),
 			size:    info.Size(),
@@ -198,7 +219,9 @@ type Player struct {
 }
 
 var players = []Player{
-	{Name: "mpv", Args: func(p string) []string { return []string{"--no-video", "--really-quiet", p} }},
+	{Name: "mpv", Args: func(p string) []string {
+		return []string{"--no-video", "--really-quiet", "--ytdl=no", "--load-unsafe-playlists=no", "--demuxer-lavf-o=protocol_whitelist=file,pipe", "--", p}
+	}},
 	{Name: "ffplay", Args: func(p string) []string {
 		return []string{"-nodisp", "-autoexit", "-loglevel", "quiet", "-protocol_whitelist", "file,pipe", p}
 	}},
@@ -235,8 +258,15 @@ func Play(ctx context.Context, path string) (*exec.Cmd, error) {
 	}
 	if p.NeedsWAV && !strings.HasSuffix(path, ".wav") {
 		wav := strings.TrimSuffix(path, filepath.Ext(path)) + ".play.wav"
-		if _, err := os.Stat(wav); err != nil {
-			if err := Convert(ctx, path, wav, "-ac", "1"); err != nil {
+		if st, err := os.Stat(wav); err != nil || st.Size() == 0 {
+			wavTmp := wav + ".tmp.wav"
+			_ = os.Remove(wavTmp)
+			if err := Convert(ctx, path, wavTmp, "-ac", "1"); err != nil {
+				_ = os.Remove(wavTmp)
+				return nil, err
+			}
+			if err := os.Rename(wavTmp, wav); err != nil {
+				_ = os.Remove(wavTmp)
 				return nil, err
 			}
 		}
@@ -271,24 +301,44 @@ func Stop(cmd *exec.Cmd) {
 
 // SignalStop sends SIGINT to cmd's process group without blocking the caller or
 // calling Process.Wait when another goroutine is already waiting on cmd.Wait. If
-// done does not close within 2s, it escalates to SIGKILL asynchronously.
+// the process has already exited (done closed), SignalStop is a no-op so reaped
+// PGIDs are never signaled. If it does not exit within 2s, it escalates to SIGKILL.
 func SignalStop(cmd *exec.Cmd, done <-chan struct{}) {
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
+	if done != nil {
+		select {
+		case <-done:
+			return
+		default:
+		}
+	}
 	pid := cmd.Process.Pid
 	_ = syscall.Kill(-pid, syscall.SIGINT)
-	go func() {
-		if done != nil {
+	if done != nil {
+		go func() {
 			select {
 			case <-done:
 				return
 			case <-time.After(2 * time.Second):
 				_ = syscall.Kill(-pid, syscall.SIGKILL)
 			}
-			return
-		}
+		}()
+		return
+	}
+	waited := make(chan struct{})
+	go func() {
 		_, _ = cmd.Process.Wait()
+		close(waited)
+	}()
+	go func() {
+		select {
+		case <-waited:
+			return
+		case <-time.After(2 * time.Second):
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+		}
 	}()
 }
 
@@ -360,6 +410,8 @@ type VoiceClip struct {
 	Waveform []byte // 64 values 0-255
 }
 
+const maxVoiceWAVBytes = 100 << 20
+
 // PrepareVoiceClip converts a WAV recording to AAC/M4A and computes its
 // duration and waveform.
 func PrepareVoiceClip(ctx context.Context, wavPath string) (VoiceClip, error) {
@@ -367,10 +419,21 @@ func PrepareVoiceClip(ctx context.Context, wavPath string) (VoiceClip, error) {
 	if err != nil {
 		return VoiceClip{}, err
 	}
-	samples, rate, err := ReadWAV(f)
-	f.Close()
+	defer f.Close()
+	if st, err := f.Stat(); err == nil {
+		if !st.Mode().IsRegular() {
+			return VoiceClip{}, errors.New("recording path is not a regular file")
+		}
+		if st.Size() > maxVoiceWAVBytes {
+			return VoiceClip{}, errors.New("the recording is too large")
+		}
+	}
+	samples, rate, err := ReadWAV(io.LimitReader(f, maxVoiceWAVBytes+1))
 	if err != nil {
 		return VoiceClip{}, err
+	}
+	if int64(len(samples))*2 > maxVoiceWAVBytes {
+		return VoiceClip{}, errors.New("the recording is too large")
 	}
 	if len(samples) == 0 || rate == 0 {
 		return VoiceClip{}, errors.New("the recording is empty")

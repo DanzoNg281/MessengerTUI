@@ -36,6 +36,7 @@ type gifSearch struct {
 	loadingMore bool
 	missingKey  bool
 	err         string
+	session     uint64             // monotonic popup open generation
 	seq         int                // increments on each query change to discard stale responses
 	previewSeq  int                // increments on selection/query/close to discard stale animated previews
 	animKey     string             // cache key of the active/in-flight animated preview
@@ -44,24 +45,28 @@ type gifSearch struct {
 }
 
 type gifDebounceMsg struct {
-	seq   int
-	query string
+	session uint64
+	seq     int
+	query   string
 }
 
 type gifResultsMsg struct {
-	seq    int
-	query  string
-	append bool
-	res    giphy.SearchResult
-	err    error
+	session uint64
+	seq     int
+	query   string
+	append  bool
+	res     giphy.SearchResult
+	err     error
 }
 
 type gifPreviewMsg struct {
-	key string
-	e   *mediaEntry
+	session uint64
+	key     string
+	e       *mediaEntry
 }
 
 type gifAnimPreviewMsg struct {
+	session  uint64
 	seq      int
 	key      string
 	e        *mediaEntry
@@ -150,8 +155,11 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 		m.gif = nil
 	}
 	m.picker = nil
+	if m.gfx != nil {
+		m.gfx.pruneIdlePreviews()
+	}
 	gc := m.giphyClient()
-	gs := &gifSearch{input: ti}
+	gs := &gifSearch{input: ti, session: m.gfx.nextGifSession()}
 	m.gif = gs
 	_, _, _, _, listW, _, _, _ := m.gifBoxGeometry()
 	gs.input.SetWidth(max(listW-4, 8))
@@ -166,38 +174,55 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 }
 
 func (m Model) gifDebounceCmd(seq int, query string) tea.Cmd {
+	session := uint64(0)
+	if m.gif != nil {
+		session = m.gif.session
+	}
 	return tea.Tick(gifDebounceDelay, func(time.Time) tea.Msg {
-		return gifDebounceMsg{seq: seq, query: query}
+		return gifDebounceMsg{session: session, seq: seq, query: query}
 	})
 }
 
 func (m Model) gifTrendingCmd(seq, offset int, appendPage bool) tea.Cmd {
 	gc, ctx := m.giphyClient(), m.ctx
+	session := uint64(0)
+	if m.gif != nil {
+		session = m.gif.session
+	}
 	return func() tea.Msg {
 		res, err := gc.Trending(ctx, gifPageSize, offset)
-		return gifResultsMsg{seq: seq, query: "", append: appendPage, res: res, err: err}
+		return gifResultsMsg{session: session, seq: seq, query: "", append: appendPage, res: res, err: err}
 	}
 }
 
 func (m Model) gifSearchCmd(seq int, query string, offset int, appendPage bool) tea.Cmd {
 	gc, ctx := m.giphyClient(), m.ctx
+	session := uint64(0)
+	if m.gif != nil {
+		session = m.gif.session
+	}
 	return func() tea.Msg {
 		res, err := gc.Search(ctx, query, gifPageSize, offset)
-		return gifResultsMsg{seq: seq, query: query, append: appendPage, res: res, err: err}
+		return gifResultsMsg{session: session, seq: seq, query: query, append: appendPage, res: res, err: err}
 	}
 }
 
 func (m Model) gifResolveOEmbedCmd(seq int, pageURL string) tea.Cmd {
 	gc, ctx := m.giphyClient(), m.ctx
+	session := uint64(0)
+	if m.gif != nil {
+		session = m.gif.session
+	}
 	return func() tea.Msg {
 		g, err := gc.ResolveOEmbed(ctx, pageURL)
 		if err != nil {
-			return gifResultsMsg{seq: seq, query: pageURL, err: err}
+			return gifResultsMsg{session: session, seq: seq, query: pageURL, err: err}
 		}
 		return gifResultsMsg{
-			seq:   seq,
-			query: pageURL,
-			res:   giphy.SearchResult{GIFs: []giphy.GIF{g}, TotalCount: 1, Count: 1},
+			session: session,
+			seq:     seq,
+			query:   pageURL,
+			res:     giphy.SearchResult{GIFs: []giphy.GIF{g}, TotalCount: 1, Count: 1},
 		}
 	}
 }
@@ -228,13 +253,13 @@ func (m Model) gifPreviewCmd() tea.Cmd {
 			cmds = append(cmds, func() tea.Msg {
 				dir, err := media.CacheDir()
 				if err != nil {
-					return gifPreviewMsg{key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+					return gifPreviewMsg{session: gs.session, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 				}
 				path, err := gc.DownloadPreview(ctx, g, dir)
 				if err != nil {
-					return gifPreviewMsg{key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+					return gifPreviewMsg{session: gs.session, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 				}
-				return gifPreviewMsg{key: key, e: decodePreviewEntry(path, wantKitty)}
+				return gifPreviewMsg{session: gs.session, key: key, e: decodePreviewEntry(path, wantKitty)}
 			})
 		} else if pe != nil {
 			pe.lastUsed = m.gfx.nextTouch()
@@ -281,34 +306,34 @@ func (m Model) gifPreviewCmd() tea.Cmd {
 	}
 	dlCtx, cancel := context.WithCancel(parentCtx)
 	gs.animCancel = cancel
-	cmds = append(cmds, m.gifAnimPreviewCmd(g, pseq, animKey, dlCtx))
+	cmds = append(cmds, m.gifAnimPreviewCmd(g, gs.session, pseq, animKey, dlCtx))
 	return tea.Batch(cmds...)
 }
 
-func (m Model) gifAnimPreviewCmd(g giphy.GIF, seq int, key string, dlCtx context.Context) tea.Cmd {
+func (m Model) gifAnimPreviewCmd(g giphy.GIF, session uint64, seq int, key string, dlCtx context.Context) tea.Cmd {
 	gc := m.giphyClient()
 	wantKitty := m.gfx != nil && m.gfx.caps.Mode == termimg.ModeKitty
 	return func() tea.Msg {
 		dir, err := media.CacheDir()
 		if err != nil {
-			return gifAnimPreviewMsg{seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+			return gifAnimPreviewMsg{session: session, seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 		}
 		path, err := gc.DownloadAnimPreview(dlCtx, g, dir)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || dlCtx.Err() != nil {
-				return gifAnimPreviewMsg{seq: seq, key: key, canceled: true}
+				return gifAnimPreviewMsg{session: session, seq: seq, key: key, canceled: true}
 			}
-			return gifAnimPreviewMsg{seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
+			return gifAnimPreviewMsg{session: session, seq: seq, key: key, e: &mediaEntry{state: mediaFailed, err: err}}
 		}
 		if dlCtx.Err() != nil {
-			return gifAnimPreviewMsg{seq: seq, key: key, canceled: true}
+			return gifAnimPreviewMsg{session: session, seq: seq, key: key, canceled: true}
 		}
-		return gifAnimPreviewMsg{seq: seq, key: key, e: decodePreviewEntry(path, wantKitty)}
+		return gifAnimPreviewMsg{session: session, seq: seq, key: key, e: decodePreviewEntry(path, wantKitty)}
 	}
 }
 
 func (m Model) handleGifAnimPreview(msg gifAnimPreviewMsg) (Model, tea.Cmd) {
-	if m.gif == nil || msg.seq != m.gif.previewSeq {
+	if m.gif == nil || (msg.session != 0 && msg.session != m.gif.session) || msg.seq != m.gif.previewSeq {
 		return m, nil
 	}
 	m.gif.animLoading = false
@@ -327,7 +352,11 @@ func (m Model) handleGifAnimPreview(msg gifAnimPreviewMsg) (Model, tea.Cmd) {
 		if m.gfx != nil {
 			msg.e.lastUsed = m.gfx.nextTouch()
 			m.gfx.previews[msg.key] = msg.e
-			m.gfx.evictPreviews(msg.key)
+			pin := m.activePreviewPinKey()
+			if pin == "" {
+				pin = msg.key
+			}
+			m.gfx.evictPreviews(pin)
 		}
 	}
 	return m, nil
@@ -360,7 +389,7 @@ func (m *Model) sendGiphyCmd(g giphy.GIF) tea.Cmd {
 }
 
 func (m Model) handleGifDebounce(msg gifDebounceMsg) (Model, tea.Cmd) {
-	if m.gif == nil || msg.seq != m.gif.seq {
+	if m.gif == nil || (msg.session != 0 && msg.session != m.gif.session) || msg.seq != m.gif.seq {
 		return m, nil
 	}
 	m.gif.loading = true
@@ -373,7 +402,7 @@ func (m Model) handleGifDebounce(msg gifDebounceMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) handleGifResults(msg gifResultsMsg) (Model, tea.Cmd) {
-	if m.gif == nil || msg.seq != m.gif.seq {
+	if m.gif == nil || (msg.session != 0 && msg.session != m.gif.session) || msg.seq != m.gif.seq {
 		return m, nil
 	}
 	m.gif.loading = false
@@ -485,6 +514,12 @@ func (m Model) gifMove(d int) (Model, tea.Cmd) {
 
 func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	gs := m.gif
+	if isCommittedTextKey(msg) {
+		var inputCmd tea.Cmd
+		gs.input, inputCmd = gs.input.Update(msg)
+		m, changeCmd := m.onGifInputChanged()
+		return m, tea.Batch(inputCmd, changeCmd)
+	}
 	k := msg.String()
 	page := max(min(26, m.height-2)-8, 1)
 	switch k {
@@ -577,6 +612,14 @@ func (m Model) gifBoxGeometry() (x, y, w, h, listW, rows, listLimit int, showPre
 	return
 }
 
+func gifVisibleSlots(listLimit int, loadingMore bool) int {
+	avail := max(listLimit-2, 1)
+	if loadingMore && avail > 1 {
+		avail--
+	}
+	return avail
+}
+
 func (m Model) handleGifClick(msg tea.MouseClickMsg) (Model, tea.Cmd) {
 	gs := m.gif
 	if gs == nil || msg.Button != tea.MouseLeft {
@@ -584,19 +627,11 @@ func (m Model) handleGifClick(msg tea.MouseClickMsg) (Model, tea.Cmd) {
 	}
 	x, y, _, _, listW, _, listLimit, _ := m.gifBoxGeometry()
 	// Inside the box: row y is top border, y+1 is search input, y+2 is subtitle,
-	// y+3..y+listLimit are the list items.
-	avail := max(listLimit-2, 1)
-	if msg.X >= x+1 && msg.X < x+1+listW && msg.Y >= y+3 && msg.Y < y+3+avail {
+	// y+3..y+2+slots are the clickable result items (spinner row excluded).
+	slots := gifVisibleSlots(listLimit, gs.loadingMore)
+	if msg.X >= x+1 && msg.X < x+1+listW && msg.Y >= y+3 && msg.Y < y+3+slots {
 		idx := gs.top + (msg.Y - (y + 3))
 		if idx >= 0 && idx < len(gs.items) {
-			if idx == gs.sel {
-				g := gs.items[idx]
-				m.closeGifSearch()
-				if m.gfx != nil {
-					m.gfx.purgePreviews()
-				}
-				return m, m.sendGiphyCmd(g)
-			}
 			return m.gifMove(idx - gs.sel)
 		}
 	}
@@ -684,10 +719,7 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 		}
 		top = min(max(top, 0), max(len(gs.items)-avail, 0))
 		gs.top = top
-		itemSlots := avail
-		if gs.loadingMore && itemSlots > 1 {
-			itemSlots--
-		}
+		itemSlots := gifVisibleSlots(listLimit, gs.loadingMore)
 		for i := top; i < len(gs.items) && len(left) < 2+itemSlots; i++ {
 			g := gs.items[i]
 			sizeCol := ""
@@ -735,7 +767,7 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 	}
 
 	attr := m.st.Dim.Render("Powered by GIPHY ")
-	helpText := " ↑↓ select · Enter send · Tab local/URL · Esc close"
+	helpText := " ↑↓/click select · Enter send · Tab local/URL · Esc close"
 	if ansi.StringWidth(helpText)+ansi.StringWidth(attr)+2 > w-2 {
 		helpText = " ↑↓ · Enter send · Tab local · Esc"
 	}
@@ -743,7 +775,11 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 	footer := m.st.Dim.Render(helpText) + strings.Repeat(" ", gap) + attr
 
 	body = append(body, m.st.Border.Render(" "+strings.Repeat("─", w-4)), footer)
-	return box(m.st.Accent.Render(Icons.GIF+" Send a GIF")+m.st.Dim.Render(" · Ctrl+G"), body, w, h, m.st, true), w, h
+	titleText := "Send a GIF"
+	if ch, ok := m.openChat(); ok && sanitize(ch.Name) != "" {
+		titleText = "Send GIF to " + sanitize(ch.Name)
+	}
+	return box(m.st.Accent.Render(Icons.GIF+" "+titleText)+m.st.Dim.Render(" · Ctrl+G"), body, w, h, m.st, true), w, h
 }
 
 func (m Model) gifPopupPreview() (popupPreview, bool) {
@@ -767,13 +803,17 @@ func (m Model) gifPopupPreview() (popupPreview, bool) {
 		return popupPreview{}, false
 	}
 	paneRow, paneCol, paneW := popupPaneOrigin(x, y, w, listW)
-	b := e.img.Bounds()
 	var meta []string
 	meta = append(meta, m.st.Title.Render(ansi.Truncate(sanitize(g.DisplayTitle()), max(paneW-1, 1), "…")))
-	dims := fmt.Sprintf("%d×%d", b.Dx(), b.Dy())
-	if g.Width > 0 && g.Height > 0 {
-		dims = fmt.Sprintf("%d×%d", g.Width, g.Height)
+	dw, dh := e.origW, e.origH
+	if dw <= 0 || dh <= 0 {
+		b := e.img.Bounds()
+		dw, dh = b.Dx(), b.Dy()
 	}
+	if g.Width > 0 && g.Height > 0 {
+		dw, dh = g.Width, g.Height
+	}
+	dims := fmt.Sprintf("%d×%d", dw, dh)
 	if g.SendSize > 0 {
 		dims += " · " + humanSize(g.SendSize)
 	}

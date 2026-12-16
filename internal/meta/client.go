@@ -203,9 +203,11 @@ func (c *Client) Close() {
 	c.e2eeMu.Lock()
 	if c.e2ee != nil {
 		c.e2ee.Disconnect()
+		c.e2ee = nil
 	}
 	if c.store != nil {
 		_ = c.store.Close()
+		c.store = nil
 	}
 	c.e2eeMu.Unlock()
 	c.mx.Disconnect()

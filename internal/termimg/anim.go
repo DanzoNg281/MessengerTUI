@@ -24,7 +24,25 @@ const (
 
 	// DefaultGIFDelay is used when a GIF frame specifies a delay below MinGIFDelay.
 	DefaultGIFDelay = 100 * time.Millisecond
+
+	// MaxDecodeDimension caps image width and height before allocating pixel buffers.
+	MaxDecodeDimension = 16384
+
+	// MaxDecodePixels caps total pixels (W * H) per image before allocating buffers.
+	MaxDecodePixels = 32_000_000
 )
+
+// CheckImageConfig rejects invalid or excessively large image dimensions before
+// allocating decoded pixel buffers (decompression-bomb defense).
+func CheckImageConfig(w, h int) error {
+	if w <= 0 || h <= 0 {
+		return fmt.Errorf("invalid image dimensions %dx%d", w, h)
+	}
+	if w > MaxDecodeDimension || h > MaxDecodeDimension || int64(w)*int64(h) > MaxDecodePixels {
+		return fmt.Errorf("image dimensions %dx%d exceed safe decode limit (%d px max, %d px per side)", w, h, MaxDecodePixels, MaxDecodeDimension)
+	}
+	return nil
+}
 
 // Frame is one fully composited frame of an animated image.
 type Frame struct {
@@ -56,6 +74,16 @@ func DecodeGIFWithLimit(path string, maxSide, maxFrames int) (*AnimatedImage, er
 		return nil, err
 	}
 	defer f.Close()
+	cfg, err := gif.DecodeConfig(f)
+	if err != nil {
+		return nil, fmt.Errorf("decode gif: %w", err)
+	}
+	if err := CheckImageConfig(cfg.Width, cfg.Height); err != nil {
+		return nil, fmt.Errorf("decode gif: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
 	return DecodeGIFReaderWithLimit(f, maxSide, maxFrames)
 }
 
@@ -74,6 +102,18 @@ func DecodeGIFReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIma
 	}
 	if maxFrames <= 0 {
 		maxFrames = MaxGIFFrames
+	}
+	if rs, ok := r.(io.ReadSeeker); ok {
+		cfg, err := gif.DecodeConfig(r)
+		if err != nil {
+			return nil, fmt.Errorf("decode gif: %w", err)
+		}
+		if err := CheckImageConfig(cfg.Width, cfg.Height); err != nil {
+			return nil, fmt.Errorf("decode gif: %w", err)
+		}
+		if _, err := rs.Seek(0, io.SeekStart); err != nil {
+			return nil, err
+		}
 	}
 	g, err := gif.DecodeAll(r)
 	if err != nil {
@@ -95,8 +135,8 @@ func DecodeGIFReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIma
 			}
 		}
 	}
-	if w <= 0 || h <= 0 {
-		return nil, fmt.Errorf("decode gif: invalid dimensions %dx%d", w, h)
+	if err := CheckImageConfig(w, h); err != nil {
+		return nil, fmt.Errorf("decode gif: %w", err)
 	}
 
 	n := len(g.Image)

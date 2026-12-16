@@ -591,6 +591,7 @@ func TestDownloadLimitsCancellationAndCache(t *testing.T) {
 	defer srv.Close()
 
 	c := New("")
+	c.DownloadClient = srv.Client()
 
 	// 1. Valid download
 	data, mime, err := c.Download(context.Background(), srv.URL+"/ok.gif", 1024)
@@ -896,6 +897,8 @@ func TestDownloadAnimPreviewCachingAndValidation(t *testing.T) {
 	defer srv.Close()
 
 	c := New("")
+	c.DownloadClient = srv.Client()
+
 	cacheDir := filepath.Join(t.TempDir(), "media")
 	gif := GIF{
 		ID:             "anim1",

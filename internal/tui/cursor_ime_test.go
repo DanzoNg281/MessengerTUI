@@ -86,7 +86,7 @@ func TestHardwareCursorPlacement(t *testing.T) {
 	m.picker.filter = "ảnh"
 	pkv := m.View()
 	pkx, pky, _, _, pkListW, _, _, _ := m.pickerBoxGeometry()
-	if pkv.Cursor == nil || pkv.Cursor.Y != pky+1 || pkv.Cursor.X <= pkx || pkv.Cursor.X > pkx+pkListW {
+	if pkv.Cursor == nil || pkv.Cursor.Y != pky+2 || pkv.Cursor.X <= pkx || pkv.Cursor.X > pkx+pkListW {
 		t.Fatalf("picker filter cursor out of bounds: %+v box=(%d,%d listW=%d)", pkv.Cursor, pkx, pky, pkListW)
 	}
 	m.picker.typing = true
@@ -94,7 +94,7 @@ func TestHardwareCursorPlacement(t *testing.T) {
 	pkvTypingShort := m.View()
 	m.picker.input = "~/ảnh/hình.png"
 	pkv2 := m.View()
-	if pkv2.Cursor == nil || pkv2.Cursor.Y != pky+1 || pkv2.Cursor.X <= pkvTypingShort.Cursor.X || pkv2.Cursor.X > pkx+pkListW {
+	if pkv2.Cursor == nil || pkv2.Cursor.Y != pky+2 || pkv2.Cursor.X <= pkvTypingShort.Cursor.X || pkv2.Cursor.X > pkx+pkListW {
 		t.Fatalf("picker typing cursor didn't advance cleanly: %+v vs %+v (listW=%d)", pkv2.Cursor, pkvTypingShort.Cursor, pkListW)
 	}
 	m.picker = nil

@@ -2,6 +2,9 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 
 	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
+	"github.com/truong/messenger-tui/internal/termimg"
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -33,18 +37,21 @@ func (m Model) cursor() *tea.Cursor {
 			return nil
 		}
 		x, y, w, _ := m.paletteBoxGeometry()
-		curX := min(x+1+ansi.StringWidth(" › "+m.pal.query), x+w-2)
+		_, curOff := renderScrolledInput(" › ", m.pal.query, max(w-3, 6))
+		curX := min(x+1+curOff, x+w-2)
 		return tea.NewCursor(curX, y+1)
 	}
 	if m.picker != nil {
 		x, y, _, _, listW, _, _, _ := m.pickerBoxGeometry()
 		if m.picker.typing {
-			curX := min(x+1+ansi.StringWidth(" "+pickerInputLabel(m.picker.kind)+": "+m.picker.input), x+listW)
-			return tea.NewCursor(curX, y+1)
+			prefix := " " + pickerInputLabel(m.picker.kind) + ": "
+			_, curOff := renderScrolledInput(prefix, m.picker.input, max(listW-1, 6))
+			curX := min(x+1+curOff, x+listW)
+			return tea.NewCursor(curX, y+2)
 		}
-		head := pickerHeaderText(m.picker, listW)
-		curX := min(x+1+ansi.StringWidth(head), x+listW)
-		return tea.NewCursor(curX, y+1)
+		_, curOff := renderScrolledInput(" Filter: ", m.picker.filter, max(listW-1, 6))
+		curX := min(x+1+curOff, x+listW)
+		return tea.NewCursor(curX, y+2)
 	}
 	if m.gif != nil {
 		x, y, _, _, listW, _, _, _ := m.gifBoxGeometry()
@@ -84,21 +91,45 @@ func (m Model) cursor() *tea.Cursor {
 // --- layout ---
 
 func (m Model) sidebarWidth() int {
-	if m.width < 90 {
-		return min(max(m.width*34/100, 24), 32)
+	if m.width < 96 {
+		return min(max(m.width*28/100, 22), 26)
 	}
-	return min(max(m.width*28/100, 30), 42)
+	return min(max(m.width*28/100, 28), 42)
 }
 
 func (m Model) rightWidth() int   { return max(m.width-m.sidebarWidth(), 0) }
 func (m Model) contentWidth() int { return max(m.rightWidth()-4, 8) }
 func (m Model) bodyHeight() int   { return max(m.height-2, 0) } // minus title and status bars
 
-func (m Model) composeH() int {
-	if m.height >= 28 {
-		return 3
+func (m Model) composeVisualLines() int {
+	val := m.compose.Value()
+	if val == "" {
+		return 1
 	}
-	return 2
+	w := max(m.contentWidth()-1, 10)
+	total := 0
+	for _, p := range strings.Split(val, "\n") {
+		sw := ansi.StringWidth(sanitize(p))
+		if sw <= w {
+			total++
+		} else {
+			total += (sw + w - 1) / w
+		}
+	}
+	return max(total, 1)
+}
+
+func (m Model) composeH() int {
+	lines := m.composeVisualLines()
+	maxH := min(5, max(2, m.bodyHeight()/4))
+	return min(max(lines, 2), maxH)
+}
+
+func (m *Model) syncComposeHeight() {
+	h := m.composeH()
+	if m.compose.Height() != h {
+		m.compose.SetHeight(h)
+	}
 }
 
 // msgAreaHeight is the number of message lines inside the chat pane.
@@ -127,9 +158,11 @@ func (m *Model) layout() {
 	m.compose.SetWidth(max(m.contentWidth()-1, 10))
 	m.compose.SetHeight(m.composeH())
 	m.filter.SetWidth(max(m.sidebarWidth()-8, 5))
+	m.filter.SetCursor(m.filter.Position())
 	if m.gif != nil {
 		_, _, _, _, listW, _, _, _ := m.gifBoxGeometry()
 		m.gif.input.SetWidth(max(listW-4, 8))
+		m.gif.input.SetCursor(m.gif.input.Position())
 	}
 	m.clampSidebar()
 }
@@ -366,6 +399,11 @@ func (m Model) renderRow(r row, selected bool, w int) []string {
 		seg(lipgloss.NewStyle(), " ") + seg(m.st.Time, timeText)
 
 	preview := sanitize(strings.Join(strings.Fields(ch.Snippet), " "))
+	if ch.ID != m.openID {
+		if st := m.states[ch.ID]; st != nil && strings.TrimSpace(st.draft) != "" {
+			preview = "Draft · " + sanitize(strings.Join(strings.Fields(st.draft), " "))
+		}
+	}
 	if preview == "" && ch.Encrypted {
 		preview = "end-to-end encrypted"
 	}
@@ -437,12 +475,19 @@ func (m Model) renderRight(w, h int) []string {
 	case m.video != nil:
 		return frame(m.videoHeader(), m.videoBody(cw, area))
 	case m.viewer != "":
-		title := m.st.Title.Render("Photo") + m.st.Dim.Render(" · Esc close · O open in image viewer")
+		idx, total := m.viewerIndex()
+		countLabel := ""
+		navHint := ""
+		if total > 1 && idx >= 0 {
+			countLabel = fmt.Sprintf(" %d/%d", idx+1, total)
+			navHint = " ←/→ next ·"
+		}
+		title := m.st.Title.Render("Photo"+countLabel) + m.st.Dim.Render(" ·"+navHint+" Esc close · O open in image viewer")
 		if e := m.viewerMediaEntry(); e != nil && e.animated() {
 			if m.viewerPaused {
-				title = m.st.Accent.Render(Icons.GIF+" GIF") + m.st.Warn.Render(" (paused)") + m.st.Dim.Render(" · Space play · Esc close · O open")
+				title = m.st.Accent.Render(Icons.GIF+" GIF"+countLabel) + m.st.Warn.Render(" (paused)") + m.st.Dim.Render(" ·"+navHint+" Space play · Esc close · O open")
 			} else {
-				title = m.st.Accent.Render(Icons.GIF+" GIF") + m.st.Dim.Render(" · Space pause · Esc close · O open")
+				title = m.st.Accent.Render(Icons.GIF+" GIF"+countLabel) + m.st.Dim.Render(" ·"+navHint+" Space pause · Esc close · O open")
 			}
 		}
 		return frame(title, m.viewerBody(cw, area))
@@ -453,17 +498,8 @@ func (m Model) renderRight(w, h int) []string {
 		return frame("", m.welcome(cw, area))
 	}
 
-	// header in the top border
-	title := m.st.Title.Render(sanitize(ch.Name))
-	header := m.st.Avatar(ch.ID, ch.Name, ch.Group) + " " + title
-	if ch.Group {
-		header += m.st.Dim.Render("  " + Icons.Group + " group")
-	} else {
-		header += m.st.Dim.Render("  direct")
-	}
-	if ch.Encrypted {
-		header += m.st.Dim.Render(" · ") + m.st.OK.Render(Icons.Encrypted) + m.st.Dim.Render(" encrypted")
-	}
+	// Header in the top border: reserve E2EE badge & typing indicator before truncating name.
+	header := m.chatHeader(ch, max(w-6, 8))
 
 	msgFocused := m.focus == focusMessages && !m.overlayOpen()
 	compFocused := m.focus == focusCompose && !m.overlayOpen()
@@ -474,33 +510,100 @@ func (m Model) renderRight(w, h int) []string {
 	st := m.states[ch.ID]
 	msgH := m.msgAreaHeight()
 	var body []string
+	var visSpans []MediaSpan
+	var visPrefix, sliceStart, sliceEnd, slicePad int
 	if st == nil || (!st.loaded && st.loading) || (!st.loaded && len(st.msgs) == 0 && st.err == nil) {
 		body = centerLines([]string{m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " Loading messages…")}, cw, msgH)
 	} else if st.loaded && len(st.msgs) == 0 {
 		body = m.emptyChatState(st, cw, msgH)
 	} else {
-		all := m.messageLines(ch, st)
+		all, spans, prefix := m.messageLinesEx(ch, st)
 		off := min(st.offset, max(0, len(all)-msgH))
 		end := len(all) - off
 		start := max(0, end-msgH)
+		visSpans, visPrefix, sliceStart, sliceEnd = spans, prefix, start, end
 		if end-start < msgH {
+			slicePad = msgH - (end - start)
 			padded := make([]string, msgH)
-			copy(padded[msgH-(end-start):], all[start:end])
+			copy(padded[slicePad:], all[start:end])
 			body = padded
 		} else {
 			body = all[start:end]
+		}
+		if mode := m.gfx.caps.Mode; mode == termimg.ModeKitty || mode == termimg.ModeSixel {
+			scrollingSixel := mode == termimg.ModeSixel && !m.gfx.scrollUntil.IsZero() && m.gfx.now().Before(m.gfx.scrollUntil)
+			cloned := false
+			for _, sp := range visSpans {
+				s, eIdx := sp.StartLine+visPrefix, sp.StartLine+visPrefix+sp.Lines
+				if eIdx <= sliceStart || s >= sliceEnd {
+					continue
+				}
+				complete := s >= sliceStart && eIdx <= sliceEnd
+				if complete && !scrollingSixel {
+					continue
+				}
+				md := st.msgs[sp.Msg].Media[sp.Att]
+				if !isVisual(md) && !isVideo(md) {
+					continue
+				}
+				entry := m.gfx.entries[mediaKey(md)]
+				if entry == nil || entry.img == nil {
+					continue
+				}
+				cols, rows := m.imageSize(md, entry, cw)
+				if rows <= 0 {
+					continue
+				}
+				bl := entry.halfBlocks(cols, rows)
+				if len(bl) == 0 {
+					continue
+				}
+				selected := m.selAtt != "" && m.selAtt == mediaKey(md)
+				attPrefix := "  "
+				if selected {
+					attPrefix = m.st.FocusBorder.Render(Icons.Play + " ")
+				}
+				if !cloned {
+					body = slices.Clone(body)
+					cloned = true
+				}
+				for r := 0; r < min(rows, len(bl)); r++ {
+					lineIdx := s + r
+					if lineIdx < sliceStart || lineIdx >= sliceEnd {
+						continue
+					}
+					bodyIdx := slicePad + (lineIdx - sliceStart)
+					if bodyIdx >= 0 && bodyIdx < len(body) {
+						body[bodyIdx] = attPrefix + bl[r]
+					}
+				}
+			}
 		}
 	}
 	for _, l := range body {
 		lines = append(lines, m.frameMidWith(l, w, msgBorder))
 	}
 
-	// divider: typing indicator or scroll position
+	// Divider: scroll position / new messages badge / compose overflow indicator.
 	div := ""
-	if t, ok := m.typing[ch.ID]; ok && time.Now().Before(t.until) {
-		div = m.st.Accent.Render(sanitize(t.name) + " is typing" + strings.Repeat(".", 1+m.spin%3))
-	} else if st != nil && st.offset > 0 {
-		div = m.st.Dim.Render("↓ newer messages below · End jumps there")
+	if st != nil && st.offset > 0 {
+		if st.newBelow > 0 {
+			unit := "message"
+			if st.newBelow > 1 {
+				unit = "messages"
+			}
+			div = m.st.Accent.Render(fmt.Sprintf("↓ %d new %s below · End jumps there", st.newBelow, unit))
+		} else {
+			div = m.st.Dim.Render("↓ newer messages below · End jumps there")
+		}
+	}
+	if totalLines := m.composeVisualLines(); totalLines > m.composeH() {
+		ov := m.st.Dim.Render(fmt.Sprintf("compose %d lines", totalLines))
+		if div == "" {
+			div = ov
+		} else {
+			div += m.st.Dim.Render(" · ") + ov
+		}
 	}
 	lines = append(lines, m.frameDivider(div, w, msgFocused || compFocused))
 
@@ -614,15 +717,68 @@ func (m Model) attachBarAction(cw, relX int) string {
 	return ""
 }
 
-func (m Model) renderAttachBar(cw int) string {
-	if m.sending > 0 {
-		return m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " sending…")
+func (m Model) chatHeader(ch meta.Chat, maxInner int) string {
+	avatar := m.st.Avatar(ch.ID, ch.Name, ch.Group)
+	prefix := avatar + " "
+	badge := ""
+	if ch.Encrypted {
+		longBadge := m.st.Dim.Render(" · ") + m.st.OK.Render(Icons.Encrypted) + m.st.Dim.Render(" encrypted")
+		shortBadge := " " + m.st.OK.Render(Icons.Encrypted)
+		if maxInner-ansi.StringWidth(prefix)-ansi.StringWidth(longBadge) >= 8 {
+			badge = longBadge
+		} else {
+			badge = shortBadge
+		}
 	}
+	kind := ""
+	if ch.Group {
+		longKind := m.st.Dim.Render("  " + Icons.Group + " group")
+		if maxInner-ansi.StringWidth(prefix+badge+longKind) >= 10 {
+			kind = longKind
+		}
+	} else {
+		longKind := m.st.Dim.Render("  direct")
+		if maxInner-ansi.StringWidth(prefix+badge+longKind) >= 12 {
+			kind = longKind
+		}
+	}
+	typingSuffix := ""
+	if t, ok := m.typing[ch.ID]; ok && time.Now().Before(t.until) {
+		dots := strings.Repeat(".", 1+m.spin%3)
+		fullTyping := m.st.Dim.Render(" · ") + m.st.Accent.Render(sanitize(t.name)+" typing"+dots)
+		shortTyping := m.st.Dim.Render(" · ") + m.st.Accent.Render("typing"+dots)
+		if maxInner-ansi.StringWidth(prefix+badge+fullTyping) >= 12 {
+			kind = ""
+			typingSuffix = fullTyping
+		} else if maxInner-ansi.StringWidth(prefix+badge+shortTyping) >= 8 {
+			kind = ""
+			typingSuffix = shortTyping
+		}
+	}
+	availName := max(maxInner-ansi.StringWidth(prefix+kind+badge+typingSuffix), 4)
+	name := m.st.Title.Render(ansi.Truncate(sanitize(ch.Name), availName, "…"))
+	return prefix + name + kind + badge + typingSuffix
+}
+
+func (m Model) renderAttachBar(cw int) string {
 	var b strings.Builder
 	for _, seg := range m.attachBarSegments(cw) {
 		b.WriteString(seg.text)
 	}
-	return b.String()
+	left := b.String()
+	if m.sending > 0 {
+		spin := m.st.Dim.Render(" " + spinnerFrames[m.spin%len(spinnerFrames)] + " sending")
+		if ansi.StringWidth(left)+ansi.StringWidth(spin) <= cw {
+			gap := cw - ansi.StringWidth(left) - ansi.StringWidth(spin)
+			return left + strings.Repeat(" ", gap) + spin
+		}
+		shortSpin := m.st.Dim.Render(" " + spinnerFrames[m.spin%len(spinnerFrames)])
+		if ansi.StringWidth(left)+ansi.StringWidth(shortSpin) <= cw {
+			gap := cw - ansi.StringWidth(left) - ansi.StringWidth(shortSpin)
+			return left + strings.Repeat(" ", gap) + shortSpin
+		}
+	}
+	return left
 }
 
 func (m Model) emptyChatState(st *chatState, cw, msgH int) []string {
@@ -743,6 +899,12 @@ func padLines(lines []string, w, h int) []string {
 func (m Model) renderStatus(w int) string {
 	left := " "
 	switch {
+	case m.vrec != nil && m.vrec.state == recRecording:
+		dot := Icons.Dot
+		if m.spin%10 >= 5 {
+			dot = Icons.DotHollow
+		}
+		left += m.st.Err.Render(dot + " REC " + fmtDur(time.Since(m.vrec.started)))
 	case m.errText != "":
 		left += m.st.Err.Render(Icons.Close + " " + m.errText)
 	case m.phase != "":
@@ -780,7 +942,7 @@ func (m Model) helpLines(w int) []string {
 		}
 	}
 	add("Anywhere",
-		"Ctrl+Space", "command palette (then a single key, see below)",
+		"Ctrl+Space / F2", "command palette (then a single key, see below)",
 		"Ctrl+F / G / R", "photo picker · GIPHY GIF search · voice recorder",
 		"Tab / S-Tab", "move between chat list, messages and compose box",
 		"?", "this sheet (when not typing)",
@@ -820,6 +982,7 @@ func (m Model) helpLines(w int) []string {
 		"O", "open attachment or pop out video externally",
 		"i", "start typing")
 	add("Photo / GIF viewer & video player",
+		"← →", "previous / next photo or GIF",
 		"Space", "pause / resume GIF or video",
 		"m", "mute / unmute video audio",
 		"r", "restart video from the beginning",
@@ -860,10 +1023,10 @@ const manualText = `# Getting started
 Run "messenger-tui login" once to sign in through a browser window, then "messenger-tui" to open the app. Chats are grouped in the sidebar: Recent, your own categories, People and Groups. ◈ marks end-to-end encrypted chats, and unread badges show message counts on chats, collapsed sections, and the title bar. Opening a chat marks it read on your other devices, and reading a chat on your phone clears its badge here automatically.
 
 # Sending
-Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), v for a video clip, f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture or video poster: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
+Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space (or F2) and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), v for a video clip, f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture or video poster: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
 
 # GIPHY GIF search
-Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an animated inline preview. Type to search, move with ↑/↓ or the mouse wheel, press Enter (or click twice) to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
+Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an animated inline preview. Type to search, move with ↑/↓, mouse wheel, or click, press Enter to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
 
 # Voice messages
 Ctrl+Space r starts recording with a live level meter. Press Enter (or Space) to stop, then p to listen, Enter to send, r to record again or Esc to throw it away. Clips are sent as AAC audio, the format Messenger's apps use. Real-time voice or video calls aren't supported.
@@ -922,10 +1085,47 @@ func (m Model) popup() ([]string, int, int) {
 	return nil, 0, 0
 }
 
+func displayDir(dir string) string {
+	home := homeDir()
+	if home != "" {
+		cleanDir := filepath.Clean(dir)
+		cleanHome := filepath.Clean(home)
+		if cleanDir == cleanHome {
+			return "~"
+		}
+		sep := string(os.PathSeparator)
+		if !strings.HasSuffix(cleanHome, sep) && strings.HasPrefix(cleanDir, cleanHome+sep) {
+			return "~" + strings.TrimPrefix(cleanDir, cleanHome)
+		}
+	}
+	return dir
+}
+
+func renderScrolledInput(prefix, value string, maxW int) (string, int) {
+	pw := ansi.StringWidth(prefix)
+	vw := ansi.StringWidth(value)
+	if pw+vw <= maxW {
+		return prefix + value, pw + vw
+	}
+	avail := max(maxW-pw-1, 1)
+	runes := []rune(value)
+	start := len(runes)
+	acc := 0
+	for start > 0 {
+		rw := ansi.StringWidth(string(runes[start-1]))
+		if acc+rw > avail {
+			break
+		}
+		acc += rw
+		start--
+	}
+	vis := "…" + string(runes[start:])
+	return prefix + vis, pw + ansi.StringWidth(vis)
+}
+
 func (m Model) paletteBoxGeometry() (x, y, w, h int) {
 	w = min(64, m.width-4)
-	items := m.pal.items()
-	h = min(max(len(items), 1)+5, m.height-2)
+	h = min(len(Commands)+4, max(m.height-2, 5))
 	x = max((m.width-w)/2, 0)
 	y = max((m.height-h)/2, 1)
 	return
@@ -951,11 +1151,13 @@ func (m Model) renderPalette() ([]string, int, int) {
 	m.pal.top = top
 
 	var body []string
-	prompt := m.st.Dim.Render("press a key, or Tab to search")
+	prompt := m.st.Dim.Render(" press a key, or Tab to search")
 	if m.pal.searching || m.pal.query != "" {
-		prompt = m.st.FocusBorder.Render("› ") + m.pal.query
+		vis, _ := renderScrolledInput(" › ", m.pal.query, max(w-3, 6))
+		visQuery := strings.TrimPrefix(vis, " › ")
+		prompt = m.st.FocusBorder.Render(" › ") + visQuery
 	}
-	body = append(body, " "+prompt, m.st.Border.Render(" "+strings.Repeat("─", w-4)))
+	body = append(body, prompt, m.st.Border.Render(" "+strings.Repeat("─", w-4)))
 	if len(items) == 0 {
 		body = append(body, m.st.Dim.Render("  (no matching commands)"))
 	}
@@ -974,7 +1176,7 @@ func (m Model) renderPalette() ([]string, int, int) {
 		}
 		body = append(body, line)
 	}
-	return box(m.st.Accent.Render(Icons.Command+" Commands")+m.st.Dim.Render(" · Ctrl+Space"), body, w, h, m.st, true), w, h
+	return box(m.st.Accent.Render(Icons.Command+" Commands")+m.st.Dim.Render(" · ^Space / F2"), body, w, h, m.st, true), w, h
 }
 
 func pickerInputLabel(kind pickKind) string {
@@ -989,33 +1191,34 @@ func pickerInputLabel(kind pickKind) string {
 }
 
 func pickerHeaderText(p *picker, listW int) string {
-	loc := strings.Replace(p.dir, homeDir(), "~", 1)
-	head := " " + Icons.Folder + " " + ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…")
-	if p.filter != "" {
-		head += "  filter: " + p.filter
-	}
-	return head
+	loc := displayDir(p.dir)
+	return " " + Icons.Folder + " " + ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…")
 }
 
 func (m Model) renderPicker() ([]string, int, int) {
 	p := m.picker
 	_, _, w, h, listW, rows, listLimit, showPreview := m.pickerBoxGeometry()
 	var left []string
+	loc := displayDir(p.dir)
+	left = append(left, " "+m.st.Accent.Render(Icons.Folder)+" "+m.st.Title.Render(ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…")))
 	if p.typing {
-		label := pickerInputLabel(p.kind)
-		left = append(left, " "+label+": "+p.input)
+		prefix := " " + pickerInputLabel(p.kind) + ": "
+		vis, _ := renderScrolledInput(prefix, p.input, max(listW-1, 6))
+		visVal := strings.TrimPrefix(vis, prefix)
+		left = append(left, m.st.FocusBorder.Render(prefix)+visVal)
 		if len(p.complete) > 1 && len(left) < listLimit {
 			left = append(left, m.st.Dim.Render(" "+strings.Join(p.complete, "  ")))
 		}
 	} else {
-		loc := strings.Replace(p.dir, homeDir(), "~", 1)
-		filterText := ""
-		if p.filter != "" {
-			filterText = m.st.FocusBorder.Render("  filter: ") + p.filter
+		if p.filter == "" {
+			left = append(left, " "+m.st.Dim.Render("Filter: type to filter"))
+		} else {
+			vis, _ := renderScrolledInput(" Filter: ", p.filter, max(listW-1, 6))
+			visVal := strings.TrimPrefix(vis, " Filter: ")
+			left = append(left, m.st.FocusBorder.Render(" Filter: ")+visVal)
 		}
-		left = append(left, " "+m.st.Accent.Render(Icons.Folder)+" "+m.st.Title.Render(ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…"))+filterText)
 		v := p.visible()
-		avail := max(listLimit-1, 1)
+		avail := max(listLimit-2, 1)
 		top := p.top
 		if p.sel < top {
 			top = p.sel
@@ -1081,7 +1284,11 @@ func (m Model) renderPicker() ([]string, int, int) {
 		help += "/link"
 	}
 	body = append(body, m.st.Border.Render(" "+strings.Repeat("─", w-4)), m.st.Dim.Render(help+" · Esc cancel"))
-	return box(m.st.Accent.Render(p.kind.title()), body, w, h, m.st, true), w, h
+	title := p.kind.title()
+	if ch, ok := m.openChat(); ok && sanitize(ch.Name) != "" {
+		title += " to " + sanitize(ch.Name)
+	}
+	return box(m.st.Accent.Render(title), body, w, h, m.st, true), w, h
 }
 
 func (m Model) pickerVideoMetaLine(e *mediaEntry, paneW int) string {
@@ -1095,8 +1302,12 @@ func (m Model) pickerVideoMetaLine(e *mediaEntry, paneW int) string {
 		}
 	}
 	if len(metaParts) == 0 && e != nil && e.img != nil {
-		b := e.img.Bounds()
-		metaParts = append(metaParts, fmt.Sprintf("%d×%d", b.Dx(), b.Dy()))
+		dw, dh := e.origW, e.origH
+		if dw <= 0 || dh <= 0 {
+			b := e.img.Bounds()
+			dw, dh = b.Dx(), b.Dy()
+		}
+		metaParts = append(metaParts, fmt.Sprintf("%d×%d", dw, dh))
 	}
 	line := m.st.Accent.Render(Icons.Video)
 	if len(metaParts) > 0 {
@@ -1133,8 +1344,12 @@ func (m Model) pickerPopupPreview() (popupPreview, bool) {
 	if isVid {
 		meta = append(meta, m.pickerVideoMetaLine(e, paneW))
 	} else {
-		b := e.img.Bounds()
-		dims := fmt.Sprintf("%d×%d", b.Dx(), b.Dy())
+		dw, dh := e.origW, e.origH
+		if dw <= 0 || dh <= 0 {
+			b := e.img.Bounds()
+			dw, dh = b.Dx(), b.Dy()
+		}
+		dims := fmt.Sprintf("%d×%d", dw, dh)
 		if cur, ok := p.current(); ok && !cur.dir && cur.size > 0 {
 			dims += " · " + humanSize(cur.size)
 		}

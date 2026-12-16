@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/truong/messenger-tui/internal/media"
@@ -108,6 +109,19 @@ func Remove(p Paths) error {
 	for _, f := range []string{p.SessionFile, p.StateFile, p.E2EEDB, p.E2EEDB + "-wal", p.E2EEDB + "-shm"} {
 		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
+		}
+	}
+	if p.Dir != "" {
+		if entries, err := os.ReadDir(p.Dir); err == nil {
+			for _, de := range entries {
+				if de.IsDir() {
+					continue
+				}
+				name := de.Name()
+				if strings.HasPrefix(name, ".tmp-") || strings.HasSuffix(name, ".tmp") {
+					_ = os.Remove(filepath.Join(p.Dir, name))
+				}
+			}
 		}
 	}
 	return os.RemoveAll(p.ProfileDir)

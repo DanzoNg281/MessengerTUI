@@ -98,11 +98,14 @@ type videoPlayer struct {
 	pixW, pixH int // even RGB24 frame dimensions passed to StartVideoStream
 	cols, rows int // cell dimensions inside the right pane
 
-	kittyID uint32 // dedicated Kitty image ID updated in place
+	kittyID      uint32 // dedicated Kitty image ID updated in place
+	session      uint64 // monotonic video session ID across opens
+	useFakeHooks bool   // true when m.videoHooks test overrides are active
 
 	gen        int // incremented on start, pause, restart, and close
 	stream     videoFrameStream
 	audioCmd   *exec.Cmd
+	audioDone  chan struct{}
 	reading    bool
 	waitingTmr bool
 
@@ -127,13 +130,15 @@ type videoPlayer struct {
 // --- messages ---
 
 type videoProbedMsg struct {
-	gen  int
-	key  string
-	info media.VideoInfo
-	err  error
+	session uint64
+	gen     int
+	key     string
+	info    media.VideoInfo
+	err     error
 }
 
 type videoStartedMsg struct {
+	session  uint64
 	gen      int
 	stream   videoFrameStream
 	audioCmd *exec.Cmd
@@ -142,20 +147,25 @@ type videoStartedMsg struct {
 }
 
 type videoAudioStartedMsg struct {
-	gen int
-	cmd *exec.Cmd
-	err error
+	session uint64
+	gen     int
+	cmd     *exec.Cmd
+	err     error
 }
 
 type videoFrameMsg struct {
-	gen int
-	rgb []byte
-	w   int
-	h   int
-	err error
+	session uint64
+	gen     int
+	rgb     []byte
+	w       int
+	h       int
+	err     error
 }
 
-type videoTickMsg struct{ gen int }
+type videoTickMsg struct {
+	session uint64
+	gen     int
+}
 
 type videoExtStartedMsg struct {
 	cmd *exec.Cmd
@@ -164,9 +174,37 @@ type videoExtStartedMsg struct {
 
 type videoExtDoneMsg struct{}
 
-func (vp *videoPlayer) stopActive(hooks videoHooks) {
+func startAudioWait(cmd *exec.Cmd, useFakeHooks bool) chan struct{} {
+	if useFakeHooks || cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = cmd.Wait()
+	}()
+	return done
+}
+
+func (vp *videoPlayer) stopAudio(hooks videoHooks) chan struct{} {
+	if vp == nil || vp.audioCmd == nil {
+		return nil
+	}
+	cmd := vp.audioCmd
+	done := vp.audioDone
+	vp.audioCmd = nil
+	vp.audioDone = nil
+	if vp.useFakeHooks {
+		hooks.stopAudio(cmd)
+		return done
+	}
+	media.SignalStop(cmd, done)
+	return done
+}
+
+func (vp *videoPlayer) stopActive(hooks videoHooks) chan struct{} {
 	if vp == nil {
-		return
+		return nil
 	}
 	vp.gen++
 	vp.reading = false
@@ -175,10 +213,7 @@ func (vp *videoPlayer) stopActive(hooks videoHooks) {
 		_ = vp.stream.Close()
 		vp.stream = nil
 	}
-	if vp.audioCmd != nil {
-		hooks.stopAudio(vp.audioCmd)
-		vp.audioCmd = nil
-	}
+	return vp.stopAudio(hooks)
 }
 
 func (vp *videoPlayer) elapsed(now time.Time) time.Duration {
@@ -280,15 +315,26 @@ func (m Model) videoStreamPixels(cols, rows int) (pixW, pixH int) {
 }
 
 func (m *Model) closeVideo() tea.Cmd {
+	return m.closeVideoWithWait(false)
+}
+
+func (m *Model) closeVideoSync() {
+	_ = m.closeVideoWithWait(true)
+}
+
+func (m *Model) closeVideoWithWait(wait bool) tea.Cmd {
 	if m.video == nil {
 		return nil
 	}
 	vp := m.video
 	hooks := m.getVideoHooks()
-	if m.videoHooks == nil {
+	if m.videoHooks == nil && !wait {
 		go vp.stopActive(hooks)
 	} else {
-		vp.stopActive(hooks)
+		done := vp.stopActive(hooks)
+		if wait {
+			waitProcessDone(done, 2*time.Second)
+		}
 	}
 	kittyID := vp.kittyID
 	m.video = nil
@@ -336,12 +382,14 @@ func (m Model) openVideoPlayer(key, path string) (Model, tea.Cmd) {
 	m.errText = ""
 
 	vp := &videoPlayer{
-		key:     key,
-		path:    path,
-		title:   m.videoTitleForKey(key, path),
-		fps:     videoTargetFPS,
-		loading: true,
-		gen:     1,
+		key:          key,
+		path:         path,
+		title:        m.videoTitleForKey(key, path),
+		fps:          videoTargetFPS,
+		loading:      true,
+		gen:          1,
+		session:      m.gfx.nextVideoSession(),
+		useFakeHooks: m.videoHooks != nil,
 	}
 	if md, ok := m.videoMediaForKey(key); ok {
 		vp.info.Width = md.Width
@@ -378,24 +426,24 @@ func (m Model) openVideoPlayer(key, path string) (Model, tea.Cmd) {
 	if hasProbed {
 		startCmd = m.startVideoSegment(0)
 	} else {
-		startCmd = m.videoProbeCmd(vp.gen, key, path)
+		startCmd = m.videoProbeCmd(vp.session, vp.gen, key, path)
 	}
 	return m, tea.Batch(cleanupCmd, clearCmd, startCmd)
 }
 
-func (m Model) videoProbeCmd(gen int, key, path string) tea.Cmd {
+func (m Model) videoProbeCmd(session uint64, gen int, key, path string) tea.Cmd {
 	hooks, ctx := m.getVideoHooks(), m.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	return func() tea.Msg {
 		info, err := hooks.probe(ctx, path)
-		return videoProbedMsg{gen: gen, key: key, info: info, err: err}
+		return videoProbedMsg{session: session, gen: gen, key: key, info: info, err: err}
 	}
 }
 
 func (m Model) handleVideoProbed(msg videoProbedMsg) (Model, tea.Cmd) {
-	if m.video == nil || msg.gen != m.video.gen {
+	if m.video == nil || msg.gen != m.video.gen || (msg.session != 0 && msg.session != m.video.session) {
 		return m, nil
 	}
 	if msg.err == nil {
@@ -428,6 +476,7 @@ func (m *Model) startVideoSegment(startAt time.Duration) tea.Cmd {
 	vp.pausedAt = startAt
 	vp.frameCount = 0
 
+	session := vp.session
 	gen := vp.gen
 	path := vp.path
 	fps := vp.fps
@@ -440,20 +489,20 @@ func (m *Model) startVideoSegment(startAt time.Duration) tea.Cmd {
 	return func() tea.Msg {
 		stream, err := hooks.startStream(ctx, path, pixW, pixH, fps, startAt)
 		if err != nil {
-			return videoStartedMsg{gen: gen, err: err}
+			return videoStartedMsg{session: session, gen: gen, err: err}
 		}
 		var audioCmd *exec.Cmd
 		var audioErr error
 		if hasAudio && !muted {
 			audioCmd, audioErr = hooks.playAudioAt(ctx, path, startAt)
 		}
-		return videoStartedMsg{gen: gen, stream: stream, audioCmd: audioCmd, audioErr: audioErr}
+		return videoStartedMsg{session: session, gen: gen, stream: stream, audioCmd: audioCmd, audioErr: audioErr}
 	}
 }
 
 func (m Model) handleVideoStarted(msg videoStartedMsg) (Model, tea.Cmd) {
 	hooks := m.getVideoHooks()
-	if m.video == nil || msg.gen != m.video.gen {
+	if m.video == nil || msg.gen != m.video.gen || (msg.session != 0 && msg.session != m.video.session) {
 		// Video player closed or restarted while starting: clean up immediately.
 		if msg.stream != nil {
 			_ = msg.stream.Close()
@@ -477,24 +526,25 @@ func (m Model) handleVideoStarted(msg videoStartedMsg) (Model, tea.Cmd) {
 		hooks.stopAudio(msg.audioCmd)
 	} else {
 		vp.audioCmd = msg.audioCmd
+		vp.audioDone = startAudioWait(msg.audioCmd, vp.useFakeHooks)
 	}
 	vp.startedAt = m.gfx.now()
 	vp.reading = true
-	return m, readVideoFrameCmd(vp.gen, vp.stream, vp.pixW, vp.pixH)
+	return m, readVideoFrameCmd(vp.session, vp.gen, vp.stream, vp.pixW, vp.pixH)
 }
 
-func readVideoFrameCmd(gen int, stream videoFrameStream, w, h int) tea.Cmd {
+func readVideoFrameCmd(session uint64, gen int, stream videoFrameStream, w, h int) tea.Cmd {
 	if stream == nil {
 		return nil
 	}
 	n := stream.FrameBytes()
 	return func() tea.Msg {
 		if n <= 0 {
-			return videoFrameMsg{gen: gen, err: io.EOF}
+			return videoFrameMsg{session: session, gen: gen, err: io.EOF}
 		}
 		buf := make([]byte, n)
 		err := stream.ReadFrame(buf)
-		return videoFrameMsg{gen: gen, rgb: buf, w: w, h: h, err: err}
+		return videoFrameMsg{session: session, gen: gen, rgb: buf, w: w, h: h, err: err}
 	}
 }
 
@@ -523,7 +573,7 @@ func (m Model) videoFrameRenderCmd(vp *videoPlayer) tea.Cmd {
 }
 
 func (m Model) handleVideoFrame(msg videoFrameMsg) (Model, tea.Cmd) {
-	if m.video == nil || msg.gen != m.video.gen || m.video.paused {
+	if m.video == nil || msg.gen != m.video.gen || (msg.session != 0 && msg.session != m.video.session) || m.video.paused {
 		return m, nil
 	}
 	vp := m.video
@@ -558,12 +608,13 @@ func (m Model) handleVideoFrame(msg videoFrameMsg) (Model, tea.Cmd) {
 		wait := target.Sub(m.gfx.now())
 		if wait <= 0 {
 			vp.reading = true
-			nextCmd = readVideoFrameCmd(vp.gen, vp.stream, vp.pixW, vp.pixH)
+			nextCmd = readVideoFrameCmd(vp.session, vp.gen, vp.stream, vp.pixW, vp.pixH)
 		} else {
 			vp.waitingTmr = true
+			session := vp.session
 			gen := vp.gen
 			nextCmd = tea.Tick(wait, func(time.Time) tea.Msg {
-				return videoTickMsg{gen: gen}
+				return videoTickMsg{session: session, gen: gen}
 			})
 		}
 	}
@@ -571,27 +622,26 @@ func (m Model) handleVideoFrame(msg videoFrameMsg) (Model, tea.Cmd) {
 }
 
 func (m Model) handleVideoTick(msg videoTickMsg) (Model, tea.Cmd) {
-	if m.video == nil || msg.gen != m.video.gen || m.video.paused || m.video.ended || m.video.stream == nil || m.video.reading {
+	if m.video == nil || msg.gen != m.video.gen || (msg.session != 0 && msg.session != m.video.session) || m.video.paused || m.video.ended || m.video.stream == nil || m.video.reading {
 		return m, nil
 	}
 	m.video.waitingTmr = false
 	m.video.reading = true
-	return m, readVideoFrameCmd(m.video.gen, m.video.stream, m.video.pixW, m.video.pixH)
+	return m, readVideoFrameCmd(m.video.session, m.video.gen, m.video.stream, m.video.pixW, m.video.pixH)
 }
 
 func (m Model) handleVideoAudioStarted(msg videoAudioStartedMsg) (Model, tea.Cmd) {
 	hooks := m.getVideoHooks()
-	if m.video == nil || msg.gen != m.video.gen || m.video.muted || m.video.paused || m.video.ended {
+	if m.video == nil || msg.gen != m.video.gen || (msg.session != 0 && msg.session != m.video.session) || m.video.muted || m.video.paused || m.video.ended {
 		if msg.cmd != nil {
 			hooks.stopAudio(msg.cmd)
 		}
 		return m, nil
 	}
 	if msg.err == nil && msg.cmd != nil {
-		if m.video.audioCmd != nil {
-			hooks.stopAudio(m.video.audioCmd)
-		}
+		m.video.stopAudio(hooks)
 		m.video.audioCmd = msg.cmd
+		m.video.audioDone = startAudioWait(msg.cmd, m.video.useFakeHooks)
 	}
 	return m, nil
 }
@@ -640,13 +690,11 @@ func (m Model) handleVideoKey(k string) (Model, tea.Cmd) {
 	case "m":
 		vp.muted = !vp.muted
 		if vp.muted {
-			if vp.audioCmd != nil {
-				hooks.stopAudio(vp.audioCmd)
-				vp.audioCmd = nil
-			}
+			vp.stopAudio(hooks)
 			return m, nil
 		}
 		if !vp.paused && !vp.ended && !vp.loading && vp.info.HasAudio && vp.audioCmd == nil {
+			session := vp.session
 			gen := vp.gen
 			path := vp.path
 			el := vp.elapsed(m.gfx.now())
@@ -656,7 +704,7 @@ func (m Model) handleVideoKey(k string) (Model, tea.Cmd) {
 			}
 			return m, func() tea.Msg {
 				cmd, err := hooks.playAudioAt(ctx, path, el)
-				return videoAudioStartedMsg{gen: gen, cmd: cmd, err: err}
+				return videoAudioStartedMsg{session: session, gen: gen, cmd: cmd, err: err}
 			}
 		}
 	case "r":

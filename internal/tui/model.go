@@ -5,10 +5,8 @@ package tui
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -50,14 +48,16 @@ const (
 )
 
 type chatState struct {
-	msgs    []meta.Message
-	cursor  string
-	hasMore bool
-	loading bool
-	loaded  bool
-	note    string
-	err     error
-	offset  int // lines scrolled up from the bottom
+	msgs     []meta.Message
+	cursor   string
+	hasMore  bool
+	loading  bool
+	loaded   bool
+	note     string
+	err      error
+	offset   int // lines scrolled up from the bottom
+	newBelow int // newly arrived messages below the scrolled viewport
+	draft    string
 }
 
 type row struct {
@@ -238,8 +238,9 @@ func Run(ctx context.Context, paths session.Paths, opts meta.Options) error {
 		}
 	}()
 	final, err := tea.NewProgram(m, tea.WithContext(ctx)).Run()
+	cancel()
 	if fm, ok := final.(Model); ok {
-		fm.cleanup()
+		fm.cleanup(true)
 		if fm.client != nil {
 			fm.client.Close()
 		}
@@ -375,37 +376,94 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return nm, tea.Batch(cmds...)
 }
 
+func (m Model) tooSmall() bool {
+	return m.width > 0 && m.height > 0 && (m.width < 60 || m.height < 16)
+}
+
+func (m Model) liveRecordingActive() bool {
+	return m.vrec != nil && (m.vrec.state == recRecording || m.vrec.state == recSending)
+}
+
+func (m Model) activePreviewPinKey() string {
+	if m.picker != nil && !m.picker.typing {
+		return m.picker.currentPath()
+	}
+	if m.gif != nil {
+		if g, ok := m.gif.current(); ok {
+			key, _ := m.gifActivePreviewEntry(g)
+			return key
+		}
+	}
+	return ""
+}
+
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case mediaReadyMsg:
 		return m.handleMediaReady(msg)
 	case viewerReadyMsg:
 		if m.viewer == msg.key && msg.e != nil && m.gfx != nil {
+			prevFrame := 0
+			if ve := m.gfx.viewerEntry; ve != nil && m.gfx.viewerKey == msg.key {
+				prevFrame = ve.currentFrameIdx()
+			} else if orig := m.gfx.entries[msg.key]; orig != nil {
+				prevFrame = orig.currentFrameIdx()
+			}
 			m.gfx.freeEntryKitty(m.gfx.viewerEntry)
 			m.gfx.viewerKey = msg.key
 			m.gfx.viewerEntry = msg.e
+			if msg.e.animated() && prevFrame > 0 {
+				msg.e.frameIdx = prevFrame % len(msg.e.frames)
+				msg.e.nextFrame = time.Time{}
+			}
 			m.gfx.dirty = true
 		}
 		return m, nil
 	case kittyReadyMsg:
-		if e := m.lookupPlacementEntry(msg.key); e != nil {
+		e := msg.target
+		if e == nil {
+			e = m.lookupPlacementEntry(msg.key)
+		}
+		if e != nil && e.state == mediaReady && e.img != nil {
 			delete(e.kittyEncoding, msg.frame)
-			if len(msg.png) > 0 {
+			alreadySent := false
+			if m.gfx != nil {
+				if msg.frame < len(e.kittyIDs) && e.kittyIDs[msg.frame] != 0 && m.gfx.transmitted[e.kittyIDs[msg.frame]] {
+					alreadySent = true
+				} else if !e.animated() && e.kitty != 0 && m.gfx.transmitted[e.kitty] {
+					alreadySent = true
+				}
+			}
+			if len(msg.png) > 0 && !alreadySent {
 				e.setKittyPNG(msg.frame, msg.png)
 			}
 		}
 		return m, nil
 	case sixelReadyMsg:
-		if e := m.lookupPlacementEntry(msg.key); e != nil {
+		e := msg.target
+		if e == nil {
+			e = m.lookupPlacementEntry(msg.key)
+		}
+		if e != nil && e.state == mediaReady && e.img != nil {
 			if e.sixel == nil {
 				e.sixel = map[[3]int]string{}
+			}
+			for sk := range e.sixel {
+				if sk[0] == msg.frame && (sk[1] != msg.size[0] || sk[2] != msg.size[1]) {
+					delete(e.sixel, sk)
+				}
 			}
 			k := [3]int{msg.frame, msg.size[0], msg.size[1]}
 			e.sixel[k] = msg.seq
 			delete(e.sixing, k)
+			e.byteSize = estimateEntryBytes(e)
 		}
 		return m, nil
 	case gfxSyncMsg:
+		if m.gfx != nil && m.gfx.sixelNeedsClear && msg.seq == m.gfx.seq && m.video == nil {
+			m.gfx.sixelNeedsClear = false
+			return m, tea.Sequence(tea.ClearScreen, m.syncGraphics(msg.seq))
+		}
 		return m, m.syncGraphics(msg.seq)
 	case animTickMsg:
 		return m.handleAnimTick(msg)
@@ -425,14 +483,26 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleVideoExtDone()
 	case playStartedMsg:
 		if msg.err != nil {
-			m.errText = "Can't play: " + msg.err.Error()
+			if msg.id == 0 || msg.id == m.gfx.playID {
+				m.errText = "Can't play: " + msg.err.Error()
+			}
 			return m, nil
+		}
+		if msg.id != 0 && m.gfx != nil && msg.id != m.gfx.playID {
+			if msg.p != nil && msg.p.cmd != nil {
+				media.Stop(msg.p.cmd)
+			}
+			return m, nil
+		}
+		if m.player != nil {
+			media.SignalStop(m.player.cmd, m.player.done)
+			m.player = nil
 		}
 		m.player = msg.p
 		m.notice = ""
 		return m, tea.Batch(waitPlay(msg.p), tick())
 	case playDoneMsg:
-		if m.player != nil && m.player.key == msg.key {
+		if m.player != nil && m.player.key == msg.key && (msg.id == 0 || m.player.id == msg.id) {
 			m.player = nil
 		}
 		return m, nil
@@ -459,7 +529,11 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.picker != nil && msg.e != nil && m.gfx != nil {
 			msg.e.lastUsed = m.gfx.nextTouch()
 			m.gfx.previews[msg.path] = msg.e
-			m.gfx.evictPreviews(msg.path)
+			pin := m.activePreviewPinKey()
+			if pin == "" {
+				pin = msg.path
+			}
+			m.gfx.evictPreviews(pin)
 		}
 		return m, nil
 	case gifDebounceMsg:
@@ -467,10 +541,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case gifResultsMsg:
 		return m.handleGifResults(msg)
 	case gifPreviewMsg:
-		if m.gif != nil && msg.e != nil && m.gfx != nil {
+		if m.gif != nil && (msg.session == 0 || msg.session == m.gif.session) && msg.e != nil && m.gfx != nil {
 			msg.e.lastUsed = m.gfx.nextTouch()
 			m.gfx.previews[msg.key] = msg.e
-			m.gfx.evictPreviews(msg.key)
+			pin := m.activePreviewPinKey()
+			if pin == "" {
+				pin = msg.key
+			}
+			m.gfx.evictPreviews(pin)
 		}
 		return m, nil
 	case gifAnimPreviewMsg:
@@ -478,7 +556,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case clipMsg:
 		return m, nil
 	case recPlayDoneMsg:
-		if m.vrec != nil {
+		if m.vrec != nil && (msg.id == 0 || m.vrec.recPlayID == msg.id) {
 			m.vrec.playing = false
 		}
 		return m, nil
@@ -569,8 +647,15 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			m.errText = "Not sent: " + msg.err.Error()
-			if strings.TrimSpace(m.compose.Value()) == "" && msg.chat.ID == m.openID {
-				m.compose.SetValue(msg.text)
+			if !msg.voice && msg.text != "" {
+				if msg.chat.ID == m.openID && strings.TrimSpace(m.compose.Value()) == "" {
+					m.compose.SetValue(msg.text)
+				} else if msg.chat.ID != 0 {
+					st := m.state(msg.chat.ID)
+					if strings.TrimSpace(st.draft) == "" {
+						st.draft = msg.text
+					}
+				}
 			}
 			return m, nil
 		}
@@ -581,6 +666,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		st := m.state(msg.chat.ID)
 		st.msgs = mergeMessages(st.msgs, []meta.Message{msg.msg})
 		st.offset = 0
+		st.newBelow = 0
 		m.refreshChats()
 		return m, nil
 
@@ -606,7 +692,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleClick(msg)
 
 	case tea.PasteMsg:
-		if m.fatal != "" {
+		if m.fatal != "" || m.tooSmall() || m.liveRecordingActive() {
 			return m, nil
 		}
 		if m.pal != nil {
@@ -646,6 +732,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.focus == focusCompose {
 			var cmd tea.Cmd
 			m.compose, cmd = m.compose.Update(msg)
+			m.syncComposeHeight()
 			return m, cmd
 		}
 		if m.filtering {
@@ -707,9 +794,28 @@ func (m *Model) handleEvent(evt meta.Event) tea.Cmd {
 		atBottom := false
 		if st, ok := m.states[msg.ChatID]; ok && st.loaded {
 			atBottom = st.offset == 0
+			oldCount := len(st.msgs)
+			oldLen := 0
+			if !atBottom {
+				if ch, okc := m.chatByID(msg.ChatID); okc {
+					oldLen = len(m.messageLines(ch, st))
+				}
+			}
 			st.msgs = mergeMessages(st.msgs, []meta.Message{msg})
 			if atBottom {
 				st.offset = 0
+				st.newBelow = 0
+			} else {
+				if oldLen > 0 {
+					if ch, okc := m.chatByID(msg.ChatID); okc {
+						if delta := len(m.messageLines(ch, st)) - oldLen; delta > 0 {
+							st.offset += delta
+						}
+					}
+				}
+				if added := len(st.msgs) - oldCount; added > 0 {
+					st.newBelow += added
+				}
 			}
 		}
 		viewingOpen := msg.ChatID == m.openID && atBottom && !m.overlayOpen() && !(m.focus == focusSidebar && m.filtering)
@@ -754,11 +860,25 @@ func (m Model) handleHistory(msg historyMsg) (tea.Model, tea.Cmd) {
 	if msg.page.Note != "" {
 		st.note = msg.page.Note
 	}
+	oldLen := 0
+	if msg.older && st.loaded && st.offset > 0 {
+		if ch, okc := m.chatByID(msg.chatID); okc {
+			oldLen = len(m.messageLines(ch, st))
+		}
+	}
 	st.msgs = mergeMessages(st.msgs, msg.page.Messages)
 	st.cursor, st.hasMore = msg.page.Cursor, msg.page.HasMore
 	if !msg.older {
 		st.loaded = true
 		st.offset = 0
+		st.newBelow = 0
+	} else if oldLen > 0 {
+		if ch, okc := m.chatByID(msg.chatID); okc {
+			newLines := m.messageLines(ch, st)
+			if delta := len(newLines) - oldLen; delta > 0 {
+				st.offset = min(st.offset+delta, max(0, len(newLines)-m.msgAreaHeight()))
+			}
+		}
 	}
 	var cmds []tea.Cmd
 	if ch, ok := m.openChat(); ok && ch.ID == msg.chatID {
@@ -852,13 +972,17 @@ func (m *Model) state(id int64) *chatState {
 	return st
 }
 
-func (m Model) openChat() (meta.Chat, bool) {
+func (m Model) chatByID(id int64) (meta.Chat, bool) {
 	for _, ch := range m.chats {
-		if ch.ID == m.openID {
+		if ch.ID == id {
 			return ch, true
 		}
 	}
 	return meta.Chat{}, false
+}
+
+func (m Model) openChat() (meta.Chat, bool) {
+	return m.chatByID(m.openID)
 }
 
 func (m *Model) loadLatest(ch meta.Chat) tea.Cmd {
@@ -889,17 +1013,26 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 		cmds = append(cmds, cleanup)
 	}
 	if m.openID != ch.ID {
+		if m.openID != 0 {
+			m.state(m.openID).draft = m.compose.Value()
+		}
 		m.selMsg = ""
 		m.selAtt = ""
 		m.closeViewer()
 	}
 	hadUnread := ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0
+	prevID := m.openID
 	m.openID = ch.ID
 	m.unread[ch.ID] = 0
 	m.readHere[ch.ID] = true
 	m.errText = ""
 	m.notice = ""
 	st := m.state(ch.ID)
+	if prevID != ch.ID {
+		m.compose.SetValue(st.draft)
+		m.compose.CursorEnd()
+		m.syncComposeHeight()
+	}
 	m.rebuildRows()
 	if !st.loaded && m.plain == connUp {
 		cmds = append(cmds, m.loadLatest(ch))
@@ -1006,15 +1139,24 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if k == "ctrl+c" {
 		return m, m.quit()
 	}
+	if m.tooSmall() {
+		if k == "q" {
+			return m, m.quit()
+		}
+		return m, nil
+	}
 	if m.fatal != "" {
 		if k == "q" || k == "esc" {
 			return m, m.quit()
 		}
 		return m, nil
 	}
+	if m.liveRecordingActive() {
+		return m.handleRecorderKey(k)
+	}
 
-	// Leader key: Ctrl+Space (Konsole sends NUL, decoded as ctrl+space).
-	if k == "ctrl+space" || k == "ctrl+@" {
+	// Leader key: Ctrl+Space (Konsole sends NUL, decoded as ctrl+space) or F2.
+	if k == "ctrl+space" || k == "ctrl+@" || k == "f2" {
 		if m.pal != nil {
 			m.pal = nil
 			return m, nil
@@ -1073,6 +1215,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch k {
 		case "esc", "q", "o", "enter", "backspace":
 			m.closeViewer()
+		case "left", "h":
+			return m, m.viewerNav(-1)
+		case "right", "l":
+			return m, m.viewerNav(1)
 		case "space", " ":
 			if e := m.viewerMediaEntry(); e != nil && e.animated() {
 				m.viewerPaused = !m.viewerPaused
@@ -1108,6 +1254,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.filtering {
+		if isCommittedTextKey(msg) {
+			var cmd tea.Cmd
+			m.filter, cmd = m.filter.Update(msg)
+			m.rebuildRows()
+			return m, cmd
+		}
 		switch k {
 		case "esc":
 			m.filtering = false
@@ -1147,6 +1299,12 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.focus == focusCompose {
+		if isCommittedTextKey(msg) {
+			var cmd tea.Cmd
+			m.compose, cmd = m.compose.Update(msg)
+			m.syncComposeHeight()
+			return m, cmd
+		}
 		switch k {
 		case "esc":
 			return m, m.setFocus(focusSidebar)
@@ -1162,6 +1320,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				m.compose.Reset()
+				m.state(ch.ID).draft = ""
+				m.syncComposeHeight()
 				return m, m.sendImageCmd(path)
 			}
 			if ch.Encrypted && m.enc != connUp {
@@ -1169,6 +1329,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 			m.compose.Reset()
+			m.state(ch.ID).draft = ""
+			m.syncComposeHeight()
 			m.sending++
 			return m, m.sendCmd(ch, text)
 		case "pgup":
@@ -1178,6 +1340,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		}
 		var cmd tea.Cmd
 		m.compose, cmd = m.compose.Update(msg)
+		m.syncComposeHeight()
 		return m, cmd
 	}
 
@@ -1265,7 +1428,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.scroll(1 << 30)
 	case "end", "G":
 		if ch, ok := m.openChat(); ok {
-			m.state(ch.ID).offset = 0
+			st := m.state(ch.ID)
+			st.offset = 0
+			st.newBelow = 0
 			if ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0 {
 				m.unread[ch.ID] = 0
 				m.readHere[ch.ID] = true
@@ -1344,7 +1509,7 @@ func (m Model) maxDocTop() int {
 
 // handleWheel scrolls whichever pane or overlay is active.
 func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
-	if m.fatal != "" {
+	if m.fatal != "" || m.tooSmall() {
 		return m, nil
 	}
 	const step = 3
@@ -1418,11 +1583,14 @@ func (m *Model) exitFilter() {
 
 // handleClick handles left mouse clicks on sidebar items, attachments, attach bar actions, and panes.
 func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	if msg.Button != tea.MouseLeft || m.fatal != "" {
+	if msg.Button != tea.MouseLeft || m.fatal != "" || m.tooSmall() || m.liveRecordingActive() {
 		return m, nil
 	}
-	if m.pal != nil || m.picker != nil {
-		return m, nil
+	if m.pal != nil {
+		return m.handlePaletteClick(msg)
+	}
+	if m.picker != nil {
+		return m.handlePickerClick(msg)
 	}
 	if m.gif != nil {
 		return m.handleGifClick(msg)
@@ -1497,7 +1665,7 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.Y > msgBotY {
 		if _, ok := m.openChat(); ok {
-			if msg.Y == m.attachBarY() && m.sending == 0 {
+			if msg.Y == m.attachBarY() {
 				relX := (msg.X + 1) - m.msgOriginCol()
 				if act := m.attachBarAction(m.contentWidth(), relX); act != "" {
 					switch act {
@@ -1520,6 +1688,42 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, m.setFocus(focusMessages)
+}
+
+func (m Model) handlePaletteClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if m.pal == nil {
+		return m, nil
+	}
+	x, y, w, h := m.paletteBoxGeometry()
+	listRows := max(h-4, 1)
+	if msg.X >= x+1 && msg.X < x+w-1 && msg.Y >= y+3 && msg.Y < y+3+listRows {
+		items := m.pal.items()
+		idx := m.pal.top + (msg.Y - (y + 3))
+		if idx >= 0 && idx < len(items) {
+			c := items[idx]
+			m.pal = nil
+			return m.runCommand(c.ID)
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handlePickerClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	p := m.picker
+	if p == nil || p.typing {
+		return m, nil
+	}
+	x, y, _, _, listW, _, listLimit, _ := m.pickerBoxGeometry()
+	avail := max(listLimit-2, 1)
+	if msg.X >= x+1 && msg.X < x+1+listW && msg.Y >= y+3 && msg.Y < y+3+avail {
+		v := p.visible()
+		idx := p.top + (msg.Y - (y + 3))
+		if idx >= 0 && idx < len(v) {
+			p.sel = idx
+			return m, m.previewCmd()
+		}
+	}
+	return m, nil
 }
 
 func (m *Model) selectKey(k string) {
@@ -1551,6 +1755,9 @@ func (m *Model) scroll(d int) tea.Cmd {
 	lines := m.messageLines(ch, st)
 	maxOff := max(0, len(lines)-m.msgAreaHeight())
 	st.offset = min(max(st.offset+d, 0), maxOff)
+	if st.offset == 0 {
+		st.newBelow = 0
+	}
 	if d > 0 && st.offset >= maxOff {
 		return m.loadOlder()
 	}
@@ -1589,34 +1796,32 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 	var playingSec int
 	if m.player != nil {
 		playingKey = m.player.key
-		playingSec = int(now.Sub(m.player.started) / (250 * time.Millisecond))
+		playingSec = int(max(now.Sub(m.player.started), 0) / (100 * time.Millisecond))
 	}
 	var cacheKey chatRenderKey
 	if m.gfx != nil {
 		cacheKey = chatRenderKey{
-			chatID:       ch.ID,
-			width:        w,
-			themeName:    m.st.Theme.Name,
-			mono:         m.st.mono,
-			imgMode:      m.gfx.caps.Mode,
-			cellW:        m.gfx.caps.CellW,
-			cellH:        m.gfx.caps.CellH,
-			videoPlayer:  m.cfg.EffectiveVideoPlayer(),
-			selMsg:       m.selMsg,
-			selAtt:       m.selAtt,
-			playingKey:   playingKey,
-			playingSec:   playingSec,
-			minuteBucket: now.Unix() / 60,
-			loading:      st.loading,
-			hasMore:      st.hasMore,
-			loaded:       st.loaded,
-			note:         st.note,
-			errText:      errStr,
-			msgCount:     len(st.msgs),
-			msgHash:      m.hashChatMessages(st.msgs),
+			chatID:      ch.ID,
+			width:       w,
+			themeName:   m.st.Theme.Name,
+			mono:        m.st.mono,
+			imgMode:     m.gfx.caps.Mode,
+			cellW:       m.gfx.caps.CellW,
+			cellH:       m.gfx.caps.CellH,
+			videoPlayer: m.cfg.EffectiveVideoPlayer(),
+			selMsg:      m.selMsg,
+			selAtt:      m.selAtt,
+			playingKey:  playingKey,
+			playingSec:  playingSec,
+			loading:     st.loading,
+			hasMore:     st.hasMore,
+			loaded:      st.loaded,
+			note:        st.note,
+			errText:     errStr,
+			msgCount:    len(st.msgs),
+			msgHash:     m.hashChatMessages(st.msgs),
 		}
-		if m.gfx.chatCache != nil && m.gfx.chatCache.key == cacheKey {
-			c := m.gfx.chatCache
+		if c := m.gfx.chatCache; c != nil && c.key == cacheKey && now.Before(c.validUntil) {
 			return c.lines, c.spans, c.starts, c.prefix
 		}
 	}
@@ -1655,83 +1860,133 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 	if m.gfx != nil {
 		m.gfx.renderCalls++
 		m.gfx.chatCache = &chatRenderCache{
-			key:    cacheKey,
-			lines:  lines,
-			spans:  spans,
-			starts: starts,
-			prefix: prefix,
+			key:        cacheKey,
+			validUntil: nextRenderExpiry(st.msgs, now),
+			lines:      lines,
+			spans:      spans,
+			starts:     starts,
+			prefix:     prefix,
 		}
 	}
 	return lines, spans, starts, prefix
 }
 
-func (m Model) hashChatMessages(msgs []meta.Message) uint64 {
-	h := fnv.New64a()
-	var buf [8]byte
-	writeInt := func(v int64) {
-		binary.LittleEndian.PutUint64(buf[:], uint64(v))
-		_, _ = h.Write(buf[:])
-	}
-	writeStr := func(s string) {
-		writeInt(int64(len(s)))
-		_, _ = h.Write([]byte(s))
-	}
-	writeBool := func(b bool) {
-		if b {
-			buf[0] = 1
-		} else {
-			buf[0] = 0
+func nextRenderExpiry(msgs []meta.Message, now time.Time) time.Time {
+	loc := now.Location()
+	y, mo, d := now.In(loc).Date()
+	until := time.Date(y, mo, d+1, 0, 0, 0, 0, loc)
+	for i := range msgs {
+		t := msgs[i].Time
+		if t.IsZero() {
+			continue
 		}
-		_, _ = h.Write(buf[:1])
+		diff := now.Sub(t)
+		var next time.Time
+		switch {
+		case diff <= -time.Minute:
+			next = t.Add(-time.Minute + time.Nanosecond)
+		case diff < time.Minute:
+			next = t.Add(time.Minute)
+		case diff < time.Hour:
+			mins := int(diff.Minutes())
+			next = t.Add(time.Duration(mins+1) * time.Minute)
+		}
+		if !next.IsZero() && next.After(now) && next.Before(until) {
+			until = next
+		}
 	}
-	writeInt(int64(len(msgs)))
-	for _, msg := range msgs {
-		writeStr(msg.ID)
-		writeBool(msg.FromMe)
-		writeInt(msg.SenderID)
-		writeStr(msg.SenderName)
-		writeInt(msg.Time.UnixNano())
-		writeStr(msg.Text)
-		writeBool(msg.Encrypted)
-		writeInt(int64(len(msg.Media)))
-		for _, md := range msg.Media {
-			writeInt(int64(md.Kind))
-			key := mediaKey(md)
-			writeStr(key)
-			writeStr(md.MimeType)
-			writeStr(md.FileName)
-			writeInt(int64(md.Width))
-			writeInt(int64(md.Height))
-			writeInt(int64(md.Duration))
-			writeInt(int64(len(md.Waveform)))
-			writeBool(md.Downloadable())
+	return until
+}
+
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnvMixUint64(h, v uint64) uint64 {
+	for i := 0; i < 8; i++ {
+		h = (h ^ uint64(byte(v))) * fnvPrime64
+		v >>= 8
+	}
+	return h
+}
+
+func fnvMixBool(h uint64, b bool) uint64 {
+	if b {
+		return (h ^ 1) * fnvPrime64
+	}
+	return h * fnvPrime64
+}
+
+func fnvMixString(h uint64, s string) uint64 {
+	h = fnvMixUint64(h, uint64(len(s)))
+	for i := 0; i < len(s); i++ {
+		h = (h ^ uint64(s[i])) * fnvPrime64
+	}
+	return h
+}
+
+func fnvMixBytes(h uint64, b []byte) uint64 {
+	h = fnvMixUint64(h, uint64(len(b)))
+	for i := 0; i < len(b); i++ {
+		h = (h ^ uint64(b[i])) * fnvPrime64
+	}
+	return h
+}
+
+func (m Model) hashChatMessages(msgs []meta.Message) uint64 {
+	h := fnvMixUint64(fnvOffset64, uint64(len(msgs)))
+	for i := range msgs {
+		msg := &msgs[i]
+		h = fnvMixString(h, msg.ID)
+		h = fnvMixBool(h, msg.FromMe)
+		h = fnvMixUint64(h, uint64(msg.SenderID))
+		h = fnvMixString(h, msg.SenderName)
+		h = fnvMixUint64(h, uint64(msg.Time.UnixNano()))
+		h = fnvMixString(h, msg.Text)
+		h = fnvMixString(h, msg.Body)
+		h = fnvMixBool(h, msg.Encrypted)
+		h = fnvMixUint64(h, uint64(len(msg.Media)))
+		for j := range msg.Media {
+			md := &msg.Media[j]
+			h = fnvMixUint64(h, uint64(md.Kind))
+			key := mediaKey(*md)
+			h = fnvMixString(h, key)
+			h = fnvMixString(h, md.MimeType)
+			h = fnvMixString(h, md.FileName)
+			h = fnvMixUint64(h, uint64(md.Width))
+			h = fnvMixUint64(h, uint64(md.Height))
+			h = fnvMixUint64(h, uint64(md.Duration))
+			h = fnvMixBytes(h, md.Waveform)
+			h = fnvMixBool(h, md.Downloadable())
 			if m.gfx != nil && key != "" {
 				if e := m.gfx.entries[key]; e != nil {
-					writeInt(int64(e.state))
-					writeInt(int64(e.origW))
-					writeInt(int64(e.origH))
-					writeInt(int64(e.currentFrameIdx()))
-					writeBool(e.img != nil)
+					h = fnvMixUint64(h, uint64(e.state))
+					h = fnvMixUint64(h, e.imgGen)
+					h = fnvMixUint64(h, uint64(e.origW))
+					h = fnvMixUint64(h, uint64(e.origH))
+					h = fnvMixUint64(h, uint64(e.currentFrameIdx()))
+					h = fnvMixBool(h, e.img != nil)
 					if e.img != nil {
 						b := e.img.Bounds()
-						writeInt(int64(b.Dx()))
-						writeInt(int64(b.Dy()))
+						h = fnvMixUint64(h, uint64(b.Dx()))
+						h = fnvMixUint64(h, uint64(b.Dy()))
 					}
-					writeInt(int64(len(e.frames)))
+					h = fnvMixUint64(h, uint64(len(e.frames)))
 					if e.videoInfo != nil {
-						writeBool(true)
-						writeInt(int64(e.videoInfo.Duration))
-						writeInt(int64(e.videoInfo.Width))
-						writeInt(int64(e.videoInfo.Height))
+						h = fnvMixBool(h, true)
+						h = fnvMixUint64(h, uint64(e.videoInfo.Duration))
+						h = fnvMixUint64(h, uint64(e.videoInfo.Width))
+						h = fnvMixUint64(h, uint64(e.videoInfo.Height))
 					} else {
-						writeBool(false)
+						h = fnvMixBool(h, false)
 					}
 					if e.err != nil {
-						writeStr(e.err.Error())
+						h = fnvMixString(h, e.err.Error())
 					}
 				}
 			}
 		}
 	}
-	return h.Sum64()
+	return h
 }

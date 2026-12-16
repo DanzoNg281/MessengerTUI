@@ -33,16 +33,17 @@ const (
 
 // voiceRec is the voice-message recorder popup.
 type voiceRec struct {
-	state    recState
-	chat     meta.Chat
-	cmd      *exec.Cmd
-	path     string
-	started  time.Time
-	dur      time.Duration
-	levels   []float64
-	playing  bool
-	player   *exec.Cmd
-	playDone chan struct{}
+	state     recState
+	chat      meta.Chat
+	cmd       *exec.Cmd
+	path      string
+	started   time.Time
+	dur       time.Duration
+	levels    []float64
+	playing   bool
+	recPlayID uint64
+	player    *exec.Cmd
+	playDone  chan struct{}
 }
 
 type spinMsg struct{}
@@ -51,7 +52,7 @@ type previewMsg struct {
 	e    *mediaEntry
 }
 type clipMsg struct{ err error }
-type recPlayDoneMsg struct{}
+type recPlayDoneMsg struct{ id uint64 }
 
 func homeDir() string {
 	h, _ := os.UserHomeDir()
@@ -115,6 +116,9 @@ func spinTick() tea.Cmd {
 // --- command palette ---
 
 func (m Model) openPalette() (Model, tea.Cmd) {
+	if m.liveRecordingActive() {
+		return m, nil
+	}
 	cleanup := m.closeVideo()
 	m.pal = &palette{}
 	return m, cleanup
@@ -135,6 +139,13 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		return m, cmd
 	case "search":
 		cleanup := m.closeVideo()
+		m.closeViewer()
+		m.showHelp, m.showManual = false, false
+		m.picker = nil
+		m.closeGifSearch()
+		if m.gfx != nil {
+			m.gfx.purgePreviews()
+		}
 		m.filtering = true
 		m.focus = focusSidebar
 		m.compose.Blur()
@@ -153,9 +164,12 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 	case "theme":
 		t := NextTheme(m.st.Theme.Name)
 		m.st = stylesFor(t)
+		m.cfg.Theme = t.Name
 		m.applyComposeStyles()
 		m.gfx.resetRendered()
-		if err := saveThemeSetting(m.cfgPath, t.Name); err != nil {
+		if m.cfgPath == "" {
+			m.notice = "Theme: " + t.Name
+		} else if err := saveThemeSetting(m.cfgPath, t.Name); err != nil {
 			m.notice = "Theme: " + t.Name + " (couldn't save: " + err.Error() + ")"
 		} else {
 			m.notice = "Theme: " + t.Name + " (saved to config.toml)"
@@ -174,7 +188,8 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		m.gfx.dirty = true
 		m.notice = "Images: " + m.gfx.caps.Mode.String()
 		if old == termimg.ModeKitty {
-			return m, tea.Batch(tea.Raw(termimg.KittyClear), tea.ClearScreen)
+			m.gfx.freeAllKittyData()
+			return m, tea.Batch(tea.Raw(termimg.KittyFreeAll), tea.ClearScreen)
 		}
 		return m, tea.ClearScreen
 	case "video_player":
@@ -344,6 +359,9 @@ func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
 	}
 	cleanup := m.closeVideo()
 	m.closeGifSearch()
+	if m.gfx != nil {
+		m.gfx.pruneIdlePreviews()
+	}
 	dir := m.lastDir[kind]
 	if dir == "" {
 		dir = defaultPickDir(kind)
@@ -499,6 +517,9 @@ func (m *Model) sendFileCmd(kind pickKind, path string) tea.Cmd {
 // --- voice recorder ---
 
 func (m *Model) startVoice() tea.Cmd {
+	if m.vrec != nil && (m.vrec.state == recRecording || m.vrec.state == recSending) {
+		return nil
+	}
 	ch, ok := m.openChat()
 	if !ok {
 		m.errText = "Open a chat first"
@@ -507,6 +528,10 @@ func (m *Model) startVoice() tea.Cmd {
 	if ch.Encrypted && m.enc != connUp {
 		m.errText = "Encrypted chats aren't connected yet"
 		return nil
+	}
+	if m.player != nil {
+		media.SignalStop(m.player.cmd, m.player.done)
+		m.player = nil
 	}
 	cleanup := m.closeVideo()
 	dir, err := media.CacheDir()
@@ -532,10 +557,12 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 		switch k {
 		case "enter", "space", " ", "ctrl+r", "s":
 			media.Stop(r.cmd)
+			r.cmd = nil
 			r.dur = time.Since(r.started)
 			r.state = recReview
 		case "esc":
 			media.Stop(r.cmd)
+			r.cmd = nil
 			_ = os.Remove(r.path)
 			m.vrec = nil
 			m.notice = "Recording discarded"
@@ -554,11 +581,12 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 				return m, nil
 			}
 			done := make(chan struct{})
-			r.player, r.playing, r.playDone = cmd, true, done
+			playID := m.gfx.nextPlayID()
+			r.player, r.playing, r.playDone, r.recPlayID = cmd, true, done, playID
 			return m, func() tea.Msg {
 				defer close(done)
 				_ = cmd.Wait()
-				return recPlayDoneMsg{}
+				return recPlayDoneMsg{id: playID}
 			}
 		case "r":
 			if r.playing {

@@ -518,7 +518,7 @@ func TestPlayAudioAtMocked(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlayAudioAt(mpv): %v", err)
 	}
-	wantMPV := []string{"/usr/bin/mpv", "--no-video", "--really-quiet", "--start=1.25", "/tmp/clip.mp4"}
+	wantMPV := []string{"/usr/bin/mpv", "--no-video", "--really-quiet", "--ytdl=no", "--load-unsafe-playlists=no", "--demuxer-lavf-o=protocol_whitelist=file,pipe", "--start=1.25", "--", "/tmp/clip.mp4"}
 	if !slices.Equal(cmd.Args, wantMPV) {
 		t.Fatalf("mpv args = %q, want %q", cmd.Args, wantMPV)
 	}

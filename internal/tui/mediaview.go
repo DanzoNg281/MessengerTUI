@@ -32,11 +32,11 @@ const (
 	stickerRows          = 5
 	maxDownloads         = 3
 	maxInlinePhotoSide   = 320
-	maxInlineGIFSide     = 240
-	maxInlineGIFFrames   = 60
+	maxInlineGIFSide     = 200
+	maxInlineGIFFrames   = 40
 	maxViewerPhotoSide   = 1280
-	maxViewerGIFSide     = 480
-	maxViewerGIFFrames   = 90
+	maxViewerGIFSide     = 360
+	maxViewerGIFFrames   = 60
 	maxMediaCacheBytes   = 16 << 20              // 16 MiB decoded media cache budget
 	maxPreviewCacheBytes = 8 << 20               // 8 MiB decoded popup preview budget
 	minAnimInterval      = 50 * time.Millisecond // ~20fps cap for smooth low-CPU animation
@@ -55,6 +55,7 @@ type mediaEntry struct {
 	state         mediaLoadState
 	path          string
 	img           image.Image
+	imgGen        uint64
 	frames        []termimg.Frame
 	origW, origH  int
 	isThumb       bool
@@ -198,12 +199,19 @@ func (e *mediaEntry) halfBlocks(cols, rows int) []string {
 	if e.blocks == nil {
 		e.blocks = map[[3]int][]string{}
 	}
-	key := [3]int{e.currentFrameIdx(), cols, rows}
+	frame := e.currentFrameIdx()
+	key := [3]int{frame, cols, rows}
 	if bl, ok := e.blocks[key]; ok {
 		return bl
 	}
+	for k := range e.blocks {
+		if k[0] == frame {
+			delete(e.blocks, k)
+		}
+	}
 	bl := termimg.HalfBlocks(img, cols, rows)
 	e.blocks[key] = bl
+	e.byteSize = estimateEntryBytes(e)
 	return bl
 }
 
@@ -219,7 +227,6 @@ type chatRenderKey struct {
 	selAtt       string
 	playingKey   string
 	playingSec   int
-	minuteBucket int64
 
 	loading  bool
 	hasMore  bool
@@ -231,40 +238,45 @@ type chatRenderKey struct {
 }
 
 type chatRenderCache struct {
-	key    chatRenderKey
-	lines  []string
-	spans  []MediaSpan
-	starts []int
-	prefix int
+	key        chatRenderKey
+	validUntil time.Time
+	lines      []string
+	spans      []MediaSpan
+	starts     []int
+	prefix     int
 }
 
 // gfx holds media state shared by all copies of the Model value.
 type gfx struct {
-	caps           termimg.Caps
-	entries        map[string]*mediaEntry
-	loading        int
-	nextID         uint32
-	transmitted    map[uint32]bool
-	sig            string   // placements currently on screen (including frame indices)
-	layoutSig      string   // placement geometry on screen (without frame indices)
-	placedIDs      []uint32 // last kitty image ID placed in each placement slot
-	placedFrames   []int    // last frame index drawn in each sixel placement slot
-	dirty          bool     // force a redraw even when sig is unchanged
-	cleared        bool     // true after immediate KittyClear until syncGraphics finishes
-	seq            int
-	previews       map[string]*mediaEntry // file picker and GIPHY previews
-	viewerKey      string
-	viewerEntry    *mediaEntry
-	touchSeq       uint64
-	pendingFreeIDs []uint32
-	scrollUntil    time.Time
-	chatCache      *chatRenderCache
-	renderCalls    uint64
-	spinning       bool
-	animSeq        int              // generation guard so animation ticks never multiply
-	animScheduled  bool             // true while a tick for animSeq is in flight
-	animDue        time.Time        // target fire time of the scheduled animation tick
-	nowFn          func() time.Time // optional clock override for tests
+	caps            termimg.Caps
+	entries         map[string]*mediaEntry
+	loading         int
+	nextID          uint32
+	transmitted     map[uint32]bool
+	sig             string   // placements currently on screen (including frame indices)
+	layoutSig       string   // placement geometry on screen (without frame indices)
+	placedIDs       []uint32 // last kitty image ID placed in each placement slot
+	placedFrames    []int    // last frame index drawn in each sixel placement slot
+	dirty           bool     // force a redraw even when sig is unchanged
+	cleared         bool     // true after immediate KittyClear until syncGraphics finishes
+	sixelNeedsClear bool     // true when ClearScreen was deferred during Sixel scroll
+	seq             int
+	previews        map[string]*mediaEntry // file picker and GIPHY previews
+	viewerKey       string
+	viewerEntry     *mediaEntry
+	touchSeq        uint64
+	videoSession    uint64
+	playID          uint64
+	gifSession      uint64
+	pendingFreeIDs  []uint32
+	scrollUntil     time.Time
+	chatCache       *chatRenderCache
+	renderCalls     uint64
+	spinning        bool
+	animSeq         int              // generation guard so animation ticks never multiply
+	animScheduled   bool             // true while a tick for animSeq is in flight
+	animDue         time.Time        // target fire time of the scheduled animation tick
+	nowFn           func() time.Time // optional clock override for tests
 }
 
 // resetRendered forces pictures to be placed again after a restyle.
@@ -276,6 +288,64 @@ func (g *gfx) nextTouch() uint64 {
 	}
 	g.touchSeq++
 	return g.touchSeq
+}
+
+func (g *gfx) nextVideoSession() uint64 {
+	if g == nil {
+		return 0
+	}
+	g.videoSession++
+	return g.videoSession
+}
+
+func (g *gfx) nextPlayID() uint64 {
+	if g == nil {
+		return 0
+	}
+	g.playID++
+	return g.playID
+}
+
+func (g *gfx) nextGifSession() uint64 {
+	if g == nil {
+		return 0
+	}
+	g.gifSession++
+	return g.gifSession
+}
+
+func clearEntryKittyIDs(e *mediaEntry) {
+	if e == nil {
+		return
+	}
+	e.kitty = 0
+	e.kittyIDs = nil
+}
+
+func (g *gfx) freeAllKittyData() {
+	if g == nil {
+		return
+	}
+	for _, e := range g.entries {
+		clearEntryKittyIDs(e)
+	}
+	for _, e := range g.previews {
+		clearEntryKittyIDs(e)
+	}
+	clearEntryKittyIDs(g.viewerEntry)
+	clear(g.transmitted)
+	g.pendingFreeIDs = nil
+}
+
+func (g *gfx) pruneIdlePreviews() {
+	if g == nil {
+		return
+	}
+	for k, e := range g.previews {
+		if e == nil || (e.state == mediaIdle && e.img == nil && len(e.frames) == 0 && e.videoInfo == nil) {
+			delete(g.previews, k)
+		}
+	}
 }
 
 func (g *gfx) freeEntryKitty(e *mediaEntry) {
@@ -333,8 +403,10 @@ func (g *gfx) evictEntries(pinned map[string]bool) {
 		if e == nil {
 			continue
 		}
-		if e.byteSize == 0 && (e.img != nil || len(e.frames) > 0) {
+		if e.img != nil || len(e.frames) > 0 || len(e.blocks) > 0 || len(e.sixel) > 0 || len(e.kittyPNG) > 0 {
 			e.byteSize = estimateEntryBytes(e)
+		} else {
+			e.byteSize = 0
 		}
 		total += e.byteSize
 		if e.byteSize > 0 && !pinned[k] && e.state == mediaReady {
@@ -353,6 +425,7 @@ func (g *gfx) evictEntries(pinned map[string]bool) {
 		}
 		total -= c.e.byteSize
 		c.e.img = nil
+		c.e.imgGen++
 		c.e.frames = nil
 		c.e.kittyPNG = nil
 		c.e.kittyEncoding = nil
@@ -382,8 +455,10 @@ func (g *gfx) evictPreviews(pinnedKey string) {
 		if e == nil {
 			continue
 		}
-		if e.byteSize == 0 && (e.img != nil || len(e.frames) > 0) {
+		if e.img != nil || len(e.frames) > 0 || len(e.blocks) > 0 || len(e.sixel) > 0 || len(e.kittyPNG) > 0 {
 			e.byteSize = estimateEntryBytes(e)
+		} else {
+			e.byteSize = 0
 		}
 		total += e.byteSize
 		if e.byteSize > 0 && k != pinnedKey {
@@ -465,6 +540,7 @@ func (g *gfx) entry(key string) *mediaEntry {
 }
 
 type playback struct {
+	id      uint64
 	cmd     *exec.Cmd
 	key     string
 	started time.Time
@@ -483,6 +559,7 @@ type placement struct {
 
 type mediaReadyMsg struct {
 	key       string
+	chatID    int64
 	path      string
 	img       image.Image
 	frames    []termimg.Frame
@@ -499,15 +576,17 @@ type viewerReadyMsg struct {
 	e   *mediaEntry
 }
 type kittyReadyMsg struct {
-	key   string
-	frame int
-	png   []byte
+	key    string
+	target *mediaEntry
+	frame  int
+	png    []byte
 }
 type sixelReadyMsg struct {
-	key   string
-	frame int
-	size  [2]int
-	seq   string
+	key    string
+	target *mediaEntry
+	frame  int
+	size   [2]int
+	seq    string
 }
 type gfxSyncMsg struct{ seq int }
 type animTickMsg struct {
@@ -515,10 +594,14 @@ type animTickMsg struct {
 	at  time.Time
 }
 type playStartedMsg struct {
+	id  uint64
 	p   *playback
 	err error
 }
-type playDoneMsg struct{ key string }
+type playDoneMsg struct {
+	id  uint64
+	key string
+}
 type tickMsg struct{}
 
 func mediaKey(md meta.Media) string {
@@ -544,7 +627,7 @@ func isVideo(md meta.Media) bool {
 
 // mediaCmd downloads an attachment and, for images or videos, decodes an image
 // or extracts a poster thumbnail.
-func (m Model) mediaCmd(md meta.Media, then string) tea.Cmd {
+func (m Model) mediaCmd(md meta.Media, then string, chatID int64) tea.Cmd {
 	c, ctx, hooks := m.client, m.ctx, m.getVideoHooks()
 	if ctx == nil {
 		ctx = context.Background()
@@ -552,7 +635,7 @@ func (m Model) mediaCmd(md meta.Media, then string) tea.Cmd {
 	wantKitty := m.gfx != nil && m.gfx.caps.Mode == termimg.ModeKitty
 	return func() tea.Msg {
 		path, err := c.MediaPath(ctx, md)
-		res := mediaReadyMsg{key: mediaKey(md), path: path, err: err, then: then}
+		res := mediaReadyMsg{key: mediaKey(md), chatID: chatID, path: path, err: err, then: then}
 		if err != nil {
 			return res
 		}
@@ -689,6 +772,16 @@ func decodeImageSized(path string, maxPhotoSide, maxGIFSide, maxGIFFrames int) (
 		return nil, nil, 0, 0, err
 	}
 	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, nil, 0, 0, fmt.Errorf("can't decode image: %w", err)
+	}
+	if err := termimg.CheckImageConfig(cfg.Width, cfg.Height); err != nil {
+		return nil, nil, 0, 0, fmt.Errorf("can't decode image: %w", err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, nil, 0, 0, err
+	}
 	img, _, err := image.Decode(f)
 	if err != nil {
 		return nil, nil, 0, 0, fmt.Errorf("can't decode image: %w", err)
@@ -700,21 +793,28 @@ func decodeImageSized(path string, maxPhotoSide, maxGIFSide, maxGIFFrames int) (
 // requestMedia starts a download unless one is running or done.
 func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
 	key := mediaKey(md)
+	chatID := m.openID
 	e := m.gfx.entry(key)
 	switch e.state {
 	case mediaLoading:
 		if then != "" {
 			e.pendingThen = then
-			e.pendingChatID = m.openID
+			e.pendingChatID = chatID
 		}
 		return nil
 	case mediaReady:
 		if then != "" {
+			path := e.path
+			img := e.img
+			frames := e.frames
+			origW, origH := e.origW, e.origH
+			isThumb := e.isThumb
+			videoInfo := e.videoInfo
 			return func() tea.Msg {
 				return mediaReadyMsg{
-					key: key, path: e.path, img: e.img, frames: e.frames,
-					origW: e.origW, origH: e.origH, isThumb: e.isThumb,
-					videoInfo: e.videoInfo, then: then,
+					key: key, chatID: chatID, path: path, img: img, frames: frames,
+					origW: origW, origH: origH, isThumb: isThumb,
+					videoInfo: videoInfo, then: then,
 				}
 			}
 		}
@@ -732,7 +832,20 @@ func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
 	}
 	e.state = mediaLoading
 	m.gfx.loading++
-	return m.mediaCmd(md, then)
+	return m.mediaCmd(md, then, chatID)
+}
+
+func (m Model) blocksMediaAutoAction(then string) bool {
+	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual {
+		return true
+	}
+	if m.video != nil && then != "video" {
+		return true
+	}
+	if m.viewer != "" && then != "view" {
+		return true
+	}
+	return false
 }
 
 func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
@@ -741,13 +854,11 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 		m.gfx.loading--
 	}
 	then := msg.then
-	fromPending := false
-	pendingChatID := int64(0)
+	effChatID := msg.chatID
 	if e.pendingThen != "" {
 		if then == "" {
 			then = e.pendingThen
-			pendingChatID = e.pendingChatID
-			fromPending = true
+			effChatID = e.pendingChatID
 		}
 		e.pendingThen = ""
 		e.pendingChatID = 0
@@ -759,6 +870,7 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	}
 	if msg.err != nil {
 		e.state, e.err = mediaFailed, msg.err
+		e.imgGen++
 		if then != "" {
 			m.errText = msg.err.Error()
 			clearLoadingNotice()
@@ -773,8 +885,12 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	if msg.isThumb {
 		e.isThumb = true
 	}
-	if msg.img != nil {
+	if msg.img != nil && msg.img != e.img {
 		e.img = msg.img
+		e.blocks = nil
+		e.sixel = nil
+		e.kittyPNG = nil
+		e.imgGen++
 	}
 	if msg.videoInfo != nil {
 		e.videoInfo = msg.videoInfo
@@ -784,6 +900,7 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 		e.frameIdx = 0
 		e.nextFrame = time.Time{}
 		e.kittyIDs = make([]uint32, len(msg.frames))
+		e.imgGen++
 		if e.img == nil {
 			e.img = msg.frames[0].Image
 		}
@@ -793,7 +910,7 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 	} else {
 		e.byteSize = estimateEntryBytes(e)
 	}
-	if fromPending && ((pendingChatID != 0 && pendingChatID != m.openID) || m.overlayOpen()) {
+	if then != "" && ((effChatID != 0 && effChatID != m.openID) || m.blocksMediaAutoAction(then)) {
 		clearLoadingNotice()
 		return m, nil
 	}
@@ -899,18 +1016,30 @@ func (m Model) videoLines(md meta.Media, e *mediaEntry, width int, prefix string
 	case e.state == mediaFailed:
 		text := m.st.Err.Render("[video] couldn't load: ") + m.st.Dim.Render(ansi.Truncate(e.err.Error(), max(width-28, 10), "…"))
 		return []string{prefix + ansi.Truncate(text, maxText, "…")}
-	case e.img == nil || m.gfx.caps.Mode == termimg.ModeOff:
+	case m.gfx.caps.Mode == termimg.ModeOff:
+		return fallbackLine()
+	case e.img == nil && (e.origW <= 0 || e.origH <= 0):
 		return fallbackLine()
 	}
 
 	cols, rows := m.imageSize(md, e, width)
 	lines := make([]string, rows+1)
-	if m.gfx.caps.Mode == termimg.ModeBlocks {
+	switch {
+	case e.img == nil:
+		for i := 0; i < rows; i++ {
+			lines[i] = prefix + strings.Repeat(" ", cols)
+		}
+		lines[0] = prefix + m.st.Placeholder.Render(label+" loading…")
+	case m.gfx.caps.Mode == termimg.ModeBlocks:
 		bl := e.halfBlocks(cols, rows)
 		for i := 0; i < rows; i++ {
-			lines[i] = prefix + bl[i]
+			if i < len(bl) {
+				lines[i] = prefix + bl[i]
+			} else {
+				lines[i] = prefix + strings.Repeat(" ", cols)
+			}
 		}
-	} else {
+	default:
 		// kitty/sixel: blank cells over rows lines. syncGraphics draws the poster over them.
 		for i := 0; i < rows; i++ {
 			lines[i] = prefix + strings.Repeat(" ", cols)
@@ -948,18 +1077,22 @@ func (m Model) imageLines(md meta.Media, e *mediaEntry, width int, prefix string
 		lines[i] = prefix + strings.Repeat(" ", cols)
 	}
 	switch {
+	case m.gfx.caps.Mode == termimg.ModeOff:
+		lines[0] = prefix + m.st.Placeholder.Render(label) + m.st.Dim.Render("  (select, Enter views it)")
+		return lines[:1]
 	case e == nil || e.state == mediaIdle || e.state == mediaLoading:
 		lines[0] = prefix + m.st.Placeholder.Render(label+" loading…")
 	case e.state == mediaFailed:
 		lines[0] = prefix + m.st.Err.Render(label+" couldn't load: ") + m.st.Dim.Render(ansi.Truncate(e.err.Error(), max(width-30, 10), "…"))
 		return lines[:1]
-	case m.gfx.caps.Mode == termimg.ModeOff:
-		lines[0] = prefix + m.st.Placeholder.Render(label) + m.st.Dim.Render("  (select, Enter views it)")
-		return lines[:1]
+	case e.img == nil:
+		lines[0] = prefix + m.st.Placeholder.Render(label+" loading…")
 	case m.gfx.caps.Mode == termimg.ModeBlocks:
 		bl := e.halfBlocks(cols, rows)
 		for i := range lines {
-			lines[i] = prefix + bl[i]
+			if i < len(bl) {
+				lines[i] = prefix + bl[i]
+			}
 		}
 	}
 	// kitty/sixel: blank cells; the picture is drawn over them by syncGraphics.
@@ -967,11 +1100,12 @@ func (m Model) imageLines(md meta.Media, e *mediaEntry, width int, prefix string
 }
 
 func (m Model) voiceLine(md meta.Media, width int) string {
+	now := m.gfx.now()
 	dur := md.Duration
 	icon, timeText := Icons.Play, media.FormatDuration(dur)
 	played := 0.0
 	if p := m.player; p != nil && p.key == mediaKey(md) {
-		el := time.Since(p.started)
+		el := max(now.Sub(p.started), 0)
 		icon = Icons.Stop
 		if dur > 0 {
 			el = min(el, dur)
@@ -1052,6 +1186,44 @@ func (m *Model) closeViewer() {
 	}
 }
 
+func (m Model) chatVisualMedia() []meta.Media {
+	var out []meta.Media
+	for _, md := range m.chatMedia() {
+		if isVisual(md) {
+			out = append(out, md)
+		}
+	}
+	return out
+}
+
+func (m Model) viewerIndex() (idx, total int) {
+	if m.viewer == "" {
+		return -1, 0
+	}
+	vis := m.chatVisualMedia()
+	for i, md := range vis {
+		if mediaKey(md) == m.viewer {
+			return i, len(vis)
+		}
+	}
+	return -1, len(vis)
+}
+
+func (m *Model) viewerNav(delta int) tea.Cmd {
+	vis := m.chatVisualMedia()
+	if len(vis) <= 1 {
+		return nil
+	}
+	cur, total := m.viewerIndex()
+	if cur < 0 {
+		return nil
+	}
+	next := (cur + delta%total + total) % total
+	md := vis[next]
+	m.selAtt = mediaKey(md)
+	return m.requestMedia(md, "view")
+}
+
 func (m Model) lookupPlacementEntry(key string) *mediaEntry {
 	if m.gfx == nil || key == "" {
 		return nil
@@ -1089,12 +1261,16 @@ type popupPreview struct {
 }
 
 func (m Model) layoutPopupPreview(key string, e *mediaEntry, paneRow, paneCol, paneW, paneH int, meta []string) popupPreview {
-	b := e.img.Bounds()
+	w, h := e.origW, e.origH
+	if w <= 0 || h <= 0 {
+		b := e.img.Bounds()
+		w, h = b.Dx(), b.Dy()
+	}
 	reserved := 0
 	if len(meta) > 0 {
 		reserved = 1 + len(meta)
 	}
-	cols, rows := termimg.Fit(b.Dx(), b.Dy(), max(paneW-1, 1), max(paneH-reserved, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
+	cols, rows := termimg.Fit(w, h, max(paneW-1, 1), max(paneH-reserved, 1), m.gfx.caps.CellW, m.gfx.caps.CellH)
 	totalH := rows + reserved
 	rowOff := max((paneH-totalH)/2, 0)
 	colOff := max((paneW-cols)/2, 0)
@@ -1291,7 +1467,7 @@ func (m Model) afterUpdate() tea.Cmd {
 		if key != "" {
 			pinned[key] = true
 		}
-		if isVisual(v.md) || isVideo(v.md) {
+		if (isVisual(v.md) || isVideo(v.md)) && m.gfx.caps.Mode != termimg.ModeOff {
 			if e := m.gfx.entries[key]; e != nil && e.state == mediaReady {
 				e.lastUsed = m.gfx.nextTouch()
 				if e.byteSize == 0 && (e.img != nil || len(e.frames) > 0) {
@@ -1313,19 +1489,27 @@ func (m Model) afterUpdate() tea.Cmd {
 		layoutSig := placementLayoutSig(places)
 		switch {
 		case layoutSig != m.gfx.layoutSig || m.gfx.dirty:
+			now := m.gfx.now()
+			scrolling := !m.gfx.scrollUntil.IsZero() && now.Before(m.gfx.scrollUntil)
 			m.gfx.seq++
 			seq := m.gfx.seq
-			if mode == termimg.ModeSixel {
-				// Repaint the text first so old pictures disappear.
-				cmds = append(cmds, tea.ClearScreen)
-			} else if mode == termimg.ModeKitty && m.gfx.layoutSig != "" && !m.gfx.cleared {
-				cmds = append(cmds, tea.Raw(termimg.KittyClear))
-				m.gfx.cleared = true
-				m.gfx.placedIDs = nil
-			}
 			delay := 40 * time.Millisecond
-			if mode == termimg.ModeKitty {
-				delay = 20 * time.Millisecond
+			if mode == termimg.ModeSixel {
+				if !scrolling {
+					m.gfx.sixelNeedsClear = false
+					// Repaint the text first so old pictures disappear.
+					cmds = append(cmds, tea.ClearScreen)
+				} else {
+					m.gfx.sixelNeedsClear = true
+					delay = max(m.gfx.scrollUntil.Sub(now)+5*time.Millisecond, 25*time.Millisecond)
+				}
+			} else if mode == termimg.ModeKitty {
+				if len(places) == 0 && m.gfx.layoutSig != "" && !m.gfx.cleared {
+					cmds = append(cmds, tea.Raw(termimg.KittyClear))
+					m.gfx.cleared = true
+					m.gfx.placedIDs = nil
+				}
+				delay = 16 * time.Millisecond
 			}
 			cmds = append(cmds, tea.Tick(delay, func(time.Time) tea.Msg { return gfxSyncMsg{seq: seq} }))
 		case sig != m.gfx.sig:
@@ -1469,7 +1653,7 @@ func (m Model) sixelCmd(p placement, frame int) tea.Cmd {
 	cw, chh, key, size := m.gfx.caps.CellW, m.gfx.caps.CellH, p.key, [2]int{p.cols, p.rows}
 	return func() tea.Msg {
 		scaled := termimg.Scale(img, size[0]*cw, size[1]*chh)
-		return sixelReadyMsg{key: key, frame: frame, size: size, seq: termimg.Sixel(scaled)}
+		return sixelReadyMsg{key: key, target: e, frame: frame, size: size, seq: termimg.Sixel(scaled)}
 	}
 }
 
@@ -1485,8 +1669,13 @@ func (m Model) kittyPrepCmd(key string, frame int) tea.Cmd {
 	if frame < len(e.kittyPNG) && len(e.kittyPNG[frame]) > 0 {
 		return nil
 	}
-	if frame < len(e.kittyIDs) && e.kittyIDs[frame] != 0 && m.gfx.transmitted[e.kittyIDs[frame]] {
-		return nil
+	if m.gfx != nil {
+		if frame < len(e.kittyIDs) && e.kittyIDs[frame] != 0 && m.gfx.transmitted[e.kittyIDs[frame]] {
+			return nil
+		}
+		if !e.animated() && e.kitty != 0 && m.gfx.transmitted[e.kitty] {
+			return nil
+		}
 	}
 	if e.kittyEncoding == nil {
 		e.kittyEncoding = map[int]bool{}
@@ -1496,7 +1685,7 @@ func (m Model) kittyPrepCmd(key string, frame int) tea.Cmd {
 	}
 	e.kittyEncoding[frame] = true
 	return func() tea.Msg {
-		return kittyReadyMsg{key: key, frame: frame, png: encodePNG(img)}
+		return kittyReadyMsg{key: key, target: e, frame: frame, png: encodePNG(img)}
 	}
 }
 
@@ -1647,8 +1836,12 @@ func (m Model) syncGraphics(seq int) tea.Cmd {
 // --- full-size viewer ---
 
 func (m Model) viewerSize(e *mediaEntry) (cols, rows int) {
-	b := e.img.Bounds()
-	return termimg.Fit(b.Dx(), b.Dy(), max(m.contentWidth(), 4), max(m.bodyHeight()-2, 2), m.gfx.caps.CellW, m.gfx.caps.CellH)
+	w, h := e.origW, e.origH
+	if w <= 0 || h <= 0 {
+		b := e.img.Bounds()
+		w, h = b.Dx(), b.Dy()
+	}
+	return termimg.Fit(w, h, max(m.contentWidth(), 4), max(m.bodyHeight()-2, 2), m.gfx.caps.CellW, m.gfx.caps.CellH)
 }
 
 func (m Model) viewerRect(e *mediaEntry) (rowOff, colOff, cols, rows int) {
@@ -1742,13 +1935,14 @@ func (m *Model) startPlay(key, path string) tea.Cmd {
 			dur = md.Duration
 		}
 	}
+	id := m.gfx.nextPlayID()
 	ctx := m.ctx
 	return func() tea.Msg {
 		cmd, err := media.Play(ctx, path)
 		if err != nil {
-			return playStartedMsg{err: err}
+			return playStartedMsg{id: id, err: err}
 		}
-		return playStartedMsg{p: &playback{cmd: cmd, key: key, started: time.Now(), dur: dur, done: make(chan struct{})}}
+		return playStartedMsg{id: id, p: &playback{id: id, cmd: cmd, key: key, started: time.Now(), dur: dur, done: make(chan struct{})}}
 	}
 }
 
@@ -1756,7 +1950,7 @@ func waitPlay(p *playback) tea.Cmd {
 	return func() tea.Msg {
 		defer close(p.done)
 		_ = p.cmd.Wait()
-		return playDoneMsg{key: p.key}
+		return playDoneMsg{id: p.id, key: p.key}
 	}
 }
 
@@ -1807,12 +2001,17 @@ func CompletePath(input string) (string, []string) {
 		return input, nil
 	}
 	sort.Strings(matches)
-	common := matches[0]
+	commonRunes := []rune(matches[0])
 	for _, mt := range matches[1:] {
-		for !strings.HasPrefix(mt, common) {
-			common = common[:len(common)-1]
+		mr := []rune(mt)
+		lim := min(len(commonRunes), len(mr))
+		n := 0
+		for n < lim && commonRunes[n] == mr[n] {
+			n++
 		}
+		commonRunes = commonRunes[:n]
 	}
+	common := string(commonRunes)
 	if len(matches) == 1 {
 		if st, err := os.Stat(common); err == nil && st.IsDir() {
 			common += "/"
@@ -1868,31 +2067,54 @@ func (m *Model) openSelected(external bool) tea.Cmd {
 	}
 }
 
-func (m *Model) cleanup() {
+func waitProcessDone(done <-chan struct{}, maxWait time.Duration) {
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(maxWait):
+	}
+}
+
+func (m *Model) cleanup(wait bool) {
 	if m.gif != nil {
 		m.gif.cancelAnim()
 	}
-	m.closeVideo()
+	if wait {
+		m.closeVideoSync()
+	} else {
+		m.closeVideo()
+	}
 	m.closeViewer()
 	if m.gfx != nil {
 		m.gfx.purgePreviews()
 	}
 	if m.player != nil {
-		media.SignalStop(m.player.cmd, m.player.done)
+		p := m.player
 		m.player = nil
+		media.SignalStop(p.cmd, p.done)
+		if wait {
+			waitProcessDone(p.done, 2*time.Second)
+		}
 	}
 	if m.vrec != nil {
-		media.Stop(m.vrec.cmd)
-		if m.vrec.player != nil {
-			media.SignalStop(m.vrec.player, m.vrec.playDone)
-		}
-		_ = os.Remove(m.vrec.path)
+		vr := m.vrec
 		m.vrec = nil
+		media.Stop(vr.cmd)
+		vr.cmd = nil
+		if vr.player != nil {
+			media.SignalStop(vr.player, vr.playDone)
+			if wait {
+				waitProcessDone(vr.playDone, 2*time.Second)
+			}
+		}
+		_ = os.Remove(vr.path)
 	}
 }
 
-func (m Model) quit() tea.Cmd {
-	m.cleanup()
+func (m *Model) quit() tea.Cmd {
+	m.cleanup(true)
 	if m.gfx.caps.Mode == termimg.ModeKitty {
 		return tea.Sequence(tea.Raw(termimg.KittyFreeAll), tea.Quit)
 	}
