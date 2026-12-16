@@ -10,15 +10,27 @@ import (
 // fbMessageContent returns display text, the user's own text (no
 // placeholders) and any attachments of a decrypted message.
 func fbMessageContent(msg any) (text, body string, att []Media) {
-	text = fbMessageText(msg)
+	text, body, att, _ = fbMessageContentWithLinks(msg)
+	return
+}
+
+// fbMessageContentWithLinks returns display text, the user's own text (no
+// placeholders), any attachments, and any link/post previews of a decrypted message.
+func fbMessageContentWithLinks(msg any) (text, body string, att []Media, links []LinkPreview) {
 	if ca, ok := msg.(*waConsumerApplication.ConsumerApplication); ok {
-		c := ca.GetPayload().GetContent()
+		p := ca.GetPayload()
+		if p.GetApplicationData().GetRevoke() != nil {
+			return "[message unsent]", "[message unsent]", nil, nil
+		}
+		c := p.GetContent()
+		text = consumerText(c)
 		att = consumerMedia(c)
 		switch v := c.GetContent().(type) {
 		case *waConsumerApplication.ConsumerApplication_Content_MessageText:
 			body = v.MessageText.GetText()
 		case *waConsumerApplication.ConsumerApplication_Content_ExtendedTextMessage:
 			body = v.ExtendedTextMessage.GetText().GetText()
+			links = consumerExtendedTextPreview(v.ExtendedTextMessage, &att)
 		case *waConsumerApplication.ConsumerApplication_Content_ImageMessage:
 			body = v.ImageMessage.GetCaption().GetText()
 		case *waConsumerApplication.ConsumerApplication_Content_VideoMessage:
@@ -30,7 +42,18 @@ func fbMessageContent(msg any) (text, body string, att []Media) {
 		}
 		return
 	}
-	return text, text, nil
+	if arm, ok := msg.(*waArmadilloApplication.Armadillo); ok {
+		c := arm.GetPayload().GetContent()
+		if c == nil {
+			return "", "", nil, nil
+		}
+		if ext, ok := c.GetContent().(*waArmadilloApplication.Armadillo_Content_ExtendedContentMessage); ok {
+			return armadilloExtendedContent(ext.ExtendedContentMessage)
+		}
+		text = armadilloText(c)
+		return text, text, nil, nil
+	}
+	return "", "", nil, nil
 }
 
 // fbMessageText turns a decrypted Messenger message into display text. It
@@ -89,10 +112,7 @@ func consumerText(c *waConsumerApplication.ConsumerApplication_Content) string {
 		*waConsumerApplication.ConsumerApplication_Content_ContactsArrayMessage:
 		return "[contact]"
 	case *waConsumerApplication.ConsumerApplication_Content_ReactionMessage:
-		if v.ReactionMessage.GetText() == "" {
-			return "" // reaction removed
-		}
-		return "[reacted " + v.ReactionMessage.GetText() + "]"
+		return "" // handled as ReactionEvent
 	case *waConsumerApplication.ConsumerApplication_Content_EditMessage:
 		return "[edited] " + v.EditMessage.GetMessage().GetText()
 	case *waConsumerApplication.ConsumerApplication_Content_PollCreationMessage:
@@ -105,6 +125,8 @@ func consumerText(c *waConsumerApplication.ConsumerApplication_Content) string {
 
 func armadilloText(c *waArmadilloApplication.Armadillo_Content) string {
 	switch c.GetContent().(type) {
+	case *waArmadilloApplication.Armadillo_Content_CommonSticker_:
+		return "👍"
 	case *waArmadilloApplication.Armadillo_Content_RavenMessage_, *waArmadilloApplication.Armadillo_Content_RavenMessageMsgr:
 		return "[view-once media]"
 	case *waArmadilloApplication.Armadillo_Content_ImageGalleryMessage_:

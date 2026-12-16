@@ -15,7 +15,7 @@ A fast, full-screen terminal client for personal Facebook Messenger chats, writt
 - **Animated GIFs and live GIPHY search:** Plays multi-frame GIFs inline, in the full-size viewer (`Space` to pause or resume), and inside the live GIPHY search and file picker popups (`Ctrl+G` or `Ctrl+Space g`) with high-resolution Kitty/Sixel previews. Pasting any `giphy.com` or `gph.is` link also works without an API key via oEmbed.
 - **Inline video posters and dual-mode playback:** Renders video poster thumbnails inline, sends video clips (`Ctrl+Space v`), and plays videos either right inside the terminal via streaming RGB24 frames or in an external `ffplay` window (`Ctrl+Space p`).
 - **Voice messages and files:** Listen to voice clips inline or record your own with a live level meter (`Ctrl+R` or `Ctrl+Space r`), encoded as AAC (`audio/mp4`), plus send and open general file attachments.
-- **Keyboard and mouse friendly:** Navigate entirely from the keyboard with a `Ctrl+Space` command palette, or click chats, section headers, attachments, panes, and attach-bar buttons with mouse-wheel scrolling.
+- **Keyboard and mouse friendly:** Navigate entirely from the keyboard with a `Ctrl+Space` command palette, click chats, section headers, attachments, panes, and attach-bar buttons with mouse-wheel scrolling, and use real terminal hardware cursor positioning for OS IMEs plus optional built-in Vietnamese Telex/VNI typing (`Ctrl+\`) with zero hover preedit bubble.
 - **Themes:** Built-in `messenger` (dark), `light`, and `dracula` color schemes (`Ctrl+Space t`), plus `NO_COLOR` support.
 
 ## Quick Install
@@ -123,11 +123,13 @@ Press **Ctrl+Space** anywhere in the app to open the command palette, then press
 | `f` | Send any file |
 | `/` | Search and filter chats by name |
 | `c` | Copy the selected message to the clipboard |
-| `o` | View or play the selected attachment |
+| `o` | View, play, or open the selected attachment or link |
+| `e` | React to the selected message (presets, custom emoji, or remove) |
 | `n` | Load older conversations in the chat list |
 | `t` | Switch theme (`messenger`, `light`, `dracula`) and save to `config.toml` |
 | `i` | Cycle image rendering mode (`kitty`, `sixel`, `blocks`, `off`) |
 | `p` | Switch video player mode (`terminal` or `ffplay` pop-out) and save to `config.toml` |
+| `l` | Cycle built-in Vietnamese input (`off`, `telex`, `vni`) and save to `config.toml` |
 | `?` / `m` | Open the keyboard shortcuts sheet or built-in manual |
 | `R` | Reload `config.toml` |
 | `q` | Quit |
@@ -141,10 +143,12 @@ Direct navigation and media keys:
 | `h` / `l` | Chat list | Collapse or expand a sidebar category |
 | `Enter` / `Space` | Chat list | Open chat and focus compose (`Enter`) or open chat (`Space`) |
 | `Enter` / `Alt+Enter` | Compose | Send message (`Enter`) or insert a new line (`Alt+Enter` / `Shift+Enter`) |
+| `Ctrl+\` | Compose / Search | Toggle built-in Vietnamese typing (`TELEX`/`VNI` vs `EN`) with no hover bubble |
 | `Ctrl+F` / `Ctrl+G` / `Ctrl+R` | Compose | Quick shortcuts for photo picker, GIPHY search, and voice recorder |
 | `[` / `]` | Messages | Select previous or next message |
-| `{` / `}` | Messages | Jump between photo, GIF, video, voice, and file attachments |
-| `Enter` or `o` / `O` | Messages | View or play attachment inline / open externally (`ffplay` or system viewer) |
+| `{` / `}` | Messages | Jump between attachments and shared links |
+| `e` | Messages | Open reaction picker (`1-9` presets, `0` remove, `Tab` custom emoji) |
+| `Enter` or `o` / `O` | Messages | View or play attachment, open shared link in browser, or pop out externally |
 | `p` | Messages | Play or stop the selected voice message |
 | `y` | Messages | Copy the selected message text |
 | `Space` / `m` / `r` / `p` or `O` / `Esc` | Viewer / Video player | Pause or resume, mute or unmute video, restart video, pop out to `ffplay`, close |
@@ -152,6 +156,8 @@ Direct navigation and media keys:
 Mouse support is enabled by default (hold `Shift` while dragging to select raw terminal text):
 - Click chats to open them, or click section headers to collapse and expand categories.
 - Click photos, GIFs, videos, voice notes, and files in a chat to view or play them.
+- Click shared Facebook post cards or links (or use OSC 8 hyperlinks) to open them in your browser.
+- Click reaction pills below a message to toggle your reaction, or right-click a message to open the reaction picker.
 - Click actions on the `+ ^Space` attach bar above the compose box, click panes to focus them, and use the mouse wheel to scroll panes and popups.
 
 ## Configuration and Local Files
@@ -163,6 +169,7 @@ theme = "messenger"          # "messenger", "light", or "dracula"
 recent_count = 10            # chats shown in Recent (0 hides the section)
 giphy_api_key = ""           # optional free key from https://developers.giphy.com
 video_player = "terminal"    # "terminal" (inline RGB24) or "ffplay" (pop-out window)
+vietnamese_input = "off"     # "off", "telex", or "vni"
 
 [[category]]
 name = "Family"

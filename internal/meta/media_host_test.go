@@ -126,3 +126,34 @@ func TestMediaPathLocalCacheMissAndReadFileBounded(t *testing.T) {
 		t.Fatalf("readFileBounded within limit failed: len=%d err=%v", len(data), err)
 	}
 }
+
+func TestMediaPathReceiverFetchAndFallbackRefuseNonMetaHost(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte("PNGDATA"))
+	}))
+	defer srv.Close()
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+
+	c := &Client{
+		receiverFetchHook: func(context.Context, string) (string, string, error) {
+			return srv.URL + "/stk.webp", "image/webp", nil
+		},
+	}
+	if _, err := c.MediaPath(context.Background(), Media{Kind: MediaSticker, key: "rf:evil", receiverFetchID: "evil"}); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("receiverFetch non-Meta URL should be refused, got %v", err)
+	}
+	if _, err := c.MediaPath(context.Background(), Media{
+		Kind:        MediaSticker,
+		MimeType:    "image/png",
+		key:         "fb:evil",
+		url:         srv.URL + "/primary",
+		fallbackURL: srv.URL + "/fallback",
+	}); err == nil || !strings.Contains(err.Error(), "refusing") {
+		t.Fatalf("fallback non-Meta URL should be refused, got %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("local server hit %d times, want 0", n)
+	}
+}

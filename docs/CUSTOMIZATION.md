@@ -1,7 +1,7 @@
 # Local customization: architecture, audit ledger, benchmarks, and debugging handbook
 
-Branch: `feature/ttnguyen-customization` (branched from `main`, which stays untouched for clean upstream pulls).
-Do not push feature branches to `origin`, which tracks upstream. Personal backups go to remote `personal` on `feature/ttnguyen-customization`.
+Branch: `feature/ttnguyen-customization` (merged cleanly with upstream `main` `v0.0.2`, keeping `main` clean for upstream fast-forwards).
+The customization branch tracks both `origin` and `personal` on `feature/ttnguyen-customization`.
 
 ## 1. What the project is
 
@@ -22,11 +22,12 @@ Package architecture:
 |---|---|
 | `cmd/messenger-tui` | CLI flags and subcommands (`setup`, `login`, `whoami`, `chats`, `history`, `watch`, `send`, `restore-history`, `imgtest`, `logout`), `GOGC=50` startup default, interactive onboarding wizard |
 | `internal/session` | Headless Chrome profile sign-in via `chromedp`, cookie capture (`c_user`, `xs`, `datr`), and atomic `session.json` persistence with leftover temp cleanup |
-| `internal/meta` | Single owner of `mautrix-meta`, `whatsmeow`, and `libsignal` calls: plain chat sync, hybrid E2EE thread folding, real-time events, history paging, read receipts, SSRF-guarded plain downloads, bounded E2EE streaming downloads, uploads, and 1:1 E2EE sent-history backup |
+| `internal/meta` | Single owner of `mautrix-meta`, `whatsmeow`, and `libsignal` calls: plain chat sync, hybrid E2EE thread folding, real-time events, history paging, reactions, shared link previews, `receiverFetchID` stickers, read receipts, SSRF-guarded plain downloads, bounded E2EE streaming downloads, uploads, and 1:1 E2EE sent-history backup |
 | `internal/giphy` | Live GIPHY search and trending API client, keyless oEmbed resolution, SSRF-safe preview and GIF downloads, local disk caching, API key redaction in errors |
 | `internal/media` | Media cache directory and size-bounded `PruneCache`, atomic temp file writer (`WriteFileAtomic`), URL/IP SSRF guard (`NewSafeHTTPClient`), process-group audio playback/recording (`SignalStop`, `Stop`), `ffmpeg`/`ffprobe` poster extraction, RGB24 video frame streaming, WAV/waveform helpers |
-| `internal/termimg` | Terminal protocol detection (`kitty`, `sixel`, `blocks`, `off`), Kitty static/PNG/RGB chunked transmit and image deletion (`KittyFreeImage`, `KittyFreeAll`), Sixel encoder, fast byte-buffered HalfBlocks renderer, bounded image/GIF config checks and subframe-disposal GIF decoder |
-| `internal/tui` | Bubble Tea v2 model, zero-alloc FNV-1a chat render cache, LRU image/preview memory manager, Kitty/Sixel placement compositor, split-pane file picker and GIPHY popup, voice recorder overlay, in-terminal video player overlay, TOML config loader/writer, themes, styles, hardware cursor positioning |
+| `internal/termimg` | Terminal protocol detection (`kitty`, `sixel`, `blocks`, `off`), Kitty static/PNG (`BestSpeed`)/RGB chunked transmit, `KittyPlaceCrop`, and image deletion (`KittyFreeImage`, `KittyFreeAll`), Sixel encoder (`ScaleRect`, `CropRect`), fast byte-buffered HalfBlocks renderer, bounded image/GIF/WebP config checks (`CheckImageConfig`), and subframe-disposal GIF and animated WebP decoders |
+| `internal/vnime` | In-process Vietnamese Telex and VNI composition engine with word buffering, Backspace editing, and English auto-restore |
+| `internal/tui` | Bubble Tea v2 model, zero-alloc FNV-1a chat render cache (`RenderLayout`), LRU image/preview memory manager, non-starving Kitty/Sixel placement compositor with cropped inline rendering, emoji reaction picker and clickable link previews, split-pane file picker and GIPHY popup, voice recorder overlay, in-terminal video player overlay, TOML config loader/writer, themes, styles, bar hardware cursor positioning (`activeCursor`), and clickable attach bar VN badge |
 
 Direct Go dependencies:
 
@@ -53,7 +54,7 @@ Disk files and permissions (0700 directories, 0600 sensitive files):
 | `~/.config/messenger-tui/session.json` | Facebook session cookies | Equivalent to live login |
 | `~/.config/messenger-tui/e2ee.db` | E2EE identity and session keys (`_cache_size=-1024`) | High |
 | `~/.config/messenger-tui/state.json` | Device ID and history enrollment state | Medium |
-| `~/.config/messenger-tui/config.toml` | Theme, recent count, optional GIPHY key, video player, categories | Low to medium |
+| `~/.config/messenger-tui/config.toml` | Theme, recent count, optional GIPHY key, video player, `vietnamese_input`, categories | Low to medium |
 | `~/.config/messenger-tui/browser-profile/` | Isolated Chrome sign-in profile | High |
 | `~/.config/messenger-tui/debug.log` | Optional debug output (`MESSENGER_TUI_DEBUG=1`) | May contain metadata |
 | `~/.cache/messenger-tui/media/` | Downloaded attachments and generated posters (pruned above 100 MiB at startup) | Private chat media |
@@ -64,48 +65,48 @@ Keep `~/.config/messenger-tui` out of cloud backups and file sync services. The 
 
 ### Security, backend, and storage hardening
 
-- **Supply chain and CI**: updated `golang.org/x/net`, `golang.org/x/crypto`, `brotli`, and `klauspost/compress` to clear 6 `govulncheck` advisories, added `toolchain go1.27.5`, pinned GitHub Actions to immutable commit SHAs, and untracked `AGENTS.md` without deleting it from disk.
-- **SSRF and transport isolation**: centralized public URL and IP guards inside `internal/media/net.go` (`CheckPublicHTTPURL`, `IsBlockedIP` via `netip.Addr.Unmap`, `NewSafeHTTPClient` disabling env proxies, capping redirects at 5, and dialing resolved public IPs directly to prevent DNS rebinding). Blocked loopback, private, link-local, multicast, CGNAT (`100.64.0.0/10`), `0.0.0.0/8`, TEST-NETs, Benchmarking, Reserved Class E, Teredo, 6to4, and NAT64 prefixes. Used consistently in `meta.FetchURL` and `giphy.Client` downloads, alongside HTTPS Meta host suffix allowlisting on plain CDN attachments (`attachmentHostSuffixes` + redirect validation).
-- **Pre-decode bomb protection and streaming writes**: added `MaxDecodeDimension = 16384` and `MaxDecodePixels = 32_000_000` checks (`termimg.CheckImageConfig`) before decoding GIF canvases (`DecodeGIFReaderWithLimit`) or static images (`decodeImageSized`), plus `Seek(0, io.SeekStart)` resets so malformed or oversized images never allocate multi-GB pixel buffers.
+- **Supply chain and CI**: updated `golang.org/x/net`, `golang.org/x/crypto`, `brotli`, and `klauspost/compress` to clear `govulncheck` advisories, added `toolchain go1.27.5`, pinned GitHub Actions to immutable commit SHAs, and kept `AGENTS.md` tracked cleanly in sync with upstream `main`.
+- **SSRF and transport isolation**: centralized public URL and IP guards inside `internal/media/net.go` (`CheckPublicHTTPURL`, `IsBlockedIP` via `netip.Addr.Unmap`, `NewSafeHTTPClient` disabling env proxies, capping redirects at 5, and dialing resolved public IPs directly to prevent DNS rebinding). Blocked loopback, private, link-local, multicast, CGNAT (`100.64.0.0/10`), `0.0.0.0/8`, TEST-NETs, Benchmarking, Reserved Class E, Teredo, 6to4, and NAT64 prefixes. Used consistently in `meta.FetchURL` and `giphy.Client` downloads, alongside HTTPS Meta host suffix allowlisting on all plain CDN attachments (`attachmentHostSuffixes` + redirect validation) across both direct media URLs (`url`/`fallbackURL`) and `receiverFetchID` sticker/media resolutions.
+- **Pre-decode bomb protection and streaming writes**: added `MaxDecodeDimension = 16384` and `MaxDecodePixels = 32_000_000` checks (`termimg.CheckImageConfig`) before decoding GIF canvases (`DecodeGIFReaderWithLimit`), static/animated WebP canvases (`DecodeWebPWithLimit`, guarding `VP8X`, `ANMF`, and `webp.DecodeConfig`), or static images (`decodeImageSized`), plus `Seek(0, io.SeekStart)` resets so malformed or oversized images never allocate multi-GB pixel buffers.
 - **Media downloads and local file bounds**: switched E2EE media downloads to streaming `whatsmeow.Client.DownloadFBToFile` using a byte-capped `limitedFile` wrapper (`MaxMediaSize`) with non-empty verification and `Sync()`. Hardened plain URL downloads with chunk-level cap enforcement, unexpected-EOF error returns, empty-body rejection, and cache hit `Chtimes` refreshes. Added `os.Stat` pre-checks to `readFileBounded` to reject directories/FIFOs and oversized files before opening. Added `maxVoiceWAVBytes = 100 MiB` cap on voice preparation and session temp-file sweeps during `session.Remove`.
 - **Subprocess and cache safety**: enforced `-protocol_whitelist file,pipe` on all `ffmpeg`/`ffprobe`/`ffplay` invocations, restricted `mpv` with `--ytdl=no`, `--load-unsafe-playlists=no`, `--demuxer-lavf-o=protocol_whitelist=file,pipe`, and `--`, extended `safeLocalPath` to prefix leading `-` and colon-containing filenames (`12:30.mp4`, `pipe:0`) with `./`, and taught `media.PruneCache` to spare active `.tmp-`/`.dl-`/`.e2ee-`/`recording-` files within 1 hour and recent files within 5 minutes for caches >= 1 MiB.
 - **E2EE concurrency and teardown**: released `e2eeMu` before blocking on `WaitTimeoutCtx` and disconnected stale E2EE clients on timeout, guarded `forgetDevice`, `Close`, `Send`, `HasEncryptedHistory`, and `encryptedHistory` cleanly under `e2eeMu`, cancelled `Run()` context before closing clients, and made `Model.quit()` pointer-receiver with synchronous cleanup waiting up to 2 seconds for active audio/video/recorder exit.
 
 ### Scroll latency, memory budget, and terminal graphics
 
-- **Zero-allocation scroll cache and exact expiration**: replaced per-scroll `RenderMessagesEx` recomputation with `chatRenderCache`, rewrote `hashChatMessages` to pure arithmetic FNV-1a over string and waveform bytes (`0 allocs/op`, covering `msg.Body`, `Waveform`, and `e.imgGen`), replaced coarse 60-second minute buckets with exact `validUntil` calculation against the next relative-time or midnight transition, unified `voiceLine` clock reads onto `m.gfx.now()` at 100 ms quantization, and eliminated allocations in `HalfBlocks` and bubble width calculations.
-- **Memory caps and accurate LRU accounting**: lowered decoded inline budgets to `200 px` / `40 frames` (`360 px` / `60 frames` in viewer), enforcing `16 MiB` (`entries`) and `8 MiB` (`previews`) LRU caps with real byte recalculation on every frame size change, keeping only the latest `(cols, rows)` entry per frame in `e.blocks` and `e.sixel`, preserving evicted video row heights (`origW x origH`) while evicted, displaying original dimensions in viewer and popup metadata, and freeing Kitty GPU IDs immediately via `KittyFreeImage` and `KittyFreeAll` when leaving `ModeKitty`.
-- **Flicker-free Kitty and Sixel scrolling plus true `ModeOff`**: switched `afterUpdate()` Kitty layout redraws to a `16 ms` atomic `KittyClear + KittyPlace` transition when placements remain visible (no blank frame mid-scroll), deferred Sixel `ClearScreen` sweeps during active `scrollUntil` windows with one final screen clear on settle, overlaid HalfBlocks rows onto clipped (`!v.complete`) or scrolling Sixel media frames in `renderRight()` without mutating cache lines, and turned `ModeOff` into a strict text-only mode that skips automatic background image/video downloads and renders compact single-row placeholders.
+- **Zero-allocation scroll cache and exact expiration**: replaced per-scroll `RenderMessagesLayout` recomputation with `chatRenderCache`, rewrote `hashChatMessages` to pure arithmetic FNV-1a over string and waveform bytes (`0 allocs/op`, covering `msg.Body`, `Waveform`, `e.imgGen`, `msg.Reactions`, and `msg.Links`), replaced coarse 60-second minute buckets with exact `validUntil` calculation against the next relative-time or midnight transition, unified `voiceLine` clock reads onto `m.gfx.now()` at 100 ms quantization, and eliminated allocations in `HalfBlocks` and bubble width calculations. Kept `O(n+m)` `mergeMessages` deduplication while backfilling `Reactions` and `Links` onto matching entries.
+- **Memory caps and accurate LRU accounting**: lowered decoded inline budgets to `320 px` photos and `200 px` / `40 frames` GIFs and animated WebPs (`1280 px` / `360 px` / `60 frames` in the viewer via `viewerDecodeCmd`), enforcing `16 MiB` (`entries`) and `8 MiB` (`previews`) LRU caps with real byte recalculation (`estimateEntryBytes` including `sixelCrop` and `kittyPNG`) on every frame size change, keeping only the latest `(cols, rows)` entry per uncropped frame in `e.sixel` and bounded `maxSixelCropCache = 16` crops, preserving evicted video row heights (`origW x origH`), displaying original dimensions in viewer and popup metadata, and freeing Kitty GPU IDs immediately via `KittyFreeImage`, `KittyFreeAll`, and `kittyPayloads` cleanup when evicting or leaving `ModeKitty`.
+- **Flicker-free Kitty and Sixel scrolling plus true `ModeOff`**: integrated upstream `v0.0.2`'s non-starving `30 ms` `gfxSyncInterval` throttle and `25 ms` `gfxSettleDelay` trailing settle tick with background `kittyEncodeCmd` PNG (`png.BestSpeed`) encoding (`maxKittyPayloadCache = 24`), native `KittyPlaceCrop` and `sixelCrop` edge-clipped image placement across photos, animated GIF/WebP frames, video posters, and link card thumbnails, deferred GIF animation tick rescheduling during active `scrollUntil` windows, and strict `ModeOff` behavior that skips automatic background image/video downloads and renders compact single-row placeholders.
 - **Race-free async media and video sessions**: added monotonic `videoSession`, `playID`, `recPlayID`, and `gifSession` tokens plus target-pointer validation on `kittyReadyMsg` / `sixelReadyMsg`, `mediaReadyMsg` cross-chat/overlay suppression, active preview pinning across async `previewMsg`/`gifPreviewMsg` arrivals, and non-blocking `SignalStop` (`audioDone`) on video pause/mute/restart/resize/EOF.
 
 ### IME cursor handling, config preservation, and UI/UX ergonomics
 
-- **Unikey / CJK IME input priority**: bound hardware cursor position (`View().Cursor`) across compose, sidebar filter, palette search, picker filter/typing, and GIPHY search with terminal scroll-aware `renderScrolledInput`, prioritized `isCommittedTextKey` ahead of shortcut dispatch so multi-rune or accented commits never trigger hotkeys, supported `shift+backspace` and `ctrl+h`, kept palette search active until Backspace clears an already empty query, made `CompletePath` rune-safe for UTF-8 names, cleared completion hints on edits, fixed sibling `HOME` prefix matching in `displayDir`, and added `F2` as a reliable backup palette key where terminals intercept `Ctrl+Space`.
-- **Config integrity**: updated `internal/tui/config.go` to preserve UTF-8 BOM headers, keep inline `#` comments on active settings, follow `config.toml` symlinks on atomic write, redact `giphy_api_key` values in validation/parse errors, update `m.cfg.Theme` immediately on theme toggle, and skip disk writes when `m.cfgPath` is empty.
+- **Vietnamese Telex/VNI, Unikey / CJK IME input, and hardware cursor**: integrated `internal/vnime` (`Ctrl+\` toggle, `Ctrl+Space l` mode cycle, clickable `EN`/`TELEX`/`VNI` attach bar badge) cleanly alongside external multi-rune IME input, passing single-rune keystrokes through `routeVNKey` (`compose`, `filter`, `gif`), resetting `vn` word state cleanly on `openGifSearch()` (`closeGifSearch()`) and `activate()`, keeping a bar hardware cursor (`tea.CursorBar`, `Color = nil`, `Blink = true`) in `activeCursor()` (`nil` on unfiltered browse picker and overlays, aligned at row `y+1` in path-typing picker and row `y+2` in filter-browsing picker with horizontal `renderScrolledInput`), supporting `shift+backspace` and `ctrl+h`, keeping fixed-height palette search active until Backspace clears an already empty query, making `CompletePath` rune-safe for UTF-8 names, clearing completion hints on edits, fixing sibling `HOME` prefix matching in `displayDir`, and keeping `F2` as a backup palette trigger where terminals intercept `Ctrl+Space`.
+- **Config integrity**: unified `WriteVietnameseInput` with `WriteGiphyAPIKey`, `saveThemeSetting`, and `WriteVideoPlayer` inside `internal/tui/config.go` (`writeConfigStringSetting`) to insert before `[category]` tables, preserve UTF-8 BOM headers and inline `#` comments, follow `config.toml` symlinks on atomic write, redact `giphy_api_key` values in validation/parse errors, update `m.cfg.Theme` immediately on theme toggle, and skip disk writes when `m.cfgPath` is empty.
 - **Interaction and responsive layout fixes**:
   - Locked live voice recording (`recRecording` / `recSending`) against accidental overlay hotkeys or clicks while rendering a `● REC MM:SS` status badge.
-  - Added per-chat message drafts stored in `chatState.draft`, previewed as `Draft · ...` in sidebar rows, with failed text sends restored onto the originating chat's draft safely.
-  - Added `<60x16` input gate permitting only quit (`q`, `Ctrl+C`), mouse click support in palette and picker popups, non-clickable GIPHY loading spinner row (`gifVisibleSlots`), click-to-select behavior in GIPHY popup (`Enter` sends), destination chat names in picker/GIF headers, and clean overlay dismissal on `search`.
-  - Implemented message-anchored scrolling when older history or live messages arrive while scrolled up (`↓ N new messages below`), moved typing status to the chat header with reserved E2EE badge budget before truncating long names, compact `<96`-column sidebar width (`22-26` cells) and `<64`-column wider message bubbles (`84%`), persistent clickable attach bar during uploads, auto-growing compose height (`2..5` rows with line count hint), and `←`/`→` (`h`/`l`) attachment navigation with `i/N` indicator in the photo/GIF viewer.
+  - Added per-chat message drafts stored in `chatState.draft`, previewed as `Draft · ...` in sidebar rows, with failed text sends restored onto the originating chat's draft safely and chat switches restoring each conversation's draft with a fresh `vn` buffer.
+  - Added `<60x16` input gate permitting only quit (`q`, `Ctrl+C`), mouse left-click support in palette and picker popups (gating right-clicks safely to message reaction menus), non-clickable GIPHY loading spinner row (`gifVisibleSlots`), click-to-select behavior in GIPHY popup (`Enter` sends), destination chat names in picker/GIF headers, and clean overlay dismissal on `search`.
+  - Implemented message-anchored scrolling when older history or live messages arrive while scrolled up (`↓ N new messages below`), moved typing status to the chat header with reserved E2EE badge budget before truncating long names, compact `<96`-column sidebar width (`22-26` cells) and `<64`-column wider message bubbles (`84%`), persistent clickable attach bar during uploads (including `vn_toggle` across `60x16`, `80x24`, and `100x30`), auto-growing compose height (`2..5` rows with line count hint), and `←`/`→` (`h`/`l`) attachment navigation with `i/N` indicator in the photo/GIF viewer.
 
-## 4. Verified metrics (baseline `main` vs current branch)
+## 4. Verified metrics (baseline `main` vs merged branch)
 
 All checks ran on the same workstation after the final code edit.
 
-| Check / Benchmark | Baseline (`main`) | Current branch | Comparison |
+| Check / Benchmark | Baseline (`main` `v0.0.2`) | Merged branch | Comparison |
 |---|---|---|---|
 | `gofmt -l .` | Clean | Clean (empty output) | Clean |
-| `go mod verify` | Verified | All modules verified | Verified |
+| `go mod verify` | Verified | `all modules verified` | Verified |
 | `go vet ./...` | Clean | Clean | Clean |
-| `go test -race -count=1 ./...` | 7 packages, 167 cases | 7 packages, 163 top-level + 32 subtests = 195 cases, 0 skips, 0 failures | +28 new test cases, 0 races |
-| `BenchmarkScroll60Messages-64` (3 runs) | 1,477,451-1,532,694 ns/op, 364 KB/op, 9,120 allocs/op | 401,339-410,094 ns/op, 81,459-81,702 B/op, 1,581 allocs/op | ~3.7x faster, 77.6 percent fewer bytes, 82.7 percent fewer allocs |
-| `BenchmarkScroll1000Messages-64` (3 runs) | Not present | 657,128-689,193 ns/op, 80,366-80,615 B/op, 1,580 allocs/op | Constant allocations across 1,000 messages |
-| `BenchmarkRenderMessages60-64` (3 runs) | 522,816-529,602 ns/op, 126.4 KB/op, 3,431 allocs/op | 706,715-864,268 ns/op, 126,339-126,344 B/op, 3,422 allocs/op | Same per-render allocations (cached out on scroll) |
-| `BenchmarkHalfBlocks-64` (3 runs) | 48,177-49,616 ns/op, 31.9 KB/op, 57 allocs/op | 32,238-33,407 ns/op, 13,376 B/op, 12 allocs/op | ~1.5x faster, 58 percent fewer bytes, 79 percent fewer allocs |
-| Real cached media probe (38 files in `~/.cache/messenger-tui/media`) | 101.90 MB `HeapAlloc`, 103.45 MB `HeapInuse`, 196.7 MB RSS (683 ms) | 20.63 MB `HeapAlloc`, 22.31 MB `HeapInuse`, 96.0 MB RSS, 15.56 MB retained cache (730 ms) | -79.8 percent `HeapAlloc`, -78.4 percent `HeapInuse`, -51.2 percent RSS |
-| Stripped binary size (`~/.local/bin/messenger-tui`) | 43,923,976 B (unstripped) | 32,047,600 B (`-ldflags="-s -w"`) | -11.9 MB (-27.0 percent) |
-| Read-only `--help` max RSS | 26,464 KB | 28,256 KB | Comparable cold CLI start |
-| Read-only 12 s `watch` max RSS | 46,252 KB (5 s sample) | 48,016 KB (12.39 s sample) | Idle watch footprint (`GOGC=50`, SQLite cache capped) |
+| `go test -race -count=1 ./...` | Passing baseline without our new safety/perf/IME tests | 8 packages, 192 tests, 0 skips, 0 failures (`cmd/messenger-tui` 6, `giphy` 13, `media` 28, `meta` 33, `session` 1, `termimg` 21, `tui` 85, `vnime` 5) | 0 races across all 192 tests |
+| `BenchmarkScroll60Messages-64` (3 runs) | Not present in `main` | `414,211–444,389 ns/op`, `82,134–82,430 B/op`, `1,598 allocs/op` | Cached steady-state scroll |
+| `BenchmarkScroll1000Messages-64` (3 runs) | Not present in `main` | `711,640–727,271 ns/op`, `80,708–80,966 B/op`, `1,597 allocs/op` | Constant scroll allocs across 1,000 messages |
+| `BenchmarkRenderMessages60-64` (3 runs) | Not present in `main` | `799,126–847,872 ns/op`, `137,666–137,824 B/op`, `3,587 allocs/op` | Baseline full render cost (bypassed on cache hit) |
+| `BenchmarkHalfBlocks-64` (3 runs) | Not present in `main` | `33,731–34,863 ns/op`, `13,376 B/op`, `12 allocs/op` | Byte-buffered half-blocks |
+| Real cached media probe (48 files in `~/.cache/messenger-tui/media`) | 48 retained, `339.21 MiB` pixels, `344.63 MiB HeapAlloc`, `346.23 MiB HeapInuse`, `551,068 KB` RSS (`2.019 s`) | 32 retained (`14.99 MiB` from `50.42 MiB` pre-evict), `3.34 MiB HeapAlloc`, `5.04 MiB HeapInuse`, `177,740 KB` peak RSS (`1.897 s`) | `-99.0% HeapAlloc`, `-98.5% HeapInuse`, `-67.7%` peak RSS |
+| Stripped binary size (`~/.local/bin/messenger-tui`) | `32,226,960 B` (`-ldflags="-s -w"`) | `32,888,272 B` (`-ldflags="-s -w"`) | `+661,312 B` (`+2.05%`) |
+| Read-only `--help` max RSS | `25,588 KB` | `26,728 KB` | Comparable cold CLI start |
+| Read-only 12 s `watch` max RSS | `47,792 KB` (`12.39 s` sample) | `46,032 KB` (`12.38 s` sample) | `-1,760 KB` idle watch footprint (`GOGC=50`) |
 
 Honest scope limits:
 
@@ -176,9 +177,9 @@ Honest scope limits:
 
 ### 5.4 Vietnamese Unikey (`fcitx5`) IME and input boxes
 
-1. Verify hardware cursor positioning and committed multi-rune IME routing:
+1. Verify hardware cursor positioning, Vietnamese Telex/VNI input, and committed multi-rune IME routing:
    ```sh
-   go test -v -run 'TestHardwareCursorPlacement|TestIMEMultiRune|TestIMEUX' ./internal/tui
+   go test -v -run 'TestHardwareCursorPlacement|TestIMEMultiRune|TestIMEUX|TestBuiltInVietnameseInput|TestVietnameseConfig' ./internal/tui ./internal/vnime
    ```
 2. Confirm Konsole key forwarding when `Ctrl+Space` is intercepted by an input method: use `F2` to toggle the command palette, or configure `fcitx5` global trigger keys so `Ctrl+Space` reaches the terminal if desired.
 3. Capture TUI debug logs during input testing (remove the log after inspection):
@@ -243,13 +244,14 @@ Upstream sync and rollback:
 git fetch origin
 git log --oneline main..origin/main
 
-# Fast-forward clean upstream base and rebase customization
+# Fast-forward clean upstream base and merge onto customization
 git switch main
 git merge --ff-only origin/main
 git switch feature/ttnguyen-customization
-git rebase main
+git merge main
 
-# Push updated feature branch to personal remote
+# Push updated feature branch to upstream and personal remotes
+git push -u origin feature/ttnguyen-customization
 git push personal feature/ttnguyen-customization
 
 # Roll back installed binary to clean upstream main

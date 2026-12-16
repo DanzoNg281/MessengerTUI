@@ -185,16 +185,22 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 			arm.GetPayload().GetApplicationData().GetMetadataSync() != nil {
 			return true // internal sync between our own devices
 		}
-		text, body, att := fbMessageContent(evt.Message)
+		if ca, ok := evt.Message.(*waConsumerApplication.ConsumerApplication); ok {
+			if rm := ca.GetPayload().GetContent().GetReactionMessage(); rm != nil {
+				c.handleWAReaction(evt.Info, rm)
+				return true
+			}
+		}
+		text, body, att, links := fbMessageContentWithLinks(evt.Message)
 		if text == "" {
 			return true // receipts, typing and other non-content payloads
 		}
-		c.emitEncrypted(evt.Info, text, body, att)
+		c.emitEncryptedWithLinks(evt.Info, text, body, att, links)
 	case *events.UndecryptableMessage:
 		if evt.DecryptFailMode == events.DecryptFailHide {
 			return true
 		}
-		c.emitEncrypted(evt.Info, "[couldn't decrypt this message]", "[couldn't decrypt this message]", nil)
+		c.emitEncryptedWithLinks(evt.Info, "[couldn't decrypt this message]", "[couldn't decrypt this message]", nil, nil)
 	case *events.ChatPresence:
 		chatID, _ := strconv.ParseInt(evt.Chat.User, 10, 64)
 		senderID, _ := strconv.ParseInt(evt.Sender.User, 10, 64)
@@ -227,7 +233,50 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 	return true
 }
 
+func (c *Client) handleWAReaction(info waTypes.MessageInfo, rm *waConsumerApplication.ConsumerApplication_ReactionMessage) {
+	if rm == nil {
+		return
+	}
+	targetID := rm.GetKey().GetID()
+	if targetID == "" {
+		return
+	}
+	chatID, _ := strconv.ParseInt(info.Chat.User, 10, 64)
+	if chatID == 0 && rm.GetKey().GetRemoteJID() != "" {
+		if jid, err := waTypes.ParseJID(rm.GetKey().GetRemoteJID()); err == nil {
+			chatID, _ = strconv.ParseInt(jid.User, 10, 64)
+		}
+	}
+	senderID, _ := strconv.ParseInt(info.Sender.User, 10, 64)
+	if info.IsFromMe && c.me.FBID > 0 {
+		senderID = c.me.FBID
+	}
+	ts := info.Timestamp
+	if ts.IsZero() && rm.GetSenderTimestampMS() > 0 {
+		ts = time.UnixMilli(rm.GetSenderTimestampMS())
+	}
+	if ts.IsZero() {
+		ts = time.Now()
+	}
+	c.mu.Lock()
+	senderName := c.nameLocked(senderID)
+	c.mu.Unlock()
+	c.emit(ReactionEvent{
+		ChatID:     chatID,
+		MessageID:  targetID,
+		SenderID:   senderID,
+		SenderName: senderName,
+		FromMe:     info.IsFromMe || (c.me.FBID > 0 && senderID == c.me.FBID),
+		Emoji:      displayReaction(rm.GetText()),
+		Time:       ts,
+	})
+}
+
 func (c *Client) emitEncrypted(info waTypes.MessageInfo, text, body string, att []Media) {
+	c.emitEncryptedWithLinks(info, text, body, att, nil)
+}
+
+func (c *Client) emitEncryptedWithLinks(info waTypes.MessageInfo, text, body string, att []Media, links []LinkPreview) {
 	chatID, _ := strconv.ParseInt(info.Chat.User, 10, 64)
 	senderID, _ := strconv.ParseInt(info.Sender.User, 10, 64)
 	m := Message{
@@ -238,6 +287,7 @@ func (c *Client) emitEncrypted(info waTypes.MessageInfo, text, body string, att 
 		Text:      text,
 		Body:      body,
 		Media:     att,
+		Links:     links,
 		Time:      info.Timestamp,
 		Encrypted: true,
 	}

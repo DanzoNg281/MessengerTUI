@@ -340,6 +340,9 @@ func (m *Model) closeVideoWithWait(wait bool) tea.Cmd {
 	m.video = nil
 	if m.gfx != nil {
 		m.gfx.dirty = true
+		m.gfx.syncPending = false
+		m.gfx.cleared = true
+		m.gfx.placedRects = nil
 		switch m.gfx.caps.Mode {
 		case termimg.ModeKitty:
 			if kittyID != 0 {
@@ -410,10 +413,7 @@ func (m Model) openVideoPlayer(key, path string) (Model, tea.Cmd) {
 	// syncGraphics cannot wipe the first streamed video frame.
 	var clearCmd tea.Cmd
 	m.gfx.seq++
-	m.gfx.sig = ""
-	m.gfx.layoutSig = ""
-	m.gfx.placedIDs = nil
-	m.gfx.placedFrames = nil
+	m.gfx.clearSyncState(true)
 	m.gfx.dirty = false
 	switch m.gfx.caps.Mode {
 	case termimg.ModeKitty:

@@ -94,7 +94,7 @@ func TestHardwareCursorPlacement(t *testing.T) {
 	pkvTypingShort := m.View()
 	m.picker.input = "~/ảnh/hình.png"
 	pkv2 := m.View()
-	if pkv2.Cursor == nil || pkv2.Cursor.Y != pky+2 || pkv2.Cursor.X <= pkvTypingShort.Cursor.X || pkv2.Cursor.X > pkx+pkListW {
+	if pkv2.Cursor == nil || pkv2.Cursor.Y != pky+1 || pkv2.Cursor.X <= pkvTypingShort.Cursor.X || pkv2.Cursor.X > pkx+pkListW {
 		t.Fatalf("picker typing cursor didn't advance cleanly: %+v vs %+v (listW=%d)", pkv2.Cursor, pkvTypingShort.Cursor, pkListW)
 	}
 	m.picker = nil

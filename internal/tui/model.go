@@ -25,6 +25,7 @@ import (
 	"github.com/truong/messenger-tui/internal/meta"
 	"github.com/truong/messenger-tui/internal/session"
 	"github.com/truong/messenger-tui/internal/termimg"
+	"github.com/truong/messenger-tui/internal/vnime"
 )
 
 type focusArea int
@@ -96,8 +97,11 @@ type Model struct {
 	markingRead map[int64]bool                         // per-chat in-flight MarkRead dedup
 	markReadFn  func(context.Context, meta.Chat) error // optional override for tests
 
-	compose textarea.Model
-	sending int
+	compose  textarea.Model
+	sending  int
+	vn       *vnime.Engine
+	vnMethod vnime.Method
+	vnActive bool
 
 	plain, enc  connState
 	phase       string
@@ -118,6 +122,9 @@ type Model struct {
 	gif          *gifSearch
 	giphy        *giphy.Client
 	vrec         *voiceRec
+	react        *reactionPicker
+	reactFn      func(context.Context, meta.Chat, meta.Message, string) error
+	openURLFn    func(string) error
 	showManual   bool
 	docTop       int
 	selMsg       string // key of the selected message
@@ -157,6 +164,18 @@ type markedReadMsg struct {
 	chatID int64
 	err    error
 }
+type reactedMsg struct {
+	chatID    int64
+	msgID     string
+	emoji     string
+	prevEmoji string
+	hadPrev   bool
+	err       error
+}
+type urlOpenedMsg struct {
+	url string
+	err error
+}
 
 // New builds the initial model. cfgNote is shown once in the status bar.
 func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, opts meta.Options, caps termimg.Caps) Model {
@@ -175,6 +194,17 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 	ta.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("shift+enter", "alt+enter", "ctrl+j"))
 	ta.Blur()
 
+	vnMethod := vnime.Telex
+	vnActive := false
+	if parsed, ok := vnime.ParseMethod(cfg.EffectiveVietnameseInput()); ok && parsed != vnime.Off {
+		vnMethod = parsed
+		vnActive = true
+	}
+	engineMethod := vnime.Off
+	if vnActive {
+		engineMethod = vnMethod
+	}
+
 	st := stylesFor(ThemeByName(cfg.Theme))
 	m := Model{
 		ctx:         ctx,
@@ -189,6 +219,9 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 		markingRead: map[int64]bool{},
 		filter:      ti,
 		compose:     ta,
+		vn:          vnime.New(engineMethod),
+		vnMethod:    vnMethod,
+		vnActive:    vnActive,
 		phase:       "Loading your inbox…",
 		notice:      cfgNote,
 		gfx:         newGfx(caps),
@@ -210,7 +243,16 @@ func (m *Model) applyComposeStyles() {
 	styles.Blurred.Text = m.st.Dim
 	styles.Focused.Placeholder = m.st.Dim
 	styles.Blurred.Placeholder = m.st.Dim
+	styles.Cursor.Color = nil
+	styles.Cursor.Shape = tea.CursorBar
+	styles.Cursor.Blink = true
 	m.compose.SetStyles(styles)
+
+	fStyles := m.filter.Styles()
+	fStyles.Cursor.Color = nil
+	fStyles.Cursor.Shape = tea.CursorBar
+	fStyles.Cursor.Blink = true
+	m.filter.SetStyles(fStyles)
 }
 
 // Run starts the TUI and blocks until the user quits.
@@ -445,26 +487,36 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			e = m.lookupPlacementEntry(msg.key)
 		}
 		if e != nil && e.state == mediaReady && e.img != nil {
-			if e.sixel == nil {
-				e.sixel = map[[3]int]string{}
-			}
-			for sk := range e.sixel {
-				if sk[0] == msg.frame && (sk[1] != msg.size[0] || sk[2] != msg.size[1]) {
-					delete(e.sixel, sk)
+			if msg.fullRows > 0 && (msg.cropTop > 0 || msg.size[1] < msg.fullRows) {
+				if e.sixelCrop == nil {
+					e.sixelCrop = map[[5]int]string{}
 				}
+				ck := [5]int{msg.frame, msg.size[0], msg.size[1], msg.cropTop, msg.fullRows}
+				if len(e.sixelCrop) >= maxSixelCropCache {
+					clear(e.sixelCrop)
+				}
+				e.sixelCrop[ck] = msg.seq
+				delete(e.sixingCrop, ck)
+			} else {
+				if e.sixel == nil {
+					e.sixel = map[[3]int]string{}
+				}
+				for sk := range e.sixel {
+					if sk[0] == msg.frame && (sk[1] != msg.size[0] || sk[2] != msg.size[1]) {
+						delete(e.sixel, sk)
+					}
+				}
+				k := [3]int{msg.frame, msg.size[0], msg.size[1]}
+				e.sixel[k] = msg.seq
+				delete(e.sixing, k)
 			}
-			k := [3]int{msg.frame, msg.size[0], msg.size[1]}
-			e.sixel[k] = msg.seq
-			delete(e.sixing, k)
 			e.byteSize = estimateEntryBytes(e)
 		}
 		return m, nil
+	case kittyEncodedMsg:
+		return m.handleKittyEncoded(msg)
 	case gfxSyncMsg:
-		if m.gfx != nil && m.gfx.sixelNeedsClear && msg.seq == m.gfx.seq && m.video == nil {
-			m.gfx.sixelNeedsClear = false
-			return m, tea.Sequence(tea.ClearScreen, m.syncGraphics(msg.seq))
-		}
-		return m, m.syncGraphics(msg.seq)
+		return m, m.handleGfxSync(msg.seq)
 	case animTickMsg:
 		return m.handleAnimTick(msg)
 	case videoProbedMsg:
@@ -633,6 +685,40 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case reactedMsg:
+		if msg.err != nil {
+			if st := m.states[msg.chatID]; st != nil {
+				for i := range st.msgs {
+					if st.msgs[i].ID == msg.msgID {
+						prev := ""
+						if msg.hadPrev {
+							prev = msg.prevEmoji
+						}
+						applyReaction(&st.msgs[i], m.me.FBID, m.me.Name, true, prev, time.Now())
+						break
+					}
+				}
+			}
+			m.errText = "Couldn't react: " + msg.err.Error()
+			return m, nil
+		}
+		m.errText = ""
+		if msg.emoji == "" {
+			m.notice = "Removed reaction"
+		} else {
+			m.notice = "Reacted " + msg.emoji
+		}
+		return m, nil
+
+	case urlOpenedMsg:
+		if msg.err != nil {
+			m.errText = "Couldn't open link: " + msg.err.Error()
+		} else {
+			m.errText = ""
+			m.notice = "Opened link in browser"
+		}
+		return m, nil
+
 	case historyMsg:
 		return m.handleHistory(msg)
 
@@ -649,6 +735,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.errText = "Not sent: " + msg.err.Error()
 			if !msg.voice && msg.text != "" {
 				if msg.chat.ID == m.openID && strings.TrimSpace(m.compose.Value()) == "" {
+					m.resetVN()
 					m.compose.SetValue(msg.text)
 				} else if msg.chat.ID != 0 {
 					st := m.state(msg.chat.ID)
@@ -726,16 +813,27 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.gif != nil {
 			return m.handleGifPaste(msg)
 		}
+		if m.react != nil {
+			text := strings.TrimSpace(sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")))
+			if text != "" {
+				m.react.custom = true
+				m.react.customInput += text
+				m.react.err = ""
+			}
+			return m, nil
+		}
 		if m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
 			return m, nil
 		}
 		if m.focus == focusCompose {
+			m.resetVN()
 			var cmd tea.Cmd
 			m.compose, cmd = m.compose.Update(msg)
 			m.syncComposeHeight()
 			return m, cmd
 		}
 		if m.filtering {
+			m.resetVN()
 			var cmd tea.Cmd
 			m.filter, cmd = m.filter.Update(msg)
 			m.rebuildRows()
@@ -787,6 +885,18 @@ func (m *Model) handleEvent(evt meta.Event) tea.Cmd {
 			m.refreshChats()
 		} else {
 			m.rebuildRows()
+		}
+	case meta.ReactionEvent:
+		if st := m.states[e.ChatID]; st != nil {
+			for i := range st.msgs {
+				if st.msgs[i].ID == e.MessageID {
+					applyReaction(&st.msgs[i], e.SenderID, e.SenderName, e.FromMe, e.Emoji, e.Time)
+					break
+				}
+			}
+		}
+		if m.react != nil && m.react.chat.ID == e.ChatID && m.react.msg.ID == e.MessageID {
+			applyReaction(&m.react.msg, e.SenderID, e.SenderName, e.FromMe, e.Emoji, e.Time)
 		}
 	case meta.MessageEvent:
 		msg := e.Message
@@ -900,18 +1010,27 @@ func (m Model) handleHistory(msg historyMsg) (tea.Model, tea.Cmd) {
 // sender+text within a minute for messages without an ID) and sorts by time.
 func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 	out := slices.Clone(existing)
-	idSet := make(map[string]struct{}, len(out)+len(msgs))
+	idIdx := make(map[string]int, len(out)+len(msgs))
 	var noIDIdx []int
 	for i := range out {
 		if out[i].ID != "" {
-			idSet[out[i].ID] = struct{}{}
+			idIdx[out[i].ID] = i
 		} else {
 			noIDIdx = append(noIDIdx, i)
 		}
 	}
+	backfillMeta := func(dst *meta.Message, src meta.Message) {
+		if len(dst.Reactions) == 0 && len(src.Reactions) > 0 {
+			dst.Reactions = slices.Clone(src.Reactions)
+		}
+		if len(dst.Links) == 0 && len(src.Links) > 0 {
+			dst.Links = slices.Clone(src.Links)
+		}
+	}
 	for _, n := range msgs {
 		if n.ID != "" {
-			if _, ok := idSet[n.ID]; ok {
+			if idx, ok := idIdx[n.ID]; ok {
+				backfillMeta(&out[idx], n)
 				continue
 			}
 			matched := false
@@ -919,7 +1038,8 @@ func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 				o := &out[idx]
 				if o.FromMe == n.FromMe && o.Text == n.Text && absDur(o.Time.Sub(n.Time)) < time.Minute {
 					o.ID = n.ID
-					idSet[n.ID] = struct{}{}
+					backfillMeta(o, n)
+					idIdx[n.ID] = idx
 					noIDIdx[pos] = noIDIdx[len(noIDIdx)-1]
 					noIDIdx = noIDIdx[:len(noIDIdx)-1]
 					matched = true
@@ -927,8 +1047,8 @@ func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 				}
 			}
 			if !matched {
+				idIdx[n.ID] = len(out)
 				out = append(out, n)
-				idSet[n.ID] = struct{}{}
 			}
 			continue
 		}
@@ -936,6 +1056,7 @@ func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 		for i := range out {
 			o := &out[i]
 			if o.FromMe == n.FromMe && o.Text == n.Text && absDur(o.Time.Sub(n.Time)) < time.Minute {
+				backfillMeta(o, n)
 				dup = true
 				break
 			}
@@ -1008,6 +1129,7 @@ func (m *Model) loadOlder() tea.Cmd {
 }
 
 func (m *Model) activate(ch meta.Chat) tea.Cmd {
+	m.resetVN()
 	var cmds []tea.Cmd
 	if cleanup := m.closeVideo(); cleanup != nil {
 		cmds = append(cmds, cleanup)
@@ -1126,12 +1248,185 @@ func (m *Model) clampSidebar() {
 }
 
 func (m *Model) setFocus(f focusArea) tea.Cmd {
+	m.resetVN()
 	m.focus = f
 	if f == focusCompose {
 		return m.compose.Focus()
 	}
 	m.compose.Blur()
 	return nil
+}
+
+func (m *Model) vnEngine() *vnime.Engine {
+	if m.vn == nil {
+		m.vn = vnime.New(m.activeVNMethod())
+	}
+	return m.vn
+}
+
+func (m Model) activeVNMethod() vnime.Method {
+	if !m.vnActive {
+		return vnime.Off
+	}
+	if m.vnMethod == vnime.Off {
+		return vnime.Telex
+	}
+	return m.vnMethod
+}
+
+func (m *Model) resetVN() {
+	if m.vn != nil {
+		m.vn.Reset()
+	}
+}
+
+func (m *Model) applyVietnameseConfig(mode string) {
+	parsed, ok := vnime.ParseMethod(mode)
+	if ok && parsed != vnime.Off {
+		m.vnMethod = parsed
+		m.vnActive = true
+	} else {
+		if m.vnMethod == vnime.Off {
+			m.vnMethod = vnime.Telex
+		}
+		m.vnActive = false
+	}
+	m.vnEngine().SetMethod(m.activeVNMethod())
+}
+
+func (m *Model) toggleVietnamese() {
+	if m.vnActive {
+		m.vnActive = false
+		m.vnEngine().SetMethod(vnime.Off)
+		m.notice = "Vietnamese input: Off (EN)"
+		return
+	}
+	if m.vnMethod == vnime.Off {
+		m.vnMethod = vnime.Telex
+	}
+	m.vnActive = true
+	m.vnEngine().SetMethod(m.vnMethod)
+	m.notice = "Vietnamese input: " + m.vnMethod.Label()
+}
+
+func (m *Model) cycleVietnamese() {
+	next := m.activeVNMethod().Next()
+	if next == vnime.Off {
+		m.vnActive = false
+		m.cfg.VietnameseInput = VietnameseInputOff
+	} else {
+		m.vnActive = true
+		m.vnMethod = next
+		m.cfg.VietnameseInput = next.String()
+	}
+	m.vnEngine().SetMethod(m.activeVNMethod())
+	label := m.activeVNMethod().Label()
+	if m.cfgPath != "" {
+		if err := WriteVietnameseInput(m.cfgPath, m.cfg.VietnameseInput); err != nil {
+			m.notice = "Vietnamese input: " + label + " (couldn't save: " + err.Error() + ")"
+		} else {
+			m.notice = "Vietnamese input: " + label + " (saved to config.toml)"
+		}
+	} else {
+		m.notice = "Vietnamese input: " + label
+	}
+}
+
+func vnKeyRune(msg tea.KeyPressMsg) (rune, bool) {
+	if msg.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta|tea.ModHyper|tea.ModSuper) != 0 {
+		return 0, false
+	}
+	if len(msg.Text) != 1 {
+		return 0, false
+	}
+	b := msg.Text[0]
+	if b < 0x20 || b > 0x7e {
+		return 0, false
+	}
+	return rune(b), true
+}
+
+func isBareBackspace(msg tea.KeyPressMsg) bool {
+	return msg.Code == tea.KeyBackspace &&
+		msg.Mod&(tea.ModCtrl|tea.ModAlt|tea.ModMeta|tea.ModHyper|tea.ModSuper) == 0
+}
+
+func (m *Model) routeVNKey(
+	msg tea.KeyPressMsg,
+	hasSelection bool,
+	cursorCol int,
+	apply func(tea.Msg) tea.Cmd,
+) tea.Cmd {
+	if !m.vnActive {
+		m.resetVN()
+		return apply(msg)
+	}
+	vn := m.vnEngine()
+	if isBareBackspace(msg) {
+		if hasSelection {
+			vn.Reset()
+		} else {
+			vn.Backspace()
+		}
+		return apply(msg)
+	}
+	r, ok := vnKeyRune(msg)
+	if !ok {
+		vn.Reset()
+		return apply(msg)
+	}
+	if hasSelection {
+		vn.Reset()
+	}
+	act, handled := vn.Feed(r)
+	if !handled {
+		return apply(msg)
+	}
+	var cmds []tea.Cmd
+	del := min(act.Delete, max(cursorCol, 0))
+	for i := 0; i < del; i++ {
+		if cmd := apply(tea.KeyPressMsg{Code: tea.KeyBackspace}); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	if act.Insert != "" {
+		insRunes := []rune(act.Insert)
+		code := tea.KeyExtended
+		if len(insRunes) == 1 {
+			code = insRunes[0]
+		}
+		if cmd := apply(tea.KeyPressMsg{Code: code, Text: act.Insert}); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+func (m *Model) updateComposeKey(ta textarea.Model, msg tea.KeyPressMsg) (textarea.Model, tea.Cmd) {
+	cmd := m.routeVNKey(msg, ta.HasSelection(), ta.Column(), func(in tea.Msg) tea.Cmd {
+		var c tea.Cmd
+		ta, c = ta.Update(in)
+		return c
+	})
+	return ta, cmd
+}
+
+func (m *Model) updateFilterKey(ti textinput.Model, msg tea.KeyPressMsg) (textinput.Model, tea.Cmd) {
+	cmd := m.routeVNKey(msg, false, ti.Position(), func(in tea.Msg) tea.Cmd {
+		var c tea.Cmd
+		ti, c = ti.Update(in)
+		return c
+	})
+	return ti, cmd
+}
+
+func (m *Model) updateGifInputKey(ti textinput.Model, msg tea.KeyPressMsg) (textinput.Model, tea.Cmd) {
+	cmd := m.routeVNKey(msg, false, ti.Position(), func(in tea.Msg) tea.Cmd {
+		var c tea.Cmd
+		ti, c = ti.Update(in)
+		return c
+	})
+	return ti, cmd
 }
 
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -1181,6 +1476,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.vrec != nil {
 		return m.handleRecorderKey(k)
+	}
+	if m.react != nil {
+		return m.handleReactionPickerKey(msg)
 	}
 	if m.showHelp || m.showManual {
 		page := max(m.bodyHeight()-4, 1)
@@ -1251,17 +1549,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openPicker(pickPhoto)
 	case "ctrl+g":
 		return m.openGifSearch()
+	case "ctrl+\\":
+		m.toggleVietnamese()
+		return m, nil
 	}
 
 	if m.filtering {
-		if isCommittedTextKey(msg) {
-			var cmd tea.Cmd
-			m.filter, cmd = m.filter.Update(msg)
-			m.rebuildRows()
-			return m, cmd
-		}
 		switch k {
 		case "esc":
+			m.resetVN()
 			m.filtering = false
 			m.filter.SetValue("")
 			m.filter.Blur()
@@ -1270,6 +1566,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		case "enter":
 			if m.sel < len(m.rows) && !m.rows[m.sel].header {
 				ch := m.rows[m.sel].chat
+				m.resetVN()
 				m.filtering = false
 				m.filter.SetValue("")
 				m.filter.Blur()
@@ -1286,7 +1583,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		var cmd tea.Cmd
-		m.filter, cmd = m.filter.Update(msg)
+		m.filter, cmd = m.updateFilterKey(m.filter, msg)
 		m.rebuildRows()
 		return m, cmd
 	}
@@ -1299,12 +1596,6 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.focus == focusCompose {
-		if isCommittedTextKey(msg) {
-			var cmd tea.Cmd
-			m.compose, cmd = m.compose.Update(msg)
-			m.syncComposeHeight()
-			return m, cmd
-		}
 		switch k {
 		case "esc":
 			return m, m.setFocus(focusSidebar)
@@ -1322,6 +1613,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.compose.Reset()
 				m.state(ch.ID).draft = ""
 				m.syncComposeHeight()
+				m.resetVN()
 				return m, m.sendImageCmd(path)
 			}
 			if ch.Encrypted && m.enc != connUp {
@@ -1331,15 +1623,18 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.compose.Reset()
 			m.state(ch.ID).draft = ""
 			m.syncComposeHeight()
+			m.resetVN()
 			m.sending++
 			return m, m.sendCmd(ch, text)
 		case "pgup":
+			m.resetVN()
 			return m, m.scroll(m.msgAreaHeight() - 1)
 		case "pgdown":
+			m.resetVN()
 			return m, m.scroll(-(m.msgAreaHeight() - 1))
 		}
 		var cmd tea.Cmd
-		m.compose, cmd = m.compose.Update(msg)
+		m.compose, cmd = m.updateComposeKey(m.compose, msg)
 		m.syncComposeHeight()
 		return m, cmd
 	}
@@ -1351,6 +1646,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.showHelp, m.docTop = true, 0
 		return m, nil
 	case "/":
+		m.resetVN()
 		m.filtering = true
 		m.focus = focusSidebar
 		m.compose.Blur()
@@ -1449,10 +1745,22 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.moveMessageSelection(1, true)
 	case "y", "c":
 		return m, m.copySelected()
+	case "e":
+		return m.openReactionPicker(nil)
 	case "enter", "o":
-		if msg, ok := m.selectedMessage(); ok && len(msg.Media) > 0 {
-			m.selAtt = mediaKey(msg.Media[0])
-			return m, m.openSelected(false)
+		if msg, ok := m.selectedMessage(); ok {
+			standalone := standaloneMediaOf(msg)
+			if len(standalone) > 0 {
+				m.selAtt = mediaKey(standalone[0])
+				return m, m.openSelected(false)
+			}
+			if u := linkURLOf(msg); u != "" && (k == "o" || len(msg.Links) > 0) {
+				return m, m.openURL(u)
+			}
+			if len(msg.Media) > 0 {
+				m.selAtt = mediaKey(msg.Media[0])
+				return m, m.openSelected(false)
+			}
 		}
 		if k == "o" && len(m.chatMedia()) > 0 {
 			return m, m.openSelected(false)
@@ -1463,7 +1771,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "O":
-		return m, m.openSelected(true)
+		return m, m.openSelectedAction(true)
 	case "p", "space", " ":
 		if md, ok := m.selectedMedia(); ok && md.Kind == meta.MediaVoice {
 			m.selAtt = mediaKey(md)
@@ -1549,7 +1857,7 @@ func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.gifMove(step)
 	}
-	if m.vrec != nil || m.viewer != "" || m.video != nil {
+	if m.vrec != nil || m.react != nil || m.viewer != "" || m.video != nil {
 		return m, nil
 	}
 	if m.showHelp || m.showManual {
@@ -1575,21 +1883,35 @@ func (m *Model) exitFilter() {
 	if !m.filtering {
 		return
 	}
+	m.resetVN()
 	m.filtering = false
 	m.filter.SetValue("")
 	m.filter.Blur()
 	m.rebuildRows()
 }
 
-// handleClick handles left mouse clicks on sidebar items, attachments, attach bar actions, and panes.
+// handleClick handles left and right mouse clicks on sidebar items, attachments,
+// links, reaction pills, attach bar actions, and panes.
 func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
-	if msg.Button != tea.MouseLeft || m.fatal != "" || m.tooSmall() || m.liveRecordingActive() {
+	if m.fatal != "" || m.tooSmall() || m.liveRecordingActive() {
+		return m, nil
+	}
+	if m.react != nil {
+		return m.handleReactionPickerClick(msg)
+	}
+	if msg.Button != tea.MouseLeft && msg.Button != tea.MouseRight {
 		return m, nil
 	}
 	if m.pal != nil {
+		if msg.Button != tea.MouseLeft {
+			return m, nil
+		}
 		return m.handlePaletteClick(msg)
 	}
 	if m.picker != nil {
+		if msg.Button != tea.MouseLeft {
+			return m, nil
+		}
 		return m.handlePickerClick(msg)
 	}
 	if m.gif != nil {
@@ -1601,9 +1923,34 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if msg.Y < 1 || msg.Y > m.bodyHeight() {
 		return m, nil
 	}
+	if msg.Button == tea.MouseRight {
+		msgTopY := m.msgOriginRow() - 1
+		msgBotY := msgTopY + m.msgAreaHeight() - 1
+		if msg.X >= m.sidebarWidth() && msg.Y >= msgTopY && msg.Y <= msgBotY {
+			m.exitFilter()
+			if ch, ok := m.openChat(); ok {
+				if st := m.states[ch.ID]; st != nil {
+					_, _, _, visMsgs := m.visibleLayout()
+					row := msg.Y + 1
+					for _, vm := range visMsgs {
+						if row >= vm.firstRow && row <= vm.lastRow && vm.msgIdx < len(st.msgs) {
+							target := st.msgs[vm.msgIdx]
+							m.selMsg = messageKey(target)
+							m.selAtt = ""
+							focusCmd := m.setFocus(focusMessages)
+							nm, pCmd := m.openReactionPicker(&target)
+							return nm, tea.Batch(focusCmd, pCmd)
+						}
+					}
+				}
+			}
+		}
+		return m, nil
+	}
 	// Sidebar click.
 	if msg.X < m.sidebarWidth() {
 		if msg.Y == 2 {
+			m.resetVN()
 			m.filtering = true
 			m.focus = focusSidebar
 			m.compose.Blur()
@@ -1646,18 +1993,59 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			col := msg.X + 1
 			minRow := m.msgOriginRow()
 			maxRow := m.msgOriginRow() + m.msgAreaHeight() - 1
-			for _, v := range m.visibleMedia() {
+			visMedia, visLinks, visReacts, visMsgs := m.visibleLayout()
+			st := m.states[ch.ID]
+
+			for _, vr := range visReacts {
+				c0 := m.msgOriginCol() + vr.span.Col
+				c1 := c0 + max(vr.span.Width, 1) - 1
+				if row == vr.row && col >= c0 && col <= c1 && st != nil && vr.span.Msg < len(st.msgs) {
+					focusCmd := m.setFocus(focusMessages)
+					target := st.msgs[vr.span.Msg]
+					m.selMsg = messageKey(target)
+					m.selAtt = ""
+					return m, tea.Batch(focusCmd, m.triggerReaction(ch, target, vr.span.Emoji))
+				}
+			}
+			for _, vl := range visLinks {
+				r0 := max(vl.firstRow, minRow)
+				r1 := min(vl.lastRow, maxRow)
+				c0 := m.msgOriginCol() + vl.span.Col
+				c1 := c0 + max(vl.span.Width, 1) - 1
+				if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
+					focusCmd := m.setFocus(focusMessages)
+					if st != nil && vl.span.Msg < len(st.msgs) {
+						m.selMsg = messageKey(st.msgs[vl.span.Msg])
+						m.selAtt = ""
+					}
+					return m, tea.Batch(focusCmd, m.openURL(vl.span.URL))
+				}
+			}
+			for _, v := range visMedia {
 				r0 := max(v.firstRow, minRow)
 				r1 := min(v.firstRow+v.span.Lines-1, maxRow)
 				c0 := m.msgOriginCol() + v.span.Col
 				c1 := c0 + max(v.span.Width, 1) - 1
 				if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
 					focusCmd := m.setFocus(focusMessages)
-					if st := m.states[ch.ID]; st != nil && v.span.Msg < len(st.msgs) {
+					if st != nil && v.span.Msg < len(st.msgs) {
 						m.selMsg = messageKey(st.msgs[v.span.Msg])
 					}
 					m.selAtt = mediaKey(v.md)
 					return m, tea.Batch(focusCmd, m.openSelected(false))
+				}
+			}
+			for _, vm := range visMsgs {
+				if row >= vm.firstRow && row <= vm.lastRow && st != nil && vm.msgIdx < len(st.msgs) {
+					target := st.msgs[vm.msgIdx]
+					m.selMsg = messageKey(target)
+					m.selAtt = ""
+					if standalone := standaloneMediaOf(target); len(standalone) > 0 {
+						m.selAtt = mediaKey(standalone[0])
+					} else if len(target.Media) > 0 {
+						m.selAtt = mediaKey(target.Media[0])
+					}
+					return m, m.setFocus(focusMessages)
 				}
 			}
 		}
@@ -1681,6 +2069,9 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 						return m.openPicker(pickVideo)
 					case "file":
 						return m.openPicker(pickFile)
+					case "vn_toggle":
+						m.toggleVietnamese()
+						return m, m.setFocus(focusCompose)
 					}
 				}
 			}
@@ -1783,6 +2174,11 @@ func (m Model) messageLinesEx(ch meta.Chat, st *chatState) ([]string, []MediaSpa
 
 // messageLinesFull also returns the first line of each message.
 func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaSpan, []int, int) {
+	lines, layout, prefix := m.messageLinesLayout(ch, st)
+	return lines, layout.Media, layout.Starts, prefix
+}
+
+func (m Model) messageLinesLayout(ch meta.Chat, st *chatState) ([]string, RenderLayout, int) {
 	w := m.contentWidth()
 	now := time.Now()
 	if m.gfx != nil {
@@ -1822,7 +2218,7 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 			msgHash:     m.hashChatMessages(st.msgs),
 		}
 		if c := m.gfx.chatCache; c != nil && c.key == cacheKey && now.Before(c.validUntil) {
-			return c.lines, c.spans, c.starts, c.prefix
+			return c.lines, c.layout, c.prefix
 		}
 	}
 
@@ -1847,13 +2243,16 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 			sel = i
 		}
 	}
-	body, spans, starts := RenderMessagesEx(st.msgs, w, now, m.st, RenderOpts{
+	layout := RenderMessagesLayout(st.msgs, w, now, m.st, RenderOpts{
 		Selected: sel,
 		Media: func(_, _ int, md meta.Media, width int) []string {
 			return m.mediaLines(md, width)
 		},
+		LinkMedia: func(_, _ int, md meta.Media, width int) ([]string, int, int) {
+			return m.linkPreviewMediaLines(md, width)
+		},
 	})
-	lines = append(lines, body...)
+	lines = append(lines, layout.Lines...)
 	if st.err != nil {
 		lines = append(lines, m.st.Err.Render("  Couldn't load messages: "+errStr))
 	}
@@ -1863,12 +2262,11 @@ func (m Model) messageLinesFull(ch meta.Chat, st *chatState) ([]string, []MediaS
 			key:        cacheKey,
 			validUntil: nextRenderExpiry(st.msgs, now),
 			lines:      lines,
-			spans:      spans,
-			starts:     starts,
+			layout:     layout,
 			prefix:     prefix,
 		}
 	}
-	return lines, spans, starts, prefix
+	return lines, layout, prefix
 }
 
 func nextRenderExpiry(msgs []meta.Message, now time.Time) time.Time {
@@ -1986,6 +2384,26 @@ func (m Model) hashChatMessages(msgs []meta.Message) uint64 {
 					}
 				}
 			}
+		}
+		h = fnvMixUint64(h, uint64(len(msg.Reactions)))
+		for j := range msg.Reactions {
+			r := &msg.Reactions[j]
+			h = fnvMixString(h, r.Emoji)
+			h = fnvMixUint64(h, uint64(r.SenderID))
+			h = fnvMixString(h, r.SenderName)
+			h = fnvMixBool(h, r.FromMe)
+			h = fnvMixUint64(h, uint64(r.Time.UnixNano()))
+		}
+		h = fnvMixUint64(h, uint64(len(msg.Links)))
+		for j := range msg.Links {
+			lk := &msg.Links[j]
+			h = fnvMixString(h, lk.URL)
+			h = fnvMixString(h, lk.Title)
+			h = fnvMixString(h, lk.Subtitle)
+			h = fnvMixString(h, lk.Author)
+			h = fnvMixString(h, lk.Source)
+			h = fnvMixString(h, lk.Kind)
+			h = fnvMixUint64(h, uint64(lk.MediaIndex))
 		}
 	}
 	return h

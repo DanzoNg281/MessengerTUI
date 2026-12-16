@@ -37,16 +37,26 @@ func (c *Client) plainMessageLocked(wm *table.WrappedMessage) Message {
 	for _, a := range wm.Attachments {
 		extra = append(extra, attachmentLabel(a.AttachmentType))
 	}
-	if len(wm.XMAAttachments) > 0 {
-		extra = append(extra, "[shared link or post]")
-	}
 	m.Body = wm.Text
 	if !wm.IsUnsent {
 		m.Media = plainMediaOf(wm)
+		m.Reactions = c.plainReactionsLocked(wm.Reactions)
+		links, xmaExtra := plainXMAsOf(wm, &m.Media)
+		m.Links = links
+		extra = append(extra, xmaExtra...)
 	}
-	if wm.IsUnsent {
+	if !wm.IsUnsent && wm.Text == "" && len(m.Media) == 0 && isThumbsUpStickerID(wm.StickerId) {
+		m.Text = "👍"
+		m.Body = "👍"
+	} else if wm.IsUnsent {
 		m.Text = "[message unsent]"
 		m.Body = m.Text
+	} else if len(m.Links) > 0 {
+		text := formatLinksSummary(m.Body, m.Links)
+		if len(extra) > 0 {
+			text = strings.TrimSpace(text + " " + strings.Join(extra, " "))
+		}
+		m.Text = text
 	} else if len(extra) > 0 {
 		m.Text = strings.TrimSpace(m.Text + " " + strings.Join(extra, " "))
 	}
@@ -54,6 +64,49 @@ func (c *Client) plainMessageLocked(wm *table.WrappedMessage) Message {
 		m.Text = "[unsupported message]"
 	}
 	return m
+}
+
+func isThumbsUpStickerID(id int64) bool {
+	switch id {
+	case 369239263222822, 369239343222814, 369239383222810:
+		return true
+	}
+	return false
+}
+
+func (c *Client) plainReactionsLocked(raw []*table.LSUpsertReaction) []Reaction {
+	if len(raw) == 0 {
+		return nil
+	}
+	latest := make(map[int64]*table.LSUpsertReaction, len(raw))
+	for _, r := range raw {
+		if r == nil {
+			continue
+		}
+		prev, ok := latest[r.ActorId]
+		if !ok || r.TimestampMs > prev.TimestampMs || (r.TimestampMs == prev.TimestampMs && r.Reaction == "") {
+			latest[r.ActorId] = r
+		}
+	}
+	out := make([]Reaction, 0, len(latest))
+	for actorID, r := range latest {
+		emoji := displayReaction(r.Reaction)
+		if emoji == "" {
+			continue
+		}
+		out = append(out, Reaction{
+			Emoji:      emoji,
+			SenderID:   actorID,
+			SenderName: c.nameLocked(actorID),
+			FromMe:     actorID == c.me.FBID,
+			Time:       time.UnixMilli(r.TimestampMs),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sortReactions(out)
+	return out
 }
 
 func attachmentLabel(t table.AttachmentType) string {

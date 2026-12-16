@@ -33,6 +33,7 @@ type IconSet struct {
 	Expanded  string
 	Collapsed string
 	Close     string
+	Link      string
 }
 
 // Icons is the cohesive 1-cell monochrome glyph set used throughout the TUI.
@@ -57,6 +58,7 @@ var Icons = IconSet{
 	Expanded:  "▾",
 	Collapsed: "▸",
 	Close:     "✕",
+	Link:      "↗",
 }
 
 // All returns every named icon in the set (used by width tests).
@@ -82,6 +84,7 @@ func (i IconSet) All() map[string]string {
 		"Expanded":  i.Expanded,
 		"Collapsed": i.Collapsed,
 		"Close":     i.Close,
+		"Link":      i.Link,
 	}
 }
 
@@ -230,6 +233,9 @@ func stylesFor(t Theme) Styles {
 			TheirBubble:   plain,
 			Accent:        plain.Bold(true),
 			Key:           plain.Reverse(true),
+			Link:          plain.Underline(true),
+			ReactPill:     plain,
+			ReactPillMine: plain.Reverse(true).Bold(true),
 		}
 	}
 	c := lipgloss.Color
@@ -258,6 +264,9 @@ func stylesFor(t Theme) Styles {
 		TheirBubble:   lipgloss.NewStyle().Background(c(t.TheirBubble)).Foreground(c(t.OnTheirBubble)),
 		Accent:        lipgloss.NewStyle().Bold(true).Foreground(c(t.Accent2)),
 		Key:           lipgloss.NewStyle().Bold(true).Background(c(t.Border)).Foreground(c(t.Text)),
+		Link:          lipgloss.NewStyle().Foreground(c(t.Accent)).Underline(true),
+		ReactPill:     lipgloss.NewStyle().Background(c(t.TheirBubble)).Foreground(c(t.OnTheirBubble)),
+		ReactPillMine: lipgloss.NewStyle().Bold(true).Background(c(t.Selection)).Foreground(c(t.OnSelection)),
 	}
 }
 

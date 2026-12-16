@@ -25,15 +25,20 @@ type Category struct {
 const (
 	VideoPlayerTerminal = "terminal"
 	VideoPlayerFFplay   = "ffplay"
+
+	VietnameseInputOff   = "off"
+	VietnameseInputTelex = "telex"
+	VietnameseInputVNI   = "vni"
 )
 
 // Config is ~/.config/messenger-tui/config.toml.
 type Config struct {
-	Theme       string     `toml:"theme"`
-	RecentCount int        `toml:"recent_count"`
-	GiphyAPIKey string     `toml:"giphy_api_key"`
-	VideoPlayer string     `toml:"video_player"`
-	Categories  []Category `toml:"category"`
+	Theme           string     `toml:"theme"`
+	RecentCount     int        `toml:"recent_count"`
+	GiphyAPIKey     string     `toml:"giphy_api_key"`
+	VideoPlayer     string     `toml:"video_player"`
+	VietnameseInput string     `toml:"vietnamese_input"`
+	Categories      []Category `toml:"category"`
 }
 
 // EffectiveVideoPlayer returns the active video playback mode ("terminal" or "ffplay").
@@ -42,6 +47,18 @@ func (c Config) EffectiveVideoPlayer() string {
 		return VideoPlayerFFplay
 	}
 	return VideoPlayerTerminal
+}
+
+// EffectiveVietnameseInput returns the active built-in Vietnamese input mode ("off", "telex", or "vni").
+func (c Config) EffectiveVietnameseInput() string {
+	switch strings.ToLower(strings.TrimSpace(c.VietnameseInput)) {
+	case VietnameseInputTelex:
+		return VietnameseInputTelex
+	case VietnameseInputVNI:
+		return VietnameseInputVNI
+	default:
+		return VietnameseInputOff
+	}
 }
 
 // DefaultConfig is used when the file is missing or a key is left out.
@@ -65,6 +82,10 @@ const exampleConfig = `# messenger-tui configuration
 # Video playback mode: "terminal" (in-terminal player, default) or "ffplay" (pop-out window).
 # Ctrl+Space then p switches modes and saves the choice here.
 # video_player = "terminal"
+
+# Built-in Vietnamese input method: "off" (default), "telex", or "vni".
+# Ctrl+\ toggles Vietnamese/English typing, and Ctrl+Space then l cycles modes and saves here.
+# vietnamese_input = "off"
 
 # Custom sidebar categories. Match chats by their numeric ID (see
 # "messenger-tui chats") or by their exact name (not case-sensitive).
@@ -105,6 +126,13 @@ func ParseConfig(data []byte) (Config, error) {
 		cfg.VideoPlayer = vp
 	default:
 		return DefaultConfig(), fmt.Errorf("invalid video_player %q (want %q or %q)", cfg.VideoPlayer, VideoPlayerTerminal, VideoPlayerFFplay)
+	}
+	vn := strings.ToLower(strings.TrimSpace(cfg.VietnameseInput))
+	switch vn {
+	case "", VietnameseInputOff, VietnameseInputTelex, VietnameseInputVNI:
+		cfg.VietnameseInput = vn
+	default:
+		return DefaultConfig(), fmt.Errorf("invalid vietnamese_input %q (want %q, %q, or %q)", cfg.VietnameseInput, VietnameseInputOff, VietnameseInputTelex, VietnameseInputVNI)
 	}
 	for i := range cfg.Categories {
 		cat := &cfg.Categories[i]
@@ -235,6 +263,14 @@ func WriteVideoPlayer(path, mode string) error {
 	v := strings.ToLower(strings.TrimSpace(mode))
 	return writeConfigStringSetting(path, "video_player", v, false, func(c Config) string {
 		return c.VideoPlayer
+	})
+}
+
+// WriteVietnameseInput writes `vietnamese_input = "mode"` into config.toml atomically.
+func WriteVietnameseInput(path, mode string) error {
+	v := strings.ToLower(strings.TrimSpace(mode))
+	return writeConfigStringSetting(path, "vietnamese_input", v, false, func(c Config) string {
+		return c.VietnameseInput
 	})
 }
 

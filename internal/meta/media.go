@@ -26,6 +26,7 @@ import (
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	"google.golang.org/protobuf/proto"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
@@ -65,17 +66,22 @@ type Media struct {
 	Waveform []byte
 	FileName string
 
-	key       string
-	url       string // plain chats: Facebook CDN URL
-	transport *waMediaTransport.WAMediaTransport_Integral
-	waType    whatsmeow.MediaType
+	key             string
+	url             string // plain chats: Facebook CDN URL
+	fallbackURL     string // plain fallback URL when primary download fails
+	receiverFetchID string // E2EE receiver-fetch sticker ID (resolved via messagix OHTTP)
+	objectID        string // WA attachment object ID (for archive DirectPath patching)
+	transport       *waMediaTransport.WAMediaTransport_Integral
+	waType          whatsmeow.MediaType
 }
 
 // Key identifies the attachment (stable across runs, used for caching).
 func (m Media) Key() string { return m.key }
 
 // Downloadable reports whether MediaPath can fetch it.
-func (m Media) Downloadable() bool { return m.url != "" || m.transport != nil }
+func (m Media) Downloadable() bool {
+	return m.url != "" || m.transport != nil || m.receiverFetchID != ""
+}
 
 func plainMedia(kind MediaKind, fbid, url, mime string, w, h, durMs int64, name string) Media {
 	key := "fb:" + fbid
@@ -117,6 +123,9 @@ func plainMediaOf(wm *table.WrappedMessage) []Media {
 		if kind == MediaVoice || kind == MediaVideo || kind == MediaFile || url == "" {
 			url, mime = a.PlayableUrl, a.PlayableUrlMimeType
 		}
+		if url == "" {
+			url = firstNonEmpty(a.PreviewUrlFallback, a.PlayableUrlFallback)
+		}
 		out = append(out, plainMedia(kind, a.AttachmentFbid, url, firstNonEmpty(mime, a.AttachmentMimeType), w, h, a.PlayableDurationMs, a.Filename))
 	}
 	for _, a := range wm.Attachments {
@@ -125,11 +134,31 @@ func plainMediaOf(wm *table.WrappedMessage) []Media {
 		if kind == MediaVoice || kind == MediaVideo || url == "" {
 			url, mime = a.PlayableUrl, a.PlayableUrlMimeType
 		}
+		if url == "" {
+			url = firstNonEmpty(a.ImageUrl, a.PreviewUrlFallback, a.PlayableUrlFallback, a.ImageUrlFallback)
+		}
 		out = append(out, plainMedia(kind, a.AttachmentFbid, url, mime, a.PreviewWidth, a.PreviewHeight, a.PlayableDurationMs, a.Filename))
 	}
 	for _, s := range wm.Stickers {
-		url := firstNonEmpty(s.PreviewUrl, s.PlayableUrl)
-		out = append(out, plainMedia(MediaSticker, "", url, firstNonEmpty(s.PreviewUrlMimeType, s.PlayableUrlMimeType), s.PreviewWidth, s.PreviewHeight, 0, ""))
+		var url, mime, fallback string
+		if s.PlayableUrl != "" && !strings.HasPrefix(strings.ToLower(s.PlayableUrlMimeType), "video/") {
+			url = s.PlayableUrl
+			mime = firstNonEmpty(s.PlayableUrlMimeType, s.PreviewUrlMimeType, s.ImageUrlMimeType)
+			fallback = firstNonEmpty(s.PreviewUrl, s.ImageUrl, s.PlayableUrlFallback, s.PreviewUrlFallback, s.ImageUrlFallback)
+		} else {
+			url = firstNonEmpty(s.PreviewUrl, s.ImageUrl, s.PlayableUrl, s.PreviewUrlFallback, s.ImageUrlFallback, s.PlayableUrlFallback)
+			mime = firstNonEmpty(s.PreviewUrlMimeType, s.ImageUrlMimeType, s.PlayableUrlMimeType)
+			fallback = firstNonEmpty(s.ImageUrl, s.PreviewUrlFallback, s.ImageUrlFallback, s.PlayableUrlFallback)
+		}
+		if url == "" {
+			continue
+		}
+		if fallback == url {
+			fallback = ""
+		}
+		md := plainMedia(MediaSticker, s.AttachmentFbid, url, mime, s.PreviewWidth, s.PreviewHeight, 0, s.AccessibilitySummaryText)
+		md.fallbackURL = fallback
+		out = append(out, md)
 	}
 	return out
 }
@@ -148,6 +177,7 @@ func waMediaFromTransport(kind MediaKind, t *waMediaTransport.WAMediaTransport, 
 	m := Media{
 		Kind:      kind,
 		MimeType:  t.GetAncillary().GetMimetype(),
+		objectID:  t.GetAncillary().GetObjectID(),
 		transport: t.GetIntegral(),
 		waType:    waType,
 	}
@@ -169,10 +199,28 @@ func consumerMedia(c *waConsumerApplication.ConsumerApplication_Content) []Media
 			return []Media{m}
 		}
 	case *waConsumerApplication.ConsumerApplication_Content_StickerMessage:
-		if t, err := v.StickerMessage.Decode(); err == nil && t.GetAncillary().GetReceiverFetchID() == "" {
-			m := waMediaFromTransport(MediaSticker, t.GetIntegral().GetTransport(), whatsmeow.MediaImage)
-			m.Width, m.Height = int(t.GetAncillary().GetWidth()), int(t.GetAncillary().GetHeight())
-			return []Media{m}
+		if t, err := v.StickerMessage.Decode(); err == nil {
+			w, h := int(t.GetAncillary().GetWidth()), int(t.GetAncillary().GetHeight())
+			if w <= 0 {
+				w = 96
+			}
+			if h <= 0 {
+				h = 96
+			}
+			if rfID := firstNonEmpty(t.GetAncillary().GetReceiverFetchID(), t.GetIntegral().GetReceiverFetchID()); rfID != "" {
+				return []Media{{
+					Kind:            MediaSticker,
+					Width:           w,
+					Height:          h,
+					key:             "rf:" + rfID,
+					receiverFetchID: rfID,
+				}}
+			}
+			if tr := t.GetIntegral().GetTransport(); tr != nil {
+				m := waMediaFromTransport(MediaSticker, tr, whatsmeow.MediaImage)
+				m.Width, m.Height = w, h
+				return []Media{m}
+			}
 		}
 	case *waConsumerApplication.ConsumerApplication_Content_AudioMessage:
 		if t, err := v.AudioMessage.Decode(); err == nil {
@@ -256,6 +304,47 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if m.receiverFetchID != "" {
+		for _, ext := range []string{".webp", ".png", ".gif", ".jpg", ".bin"} {
+			cached := media.CachePath(dir, m.key, ext)
+			if st, serr := os.Stat(cached); serr == nil && st.Size() > 0 {
+				now := time.Now()
+				_ = os.Chtimes(cached, now, now)
+				return cached, nil
+			}
+		}
+		var rfURL, rfMime string
+		if c.receiverFetchHook != nil {
+			rfURL, rfMime, err = c.receiverFetchHook(ctx, m.receiverFetchID)
+		} else if c.mx == nil {
+			err = errors.New("messenger client isn't connected")
+		} else {
+			var rfm *messagix.ReceiverFetchMedia
+			rfm, err = c.mx.FetchReceiverFetchMedia(ctx, m.receiverFetchID)
+			if err == nil {
+				rfURL, rfMime = rfm.URL, rfm.MimeType
+			}
+		}
+		if err != nil {
+			return "", fmt.Errorf("fetching sticker %s: %w", m.receiverFetchID, err)
+		}
+		if !c.skipAttachmentHostCheck {
+			if err := checkAttachmentURL(rfURL); err != nil {
+				return "", fmt.Errorf("downloading sticker: %w", err)
+			}
+		}
+		httpCli := attachmentHTTP
+		if c.skipAttachmentHostCheck {
+			httpCli = http.DefaultClient
+		}
+		dst, err := downloadURLToFile(ctx, httpCli, rfURL, rfMime, dir, func(sniffMIME string) string {
+			return media.CachePath(dir, m.key, media.ExtFor(firstNonEmpty(rfMime, sniffMIME)))
+		}, MaxMediaSize)
+		if err != nil {
+			return "", fmt.Errorf("downloading sticker: %w", err)
+		}
+		return dst, nil
+	}
 	path := media.CachePath(dir, m.key, media.ExtFor(m.MimeType))
 	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
 		now := time.Now()
@@ -312,10 +401,24 @@ func (c *Client) MediaPath(ctx context.Context, m Media) (string, error) {
 	if m.url == "local" {
 		return "", errors.New("local attachment is no longer in cache")
 	}
-	if err := checkAttachmentURL(m.url); err != nil {
-		return "", fmt.Errorf("downloading attachment: %w", err)
+	fetchPlainURL := func(rawURL string) (string, error) {
+		if !c.skipAttachmentHostCheck {
+			if err := checkAttachmentURL(rawURL); err != nil {
+				return "", err
+			}
+		}
+		httpCli := attachmentHTTP
+		if c.skipAttachmentHostCheck {
+			httpCli = http.DefaultClient
+		}
+		return downloadURLToFile(ctx, httpCli, rawURL, m.MimeType, dir, func(string) string { return path }, MaxMediaSize)
 	}
-	dst, err := downloadURLToFile(ctx, attachmentHTTP, m.url, m.MimeType, dir, func(string) string { return path }, MaxMediaSize)
+	dst, err := fetchPlainURL(m.url)
+	if err != nil && m.fallbackURL != "" && m.fallbackURL != m.url {
+		if fbDst, ferr := fetchPlainURL(m.fallbackURL); ferr == nil {
+			dst, err = fbDst, nil
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("downloading attachment: %w", err)
 	}

@@ -20,6 +20,7 @@ import (
 	zlog "github.com/rs/zerolog/log"
 	"go.mau.fi/util/exsync"
 	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/store"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waTypes "go.mau.fi/whatsmeow/types"
@@ -73,11 +74,15 @@ type Client struct {
 	state     *State
 	e2eeReady *exsync.Event
 
-	// Optional transport hooks used by unit tests (nil in production).
-	markReadPlain      func(ctx context.Context, threadID, watermarkMs, syncGroup int64) error
-	markReadE2EE       func(ctx context.Context, ids []string, ts time.Time, chat, sender waTypes.JID) error
-	sendMediaPlainHook func(ctx context.Context, chat Chat, data []byte, att Media) (string, error)
-	sendMediaE2EEHook  func(ctx context.Context, chat Chat, data []byte, att Media, sourcePath string) (string, time.Time, []byte, error)
+	// Optional transport hooks used by unit tests (nil/false in production).
+	markReadPlain           func(ctx context.Context, threadID, watermarkMs, syncGroup int64) error
+	markReadE2EE            func(ctx context.Context, ids []string, ts time.Time, chat, sender waTypes.JID) error
+	sendMediaPlainHook      func(ctx context.Context, chat Chat, data []byte, att Media) (string, error)
+	sendMediaE2EEHook       func(ctx context.Context, chat Chat, data []byte, att Media, sourcePath string) (string, time.Time, []byte, error)
+	reactPlainHook          func(ctx context.Context, threadKey int64, msgID, emoji string) error
+	reactE2EEHook           func(ctx context.Context, jid waTypes.JID, key *waCommon.MessageKey, emoji string) error
+	receiverFetchHook       func(ctx context.Context, receiverFetchID string) (url, mime string, err error)
+	skipAttachmentHostCheck bool
 }
 
 // Open loads the Messenger inbox with the saved session. It fetches the
@@ -412,6 +417,45 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 			live = append(live, m)
 		}
 	}
+	var reactions []ReactionEvent
+	for _, r := range tbl.LSUpsertReaction {
+		if r.MessageId == "" {
+			continue
+		}
+		c.upsertInitialReactionLocked(r)
+		if !initial {
+			ts := time.Now()
+			if r.TimestampMs > 0 {
+				ts = time.UnixMilli(r.TimestampMs)
+			}
+			reactions = append(reactions, ReactionEvent{
+				ChatID:     c.chatKeyLocked(r.ThreadKey),
+				MessageID:  r.MessageId,
+				SenderID:   r.ActorId,
+				SenderName: c.nameLocked(r.ActorId),
+				FromMe:     r.ActorId == c.me.FBID,
+				Emoji:      displayReaction(r.Reaction),
+				Time:       ts,
+			})
+		}
+	}
+	for _, r := range tbl.LSDeleteReaction {
+		if r.MessageId == "" {
+			continue
+		}
+		c.deleteInitialReactionLocked(r.ThreadKey, r.MessageId, r.ActorId)
+		if !initial {
+			reactions = append(reactions, ReactionEvent{
+				ChatID:     c.chatKeyLocked(r.ThreadKey),
+				MessageID:  r.MessageId,
+				SenderID:   r.ActorId,
+				SenderName: c.nameLocked(r.ActorId),
+				FromMe:     r.ActorId == c.me.FBID,
+				Emoji:      "",
+				Time:       time.Now(),
+			})
+		}
+	}
 	c.mu.Unlock()
 
 	for _, d := range deliver {
@@ -420,14 +464,57 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	for _, m := range live {
 		c.emit(MessageEvent{Message: m})
 	}
+	for _, rx := range reactions {
+		c.emit(rx)
+	}
 	for _, t := range typing {
 		c.emit(t)
 	}
 	for _, r := range reads {
 		c.emit(r)
 	}
-	if !initial && chatsChanged && len(live) == 0 && len(reads) == 0 {
+	if !initial && chatsChanged && len(live) == 0 && len(reads) == 0 && len(reactions) == 0 {
 		c.emit(ChatsEvent{})
+	}
+}
+
+func (c *Client) upsertInitialReactionLocked(r *table.LSUpsertReaction) {
+	um := c.initialUpserts[r.ThreadKey]
+	if um == nil {
+		return
+	}
+	for _, wm := range um.Messages {
+		if wm.MessageId != r.MessageId {
+			continue
+		}
+		replaced := false
+		for i, cur := range wm.Reactions {
+			if cur.ActorId == r.ActorId {
+				wm.Reactions[i] = r
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			wm.Reactions = append(wm.Reactions, r)
+		}
+		return
+	}
+}
+
+func (c *Client) deleteInitialReactionLocked(threadKey int64, msgID string, actorID int64) {
+	um := c.initialUpserts[threadKey]
+	if um == nil {
+		return
+	}
+	for _, wm := range um.Messages {
+		if wm.MessageId != msgID {
+			continue
+		}
+		wm.Reactions = slices.DeleteFunc(wm.Reactions, func(r *table.LSUpsertReaction) bool {
+			return r.ActorId == actorID
+		})
+		return
 	}
 }
 

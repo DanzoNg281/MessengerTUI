@@ -247,9 +247,15 @@ func BenchmarkRenderMessages60(b *testing.B) {
 }
 
 func TestHashChatMessagesZeroAllocsAndFieldSensitivity(t *testing.T) {
+	base := time.Date(2026, 12, 16, 9, 0, 0, 0, time.Local)
 	m, _, st := testScrollModel(30)
 	st.msgs[0].Media[0].FileName = "img0.png"
 	st.msgs[1].Body = "original body"
+	st.msgs[1].Reactions = []meta.Reaction{{Emoji: "👍", SenderID: 2, SenderName: "Alice", Time: base}}
+	st.msgs[1].Links = []meta.LinkPreview{{
+		URL: "https://example.com/post", Title: "Orig", Subtitle: "Sub",
+		Author: "Alice", Source: "example.com", Kind: "Shared link", MediaIndex: -1,
+	}}
 	st.msgs[2].Media = []meta.Media{{Kind: meta.MediaVoice, Duration: 3 * time.Second, Waveform: []byte{10, 20, 30}}}
 	e := m.gfx.entry(mediaKey(st.msgs[0].Media[0]))
 	e.state = mediaReady
@@ -280,6 +286,18 @@ func TestHashChatMessagesZeroAllocsAndFieldSensitivity(t *testing.T) {
 	h3 := m.hashChatMessages(st.msgs)
 	if h3 == h2 {
 		t.Fatal("hashChatMessages missed e.imgGen mutation")
+	}
+
+	st.msgs[1].Reactions[0].Emoji = "❤️"
+	h4 := m.hashChatMessages(st.msgs)
+	if h4 == h3 {
+		t.Fatal("hashChatMessages missed msg.Reactions mutation")
+	}
+
+	st.msgs[1].Links[0].Title = "Updated"
+	h5 := m.hashChatMessages(st.msgs)
+	if h5 == h4 {
+		t.Fatal("hashChatMessages missed msg.Links mutation")
 	}
 }
 

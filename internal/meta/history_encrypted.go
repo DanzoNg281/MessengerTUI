@@ -238,13 +238,31 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 	if err != nil {
 		return Message{}, false
 	}
-	text, body, att := fbMessageContent(decoded.Message)
+	text, body, att, links := fbMessageContentWithLinks(decoded.Message)
 	if text == "" {
 		return Message{}, false
 	}
+	if len(dm.Attachments) > 0 && len(att) > 0 {
+		paths := make(map[string]string, len(dm.Attachments))
+		for _, a := range dm.Attachments {
+			if a.ObjectID != "" && a.URL != "" {
+				paths[a.ObjectID] = a.URL
+			}
+		}
+		for i := range att {
+			if att[i].transport != nil && att[i].transport.GetDirectPath() == "" && att[i].objectID != "" {
+				if p := paths[att[i].objectID]; p != "" {
+					cloned := proto.CloneOf(att[i].transport)
+					cloned.DirectPath = proto.String(p)
+					att[i].transport = cloned
+				}
+			}
+		}
+	}
 	senderID, _ := strconv.ParseInt(bm.GetMetadata().GetSenderID(), 10, 64)
+	msgID := bm.GetMetadata().GetMessageID()
 	return Message{
-		ID:         bm.GetMetadata().GetMessageID(),
+		ID:         msgID,
 		ChatID:     chat.ID,
 		SenderID:   senderID,
 		SenderName: c.nameLocked(senderID),
@@ -252,9 +270,80 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 		Text:       text,
 		Body:       body,
 		Media:      att,
+		Links:      links,
+		Reactions:  c.archiveReactionsLocked(msgID, dm.Supplementals),
 		Time:       time.UnixMilli(dm.Message.TimestampMS),
 		Encrypted:  true,
 	}, true
+}
+
+func (c *Client) archiveReactionsLocked(msgID string, supplementals map[string]*securehistory.DecryptedProtobuf) []Reaction {
+	if len(supplementals) == 0 {
+		return nil
+	}
+	type entry struct {
+		senderID int64
+		tsMs     int64
+		text     string
+	}
+	latest := make(map[int64]entry)
+	for _, sup := range supplementals {
+		if sup == nil || sup.Message == nil {
+			continue
+		}
+		payload, ok := sup.Message.GetPayload().(*waArmadilloBackupMessage.BackupMessage_EncryptedTransportMessage)
+		if !ok {
+			continue
+		}
+		var app waMsgApplication.MessageApplication
+		if err := proto.Unmarshal(payload.EncryptedTransportMessage, &app); err != nil {
+			continue
+		}
+		decoded, err := whatsmeow.DecodeFBApplication(&app)
+		if err != nil {
+			continue
+		}
+		ca, ok := decoded.Message.(*waConsumerApplication.ConsumerApplication)
+		if !ok {
+			continue
+		}
+		rm := ca.GetPayload().GetContent().GetReactionMessage()
+		if rm == nil {
+			continue
+		}
+		if target := rm.GetKey().GetID(); target != "" && target != msgID {
+			continue
+		}
+		meta := sup.Message.GetMetadata()
+		senderID, _ := strconv.ParseInt(meta.GetSenderID(), 10, 64)
+		tsMs := meta.GetTimestampMS()
+		if tsMs == 0 && rm.GetSenderTimestampMS() > 0 {
+			tsMs = rm.GetSenderTimestampMS()
+		}
+		prev, exists := latest[senderID]
+		if !exists || tsMs > prev.tsMs || (tsMs == prev.tsMs && rm.GetText() == "") {
+			latest[senderID] = entry{senderID: senderID, tsMs: tsMs, text: rm.GetText()}
+		}
+	}
+	out := make([]Reaction, 0, len(latest))
+	for _, e := range latest {
+		emoji := displayReaction(e.text)
+		if emoji == "" {
+			continue
+		}
+		out = append(out, Reaction{
+			Emoji:      emoji,
+			SenderID:   e.senderID,
+			SenderName: c.nameLocked(e.senderID),
+			FromMe:     e.senderID == c.me.FBID,
+			Time:       time.UnixMilli(e.tsMs),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sortReactions(out)
+	return out
 }
 
 const historyUploadTimeout = 2 * time.Minute

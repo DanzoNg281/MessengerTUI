@@ -201,6 +201,7 @@ func TestInlineVideoPosterRenderingAndFallbacks(t *testing.T) {
 	if places[0].rows >= vis[0].span.Lines {
 		t.Fatalf("poster placement rows (%d) must leave caption row below uncovered (span lines=%d)", places[0].rows, vis[0].span.Lines)
 	}
+	primeKittyEncodes(&m)
 	_ = m.afterUpdate()
 	syncCmd := m.syncGraphics(m.gfx.seq)
 	if syncCmd == nil {

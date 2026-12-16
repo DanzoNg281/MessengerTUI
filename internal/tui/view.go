@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -14,7 +13,6 @@ import (
 
 	"github.com/truong/messenger-tui/internal/media"
 	"github.com/truong/messenger-tui/internal/meta"
-	"github.com/truong/messenger-tui/internal/termimg"
 )
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
@@ -24,13 +22,20 @@ func (m Model) View() tea.View {
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion // mouse wheel scrolling
 	v.WindowTitle = "messenger-tui"
-	v.Cursor = m.cursor()
+	v.Cursor = m.activeCursor()
 	return v
 }
 
-func (m Model) cursor() *tea.Cursor {
+func (m Model) activeCursor() *tea.Cursor {
 	if m.width < 60 || m.height < 16 || m.fatal != "" {
 		return nil
+	}
+	makeBar := func(x, y int) *tea.Cursor {
+		c := tea.NewCursor(x, y)
+		c.Color = nil
+		c.Shape = tea.CursorBar
+		c.Blink = true
+		return c
 	}
 	if m.pal != nil {
 		if !m.pal.searching && m.pal.query == "" {
@@ -38,52 +43,73 @@ func (m Model) cursor() *tea.Cursor {
 		}
 		x, y, w, _ := m.paletteBoxGeometry()
 		_, curOff := renderScrolledInput(" › ", m.pal.query, max(w-3, 6))
-		curX := min(x+1+curOff, x+w-2)
-		return tea.NewCursor(curX, y+1)
+		return makeBar(min(x+1+curOff, x+w-2), y+1)
 	}
 	if m.picker != nil {
 		x, y, _, _, listW, _, _, _ := m.pickerBoxGeometry()
 		if m.picker.typing {
 			prefix := " " + pickerInputLabel(m.picker.kind) + ": "
 			_, curOff := renderScrolledInput(prefix, m.picker.input, max(listW-1, 6))
-			curX := min(x+1+curOff, x+listW)
-			return tea.NewCursor(curX, y+2)
+			return makeBar(min(x+1+curOff, x+listW), y+1)
+		}
+		if m.picker.filter == "" {
+			return nil
 		}
 		_, curOff := renderScrolledInput(" Filter: ", m.picker.filter, max(listW-1, 6))
-		curX := min(x+1+curOff, x+listW)
-		return tea.NewCursor(curX, y+2)
+		return makeBar(min(x+1+curOff, x+listW), y+2)
 	}
 	if m.gif != nil {
 		x, y, _, _, listW, _, _, _ := m.gifBoxGeometry()
-		if c := m.gif.input.Cursor(); c != nil {
-			c.X = min(x+2+c.X, x+listW)
-			c.Y = y + 1 + c.Y
-			return c
+		c := m.gif.input.Cursor()
+		if c == nil {
+			return nil
 		}
-		return nil
+		c.X = min(max(c.X+x+2, x+2), x+listW)
+		c.Y += y + 1
+		c.Color = nil
+		c.Shape = tea.CursorBar
+		c.Blink = true
+		return c
+	}
+	if m.react != nil {
+		if !m.react.custom {
+			return nil
+		}
+		x, y, w, _ := m.reactionPickerBoxGeometry()
+		cx := min(x+1+ansi.StringWidth("  Custom emoji: "+m.react.customInput), x+w-2)
+		return makeBar(cx, y+5)
 	}
 	if m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
 		return nil
 	}
 	if m.filtering {
-		if c := m.filter.Cursor(); c != nil {
-			c.X = min(2+c.X, m.sidebarWidth()-2)
-			c.Y = 2 + c.Y
-			return c
+		c := m.filter.Cursor()
+		if c == nil {
+			return nil
 		}
-		return nil
+		c.X = min(max(c.X+2, 2), max(m.sidebarWidth()-3, 2))
+		c.Y += 2
+		c.Color = nil
+		c.Shape = tea.CursorBar
+		c.Blink = true
+		return c
 	}
 	if m.focus == focusCompose {
 		if _, ok := m.openChat(); !ok {
 			return nil
 		}
-		if c := m.compose.Cursor(); c != nil {
-			composeX := m.msgOriginCol() - 1
-			composeY := m.msgOriginRow() - 1 + m.msgAreaHeight() + 1
-			c.X = min(composeX+c.X, m.sidebarWidth()+m.rightWidth()-3)
-			c.Y = min(composeY+c.Y, composeY+m.composeH()-1)
-			return c
+		c := m.compose.Cursor()
+		if c == nil {
+			return nil
 		}
+		compX := m.msgOriginCol() - 1
+		compY := m.msgOriginRow() - 1 + m.msgAreaHeight() + 1
+		c.X = min(max(c.X+compX, compX), compX+max(m.contentWidth()-1, 0))
+		c.Y = min(max(c.Y+compY, compY), compY+max(m.composeH()-1, 0))
+		c.Color = nil
+		c.Shape = tea.CursorBar
+		c.Blink = true
+		return c
 	}
 	return nil
 }
@@ -510,74 +536,21 @@ func (m Model) renderRight(w, h int) []string {
 	st := m.states[ch.ID]
 	msgH := m.msgAreaHeight()
 	var body []string
-	var visSpans []MediaSpan
-	var visPrefix, sliceStart, sliceEnd, slicePad int
 	if st == nil || (!st.loaded && st.loading) || (!st.loaded && len(st.msgs) == 0 && st.err == nil) {
 		body = centerLines([]string{m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " Loading messages…")}, cw, msgH)
 	} else if st.loaded && len(st.msgs) == 0 {
 		body = m.emptyChatState(st, cw, msgH)
 	} else {
-		all, spans, prefix := m.messageLinesEx(ch, st)
+		all := m.messageLines(ch, st)
 		off := min(st.offset, max(0, len(all)-msgH))
 		end := len(all) - off
 		start := max(0, end-msgH)
-		visSpans, visPrefix, sliceStart, sliceEnd = spans, prefix, start, end
 		if end-start < msgH {
-			slicePad = msgH - (end - start)
 			padded := make([]string, msgH)
-			copy(padded[slicePad:], all[start:end])
+			copy(padded[msgH-(end-start):], all[start:end])
 			body = padded
 		} else {
 			body = all[start:end]
-		}
-		if mode := m.gfx.caps.Mode; mode == termimg.ModeKitty || mode == termimg.ModeSixel {
-			scrollingSixel := mode == termimg.ModeSixel && !m.gfx.scrollUntil.IsZero() && m.gfx.now().Before(m.gfx.scrollUntil)
-			cloned := false
-			for _, sp := range visSpans {
-				s, eIdx := sp.StartLine+visPrefix, sp.StartLine+visPrefix+sp.Lines
-				if eIdx <= sliceStart || s >= sliceEnd {
-					continue
-				}
-				complete := s >= sliceStart && eIdx <= sliceEnd
-				if complete && !scrollingSixel {
-					continue
-				}
-				md := st.msgs[sp.Msg].Media[sp.Att]
-				if !isVisual(md) && !isVideo(md) {
-					continue
-				}
-				entry := m.gfx.entries[mediaKey(md)]
-				if entry == nil || entry.img == nil {
-					continue
-				}
-				cols, rows := m.imageSize(md, entry, cw)
-				if rows <= 0 {
-					continue
-				}
-				bl := entry.halfBlocks(cols, rows)
-				if len(bl) == 0 {
-					continue
-				}
-				selected := m.selAtt != "" && m.selAtt == mediaKey(md)
-				attPrefix := "  "
-				if selected {
-					attPrefix = m.st.FocusBorder.Render(Icons.Play + " ")
-				}
-				if !cloned {
-					body = slices.Clone(body)
-					cloned = true
-				}
-				for r := 0; r < min(rows, len(bl)); r++ {
-					lineIdx := s + r
-					if lineIdx < sliceStart || lineIdx >= sliceEnd {
-						continue
-					}
-					bodyIdx := slicePad + (lineIdx - sliceStart)
-					if bodyIdx >= 0 && bodyIdx < len(body) {
-						body[bodyIdx] = attPrefix + bl[r]
-					}
-				}
-			}
 		}
 	}
 	for _, l := range body {
@@ -627,9 +600,20 @@ type attachSeg struct {
 	action string
 }
 
+func (m Model) vnBadgeSegment(padded bool) attachSeg {
+	label := m.activeVNMethod().Label()
+	if padded {
+		label = " " + label + " "
+	}
+	if m.vnActive {
+		return attachSeg{m.st.Badge.Render(label), "vn_toggle"}
+	}
+	return attachSeg{m.st.Dim.Render(label), "vn_toggle"}
+}
+
 func (m Model) attachBarSegments(cw int) []attachSeg {
 	switch {
-	case cw >= 65:
+	case cw >= 73:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -642,8 +626,10 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render("v " + Icons.Video + " video"), "video"},
 			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("f " + Icons.File + " file"), "file"},
+			{m.st.Dim.Render("  "), ""},
+			m.vnBadgeSegment(true),
 		}
-	case cw >= 55:
+	case cw >= 63:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -656,8 +642,10 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render("v video"), "video"},
 			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("f file"), "file"},
+			{m.st.Dim.Render("  "), ""},
+			m.vnBadgeSegment(true),
 		}
-	case cw >= 46:
+	case cw >= 55:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render("^Space"), "palette"},
 			{m.st.Dim.Render("  "), ""},
@@ -670,8 +658,26 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render("v video"), "video"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("f file"), "file"},
+			{m.st.Dim.Render("  "), ""},
+			m.vnBadgeSegment(true),
 		}
-	case cw >= 37:
+	case cw >= 49:
+		return []attachSeg{
+			{m.st.Key.Render("^Space"), "palette"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("a photo"), "photo"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("r voice"), "voice"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("g GIF"), "gif"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("v video"), "video"},
+			{m.st.Dim.Render(" "), ""},
+			{m.st.Dim.Render("f file"), "file"},
+			{m.st.Dim.Render(" "), ""},
+			m.vnBadgeSegment(false),
+		}
+	case cw >= 43:
 		return []attachSeg{
 			{m.st.Key.Render("^Space"), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -684,20 +690,24 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render("v:vid"), "video"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("f:file"), "file"},
+			{m.st.Dim.Render(" "), ""},
+			m.vnBadgeSegment(false),
 		}
 	default:
 		return []attachSeg{
 			{m.st.Key.Render("^Space"), "palette"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("a" + Icons.Photo), "photo"},
-			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("r" + Icons.Voice), "voice"},
-			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("g" + Icons.GIF), "gif"},
-			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("v" + Icons.Video), "video"},
-			{m.st.Dim.Render(" · "), ""},
+			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("f" + Icons.File), "file"},
+			{m.st.Dim.Render(" "), ""},
+			m.vnBadgeSegment(true),
 		}
 	}
 }
@@ -918,9 +928,15 @@ func (m Model) renderStatus(w int) string {
 	right := k("^Space", "commands") + k("?", "keys")
 	switch {
 	case m.focus == focusCompose && !m.overlayOpen():
-		right = k("Enter", "send") + k("Alt+Enter", "new line") + k("^Space", "commands")
+		right = k("Enter", "send") + k("Alt+Enter", "new line") + k("^\\", "VI/EN") + k("^Space", "commands")
+		if ansi.StringWidth(right) > w-12 {
+			right = k("Enter", "send") + k("^\\", "VI/EN") + k("^Space", "commands")
+		}
 	case m.focus == focusMessages && !m.overlayOpen():
-		right = k("[ ]", "select") + k("y", "copy") + k("o", "open") + k("^Space", "commands")
+		right = k("[ ]", "select") + k("e", "react") + k("o", "open") + k("^Space", "commands")
+		if ansi.StringWidth(right) > w-12 {
+			right = k("e", "react") + k("o", "open") + k("^Space", "commands")
+		}
 	}
 	space := w - ansi.StringWidth(right)
 	if space < 10 {
@@ -943,6 +959,7 @@ func (m Model) helpLines(w int) []string {
 	}
 	add("Anywhere",
 		"Ctrl+Space / F2", "command palette (then a single key, see below)",
+		"Ctrl+\\", "toggle Vietnamese typing (Telex/VNI <-> EN)",
 		"Ctrl+F / G / R", "photo picker · GIPHY GIF search · voice recorder",
 		"Tab / S-Tab", "move between chat list, messages and compose box",
 		"?", "this sheet (when not typing)",
@@ -956,11 +973,13 @@ func (m Model) helpLines(w int) []string {
 		"f", "send a file",
 		"/", "search chats",
 		"c", "copy the selected message",
-		"o", "view / play the selected attachment",
+		"o", "view / play / open link",
+		"e", "react to a message",
 		"n", "load more chats",
 		"t", "switch theme",
 		"i", "change how images are drawn",
 		"p", "switch video player (in-terminal / ffplay)",
+		"l", "switch Vietnamese input (off / telex / vni)",
 		"?  m", "shortcuts · manual",
 		"R", "reload config.toml",
 		"Tab", "type to search all commands")
@@ -977,9 +996,11 @@ func (m Model) helpLines(w int) []string {
 		"[ ]", "select previous / next message",
 		"{ }", "jump to previous / next attachment",
 		"y", "copy the selected message",
-		"Enter o", "view photo or GIF / play voice or video",
+		"e", "react to a message (1-9 presets, 0 remove, Tab custom)",
+		"Enter o", "view photo/GIF, play voice/video, or open shared link",
 		"p", "play / stop voice message",
-		"O", "open attachment or pop out video externally",
+		"O", "open attachment, link or pop out video externally",
+		"click", "click links, reaction pills, or right-click message to react",
 		"i", "start typing")
 	add("Photo / GIF viewer & video player",
 		"← →", "previous / next photo or GIF",
@@ -1025,6 +1046,9 @@ Run "messenger-tui login" once to sign in through a browser window, then "messen
 # Sending
 Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space (or F2) and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), v for a video clip, f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture or video poster: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
 
+# Vietnamese typing
+Press Ctrl+\ (or click the EN/TELEX/VNI badge on the attach bar) to toggle built-in Vietnamese input while typing in the compose box, chat filter, or GIPHY search. Press Ctrl+Space then l to cycle off, telex, and vni and save your default to config.toml. Keeping your OS keyboard on English avoids any hover preedit bubble.
+
 # GIPHY GIF search
 Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an animated inline preview. Type to search, move with ↑/↓, mouse wheel, or click, press Enter to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
 
@@ -1033,6 +1057,11 @@ Ctrl+Space r starts recording with a live level meter. Press Enter (or Space) to
 
 # Photos, animated GIFs and videos
 Photos, stickers, animated GIFs and video poster thumbnails are drawn inline. Animated GIFs play smoothly in chat bubbles, the full-size viewer (press Space to pause or resume) and the GIPHY preview pane. Click any photo, GIF, video, voice message or file with the mouse to view or play it, or select a message with [ and ] (and jump between attachments with { and }), then press Enter to open it and O to pop out in an external app.
+
+# Reactions and shared links
+Select any message and press e (or Ctrl+Space then e, or right-click a message) to open the reaction picker: press 1-9 for quick emojis, 0 or Backspace to remove your reaction, or Tab to type any custom emoji. Clicking an existing reaction pill below a message toggles your reaction directly.
+
+Shared Facebook posts and external links show a preview card with title, author, thumbnail when available, and clickable links (both OSC 8 terminal links and left-click / Enter / o to open in your browser).
 
 Videos can play right inside the terminal (default, streaming frames via ffmpeg with synced audio) or pop out in ffplay. Press Ctrl+Space p to switch between in-terminal and ffplay modes and save your choice to config.toml, and press Ctrl+Space v (or click video in the attach bar) to send a video clip. Inside the in-terminal video player, press Space to pause or resume, m to mute or unmute, r to restart, p or O to pop out to ffplay, and Esc or q to close. Downloads and posters are cached in ~/.cache/messenger-tui/media.
 
@@ -1048,6 +1077,7 @@ Messenger encrypts personal chats. messenger-tui is registered as one of your de
   recent_count = 10        (chats in the Recent section, 0 hides it)
   giphy_api_key = ""       (optional GIPHY key, or set GIPHY_API_KEY env var)
   video_player = "terminal" (or "ffplay", Ctrl+Space p switches and saves it)
+  vietnamese_input = "off"  (or "telex", "vni", Ctrl+Space l switches and saves it)
   [[category]] name = "Family" chats = ["Mom", "100001234567890"]
 Ctrl+Space R reloads the file without restarting.
 
@@ -1064,7 +1094,7 @@ Debug logs: MESSENGER_TUI_DEBUG=1 writes ~/.config/messenger-tui/debug.log.`
 // --- popups ---
 
 func (m Model) overlayOpen() bool {
-	return m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil
+	return m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.react != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil
 }
 
 // popup returns a floating box to draw over the screen, if any.
@@ -1081,6 +1111,8 @@ func (m Model) popup() ([]string, int, int) {
 		return m.renderGifSearch()
 	case m.vrec != nil:
 		return m.renderRecorder()
+	case m.react != nil:
+		return m.renderReactionPicker()
 	}
 	return nil, 0, 0
 }
@@ -1199,8 +1231,6 @@ func (m Model) renderPicker() ([]string, int, int) {
 	p := m.picker
 	_, _, w, h, listW, rows, listLimit, showPreview := m.pickerBoxGeometry()
 	var left []string
-	loc := displayDir(p.dir)
-	left = append(left, " "+m.st.Accent.Render(Icons.Folder)+" "+m.st.Title.Render(ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…")))
 	if p.typing {
 		prefix := " " + pickerInputLabel(p.kind) + ": "
 		vis, _ := renderScrolledInput(prefix, p.input, max(listW-1, 6))
@@ -1210,6 +1240,8 @@ func (m Model) renderPicker() ([]string, int, int) {
 			left = append(left, m.st.Dim.Render(" "+strings.Join(p.complete, "  ")))
 		}
 	} else {
+		loc := displayDir(p.dir)
+		left = append(left, " "+m.st.Accent.Render(Icons.Folder)+" "+m.st.Title.Render(ansi.TruncateLeft(loc, max(0, ansi.StringWidth(loc)-(listW-6)), "…")))
 		if p.filter == "" {
 			left = append(left, " "+m.st.Dim.Render("Filter: type to filter"))
 		} else {

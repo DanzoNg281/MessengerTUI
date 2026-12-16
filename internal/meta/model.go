@@ -23,6 +23,26 @@ type Chat struct {
 	lastReadMs int64
 }
 
+// Reaction is one participant's emoji reaction on a message.
+type Reaction struct {
+	Emoji      string
+	SenderID   int64
+	SenderName string
+	FromMe     bool
+	Time       time.Time
+}
+
+// LinkPreview describes a shared Facebook post, reel, video, or external link.
+type LinkPreview struct {
+	URL        string // clean http(s) URL (with Facebook /l.php redirects unwrapped)
+	Title      string // headline or post title
+	Subtitle   string // secondary text, caption snippet, or description
+	Author     string // Facebook page, group, or author name
+	Source     string // site domain or platform label
+	Kind       string // short label e.g. "Facebook post", "Facebook reel", "Shared link"
+	MediaIndex int    // index into Message.Media for the preview thumbnail, or -1 if none
+}
+
 // Message is a text-first view of a message. Media and other content types
 // are shown as a short bracketed placeholder such as "[photo]".
 type Message struct {
@@ -38,6 +58,10 @@ type Message struct {
 	Body string
 	// Media lists photos, stickers, voice clips and other attachments.
 	Media []Media
+	// Reactions lists emoji reactions currently on this message.
+	Reactions []Reaction
+	// Links lists shared link or native Facebook post previews.
+	Links []LinkPreview
 }
 
 // HistoryPage is one page of older messages, oldest first.
@@ -83,11 +107,24 @@ type ReadEvent struct {
 // chats arrived after Connect, or a thread's snippet or unread state updated).
 type ChatsEvent struct{}
 
-func (TypingEvent) isEvent()  {}
-func (MessageEvent) isEvent() {}
-func (StatusEvent) isEvent()  {}
-func (ReadEvent) isEvent()    {}
-func (ChatsEvent) isEvent()   {}
+// ReactionEvent reports a reaction added, changed, or removed on a message.
+// An empty Emoji means the sender removed their reaction.
+type ReactionEvent struct {
+	ChatID     int64
+	MessageID  string
+	SenderID   int64
+	SenderName string
+	FromMe     bool
+	Emoji      string
+	Time       time.Time
+}
+
+func (TypingEvent) isEvent()   {}
+func (MessageEvent) isEvent()  {}
+func (StatusEvent) isEvent()   {}
+func (ReadEvent) isEvent()     {}
+func (ChatsEvent) isEvent()    {}
+func (ReactionEvent) isEvent() {}
 
 // Me is the signed-in user.
 type Me struct {
