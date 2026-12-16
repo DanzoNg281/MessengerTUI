@@ -110,8 +110,14 @@ func (c *Client) RestoreEncryptedHistory(ctx context.Context, pin []byte) error 
 		return err
 	}
 	c.e2eeMu.Lock()
-	identity := c.device.IdentityKey
+	var identity *keys.KeyPair
+	if c.device != nil {
+		identity = c.device.IdentityKey
+	}
 	c.e2eeMu.Unlock()
+	if identity == nil {
+		return errors.New("encrypted device is not initialized")
+	}
 	enrollment, err := virtual.PrepareDevice(backup.ID, history.RegistrationID, identity, epochs)
 	if err != nil {
 		return err
@@ -122,6 +128,9 @@ func (c *Client) RestoreEncryptedHistory(ctx context.Context, pin []byte) error 
 	}
 	c.e2eeMu.Lock()
 	defer c.e2eeMu.Unlock()
+	if c.state == nil {
+		c.state = &State{}
+	}
 	c.state.HistoryDevice = device
 	return saveState(c.paths.StateFile, c.state)
 }

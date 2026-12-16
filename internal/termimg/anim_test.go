@@ -63,4 +63,31 @@ func TestWebPPixelBombAndFrameLimit(t *testing.T) {
 	if len(dec.Frames) != 2 || dec.OrigWidth != 4 || dec.OrigHeight != 4 {
 		t.Fatalf("decoded webp = frames=%d orig=%dx%d, want 2 frames 4x4", len(dec.Frames), dec.OrigWidth, dec.OrigHeight)
 	}
+
+	// Huge chunkLen (0xFFFFFFF0) in ANIM or ANMF must fail cleanly without large allocation.
+	for _, chunkID := range []string{"ANIM", "ANMF"} {
+		bad := append([]byte(nil), []byte("RIFF\xff\xff\xff\xffWEBP")...)
+		bad = append(bad, []byte(chunkID)...)
+		bad = append(bad, 0xf0, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0)
+		if _, err := DecodeWebPReaderWithLimits(bytes.NewReader(bad), 320, 200, 40); err == nil {
+			t.Fatalf("%s chunk with 0xFFFFFFF0 length should fail before allocating", chunkID)
+		}
+	}
+
+	// ANMF header claiming 1x1 while embedded VP8L is 4x4 must be rejected before pixel decode.
+	mismatch := buildTestAnimWebP(4, 4, color.NRGBA{}, []testWebPFrame{
+		{vp8lChunk: staticRedWebP4x4[12:], fw: 1, fh: 1, delayMs: 60},
+	})
+	if _, err := DecodeWebPReaderWithLimits(bytes.NewReader(mismatch), 320, 200, 40); err == nil {
+		t.Fatal("DecodeWebPReaderWithLimits should reject ANMF frame dimensions smaller than VP8L bitstream")
+	}
+
+	// Static WebP uses maxStaticSide while animated WebP uses maxAnimSide.
+	staticDec, err := DecodeWebPReaderWithLimits(bytes.NewReader(staticRedWebP4x4), 3, 2, 10)
+	if err != nil {
+		t.Fatalf("DecodeWebPReaderWithLimits static: %v", err)
+	}
+	if staticDec.Width != 3 || staticDec.OrigWidth != 4 {
+		t.Fatalf("static WebP side=%d orig=%d, want 3 / 4", staticDec.Width, staticDec.OrigWidth)
+	}
 }

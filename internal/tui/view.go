@@ -72,12 +72,12 @@ func (m Model) activeCursor() *tea.Cursor {
 		return c
 	}
 	if m.react != nil {
-		if !m.react.custom {
+		if !m.react.custom || m.react.err != "" {
 			return nil
 		}
 		x, y, w, _ := m.reactionPickerBoxGeometry()
-		cx := min(x+1+ansi.StringWidth("  Custom emoji: "+m.react.customInput), x+w-2)
-		return makeBar(cx, y+5)
+		_, curOff := renderScrolledInput("  Custom emoji: ", m.react.customInput, max(w-3, 6))
+		return makeBar(min(x+1+curOff, x+w-2), y+5)
 	}
 	if m.vrec != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil {
 		return nil
@@ -613,7 +613,7 @@ func (m Model) vnBadgeSegment(padded bool) attachSeg {
 
 func (m Model) attachBarSegments(cw int) []attachSeg {
 	switch {
-	case cw >= 73:
+	case cw >= 74:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
 			{m.st.Dim.Render(" "), ""},
@@ -629,7 +629,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render("  "), ""},
 			m.vnBadgeSegment(true),
 		}
-	case cw >= 63:
+	case cw >= 64:
 		return []attachSeg{
 			{m.st.Accent.Render(Icons.Plus) + " " + m.st.Key.Render(" ^Space "), "palette"},
 			{m.st.Dim.Render(" "), ""},

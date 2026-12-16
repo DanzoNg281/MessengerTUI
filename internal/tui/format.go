@@ -2,9 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -477,12 +479,14 @@ func renderLinkCard(
 
 	var innerLines []string
 	thumbStart := -1
+	thumbLines := 0
 	imgCols, imgRows := 0, 0
 	if att != nil && linkMediaFn != nil {
 		var tl []string
 		tl, imgCols, imgRows = linkMediaFn(msgIdx, lp.MediaIndex, *att, innerLimit)
 		if len(tl) > 0 {
 			thumbStart = len(innerLines)
+			thumbLines = len(tl)
 			for _, l := range tl {
 				if ansi.StringWidth(l) > innerLimit {
 					l = ansi.Truncate(l, innerLimit, "")
@@ -517,6 +521,7 @@ func renderLinkCard(
 		innerLines = append(innerLines, st.Dim.Render(sl))
 	}
 
+	safeHref := sanitizeLinkHref(lp.URL)
 	if lp.URL != "" {
 		urlText := sanitize(lp.URL)
 		firstW := max(innerLimit-2, 4)
@@ -551,8 +556,11 @@ func renderLinkCard(
 			if idx == 0 {
 				prefix = st.Accent.Render(Icons.Link) + " "
 			}
-			linkRendered := ansi.SetHyperlink(lp.URL) + st.Link.Render(chunk) + ansi.ResetHyperlink()
-			innerLines = append(innerLines, prefix+linkRendered)
+			linkText := st.Link.Render(chunk)
+			if safeHref != "" {
+				linkText = ansi.SetHyperlink(safeHref) + linkText + ansi.ResetHyperlink()
+			}
+			innerLines = append(innerLines, prefix+linkText)
 		}
 	}
 
@@ -591,11 +599,11 @@ func renderLinkCard(
 	}
 
 	var lSpan *LinkSpan
-	if lp.URL != "" {
+	if safeHref != "" {
 		lSpan = &LinkSpan{
 			Msg:       msgIdx,
 			LinkIdx:   linkIdx,
-			URL:       lp.URL,
+			URL:       safeHref,
 			StartLine: startLine,
 			Lines:     len(out),
 			Col:       cardCol,
@@ -603,14 +611,22 @@ func renderLinkCard(
 		}
 	}
 	var mSpan *MediaSpan
-	if thumbStart >= 0 && imgCols > 0 && imgRows > 0 {
+	if thumbStart >= 0 && thumbLines > 0 {
+		spanLines := imgRows
+		if spanLines <= 0 {
+			spanLines = thumbLines
+		}
+		spanW := 2 + imgCols
+		if imgCols <= 0 {
+			spanW = cardW
+		}
 		mSpan = &MediaSpan{
 			Msg:       msgIdx,
 			Att:       lp.MediaIndex,
 			StartLine: startLine + thumbStart,
-			Lines:     imgRows,
+			Lines:     spanLines,
 			Col:       cardCol,
-			Width:     2 + imgCols,
+			Width:     spanW,
 			ImgCol:    cardCol + 2,
 			ImgCols:   imgCols,
 			ImgRows:   imgRows,
@@ -636,7 +652,7 @@ func aggregateReactions(raw []meta.Reaction) []reactionGroup {
 	}
 	indexByKey := map[string]int{}
 	for _, r := range raw {
-		e := strings.TrimSpace(r.Emoji)
+		e := sanitize(strings.TrimSpace(r.Emoji))
 		if e == "" {
 			continue
 		}
@@ -800,11 +816,28 @@ func dateSeparator(label string, width int, st Styles) string {
 	return st.DateSep.Render(strings.Repeat("─", left) + label + strings.Repeat("─", right))
 }
 
+func sanitizeLinkHref(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ""
+		}
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return ""
+	}
+	return raw
+}
+
 // sanitize drops control characters and tabs that would break the layout.
 func sanitize(s string) string {
 	s = strings.ReplaceAll(s, "\t", "    ")
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return -1
 		}
 		return r

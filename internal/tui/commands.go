@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -144,6 +145,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		m.closeViewer()
 		m.showHelp, m.showManual = false, false
 		m.picker = nil
+		m.react = nil
 		m.closeGifSearch()
 		if m.gfx != nil {
 			m.gfx.purgePreviews()
@@ -380,8 +382,18 @@ func (m *Model) openSelectedAction(external bool) tea.Cmd {
 
 func (m *Model) openURL(raw string) tea.Cmd {
 	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		m.errText = "Invalid URL"
+		return nil
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			m.errText = "Invalid URL"
+			return nil
+		}
+	}
 	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		m.errText = "Invalid URL"
 		return nil
 	}
@@ -391,7 +403,7 @@ func (m *Model) openURL(raw string) tea.Cmd {
 		if fn != nil {
 			oerr = fn(raw)
 		} else {
-			oerr = media.OpenExternal(raw)
+			oerr = media.OpenExternalURL(raw)
 		}
 		return urlOpenedMsg{url: raw, err: oerr}
 	}
@@ -436,6 +448,7 @@ func (m Model) openPicker(kind pickKind) (Model, tea.Cmd) {
 	}
 	cleanup := m.closeVideo()
 	m.closeGifSearch()
+	m.react = nil
 	if m.gfx != nil {
 		m.gfx.pruneIdlePreviews()
 	}
@@ -516,7 +529,13 @@ func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
 }
 
 func (m Model) handlePickerKeyMsg(msg tea.KeyPressMsg) (Model, tea.Cmd) {
-	return m.handlePickerKeyInput(msg.String(), msg.Text, msg.Mod)
+	if !isExternalTextCommit(msg) && msg.String() == "ctrl+g" {
+		m.picker = nil
+		return m.openGifSearch()
+	}
+	page := max(min(26, m.height-2)-7, 1)
+	chosen, cancel := m.picker.handleKey(msg, page)
+	return m.finishPickerKey(chosen, cancel)
 }
 
 func (m Model) handlePickerKeyInput(k, text string, mod tea.KeyMod) (Model, tea.Cmd) {
@@ -526,6 +545,10 @@ func (m Model) handlePickerKeyInput(k, text string, mod tea.KeyMod) (Model, tea.
 	}
 	page := max(min(26, m.height-2)-7, 1)
 	chosen, cancel := m.picker.keyWithText(k, text, mod, page)
+	return m.finishPickerKey(chosen, cancel)
+}
+
+func (m Model) finishPickerKey(chosen string, cancel bool) (Model, tea.Cmd) {
 	if cancel {
 		m.picker = nil
 		m.gfx.purgePreviews()
@@ -612,6 +635,11 @@ func (m *Model) startVoice() tea.Cmd {
 		m.player = nil
 	}
 	cleanup := m.closeVideo()
+	m.closeViewer()
+	m.showHelp, m.showManual = false, false
+	m.picker = nil
+	m.react = nil
+	m.closeGifSearch()
 	m.resetVN()
 	dir, err := media.CacheDir()
 	if err != nil {

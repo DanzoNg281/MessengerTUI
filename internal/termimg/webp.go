@@ -16,7 +16,10 @@ import (
 	"golang.org/x/image/webp"
 )
 
-const maxWebPSize = 100 << 20
+const (
+	maxWebPSize        = 100 << 20
+	maxWebPInputFrames = 2000
+)
 
 var (
 	fccVP8X = riff.FourCC{'V', 'P', '8', 'X'}
@@ -47,28 +50,40 @@ func putUint24le(b []byte, v uint32) {
 // frames are composited onto a full RGBA canvas, subsampled above MaxGIFFrames
 // while preserving total duration, and shrunk if maxSide > 0.
 func DecodeWebP(path string, maxSide int) (*AnimatedImage, error) {
-	return DecodeWebPWithLimit(path, maxSide, MaxGIFFrames)
+	return DecodeWebPWithLimits(path, maxSide, maxSide, MaxGIFFrames)
 }
 
 // DecodeWebPWithLimit opens path and decodes static or animated WebP images
 // capped to maxSide and maxFrames frames.
 func DecodeWebPWithLimit(path string, maxSide, maxFrames int) (*AnimatedImage, error) {
+	return DecodeWebPWithLimits(path, maxSide, maxSide, maxFrames)
+}
+
+// DecodeWebPWithLimits opens path and decodes static WebPs capped to
+// maxStaticSide or animated WebPs capped to maxAnimSide and maxFrames frames.
+func DecodeWebPWithLimits(path string, maxStaticSide, maxAnimSide, maxFrames int) (*AnimatedImage, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	return DecodeWebPReaderWithLimit(f, maxSide, maxFrames)
+	return DecodeWebPReaderWithLimits(f, maxStaticSide, maxAnimSide, maxFrames)
 }
 
 // DecodeWebPReader decodes a static or animated WebP stream from r.
 func DecodeWebPReader(r io.Reader, maxSide int) (*AnimatedImage, error) {
-	return DecodeWebPReaderWithLimit(r, maxSide, MaxGIFFrames)
+	return DecodeWebPReaderWithLimits(r, maxSide, maxSide, MaxGIFFrames)
 }
 
 // DecodeWebPReaderWithLimit decodes a static or animated WebP stream from r,
 // validating dimensions before canvas allocation and subsampling frames.
 func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedImage, error) {
+	return DecodeWebPReaderWithLimits(r, maxSide, maxSide, maxFrames)
+}
+
+// DecodeWebPReaderWithLimits streams animated WebP frames in two passes so only
+// one full-size frame and the compositing canvas live in memory at a time.
+func DecodeWebPReaderWithLimits(r io.Reader, maxStaticSide, maxAnimSide, maxFrames int) (*AnimatedImage, error) {
 	if r == nil {
 		return nil, errors.New("decode webp: nil reader")
 	}
@@ -96,7 +111,8 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 
 	type rawFrame struct {
 		rect        image.Rectangle
-		img         image.Image
+		fw, fh      int
+		sub         []byte
 		delay       time.Duration
 		disposeToBg bool
 		noBlend     bool
@@ -116,9 +132,12 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 		if err != nil {
 			return nil, fmt.Errorf("decode webp: %w", err)
 		}
+		if uint64(chunkLen) > uint64(len(data)) {
+			return nil, errors.New("decode webp: invalid chunk length")
+		}
 		switch chunkID {
 		case fccVP8X:
-			if chunkLen == 10 {
+			if chunkLen >= 10 {
 				var buf [10]byte
 				if _, err := io.ReadFull(chunkData, buf[:]); err != nil {
 					return nil, fmt.Errorf("decode webp vp8x: %w", err)
@@ -131,8 +150,8 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 			}
 		case fccANIM:
 			if chunkLen >= 6 {
-				buf := make([]byte, chunkLen)
-				if _, err := io.ReadFull(chunkData, buf); err != nil {
+				var buf [6]byte
+				if _, err := io.ReadFull(chunkData, buf[:]); err != nil {
 					return nil, fmt.Errorf("decode webp anim: %w", err)
 				}
 				if buf[3] == 0 {
@@ -144,6 +163,9 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 		case fccANMF:
 			if chunkLen < 16 {
 				return nil, errors.New("decode webp: truncated ANMF chunk")
+			}
+			if len(rawFrames) >= maxWebPInputFrames {
+				return nil, errors.New("decode webp: too many frames")
 			}
 			payload := make([]byte, chunkLen)
 			if _, err := io.ReadFull(chunkData, payload); err != nil {
@@ -161,19 +183,20 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 			disposeToBg := (flags & 0x01) != 0
 			noBlend := (flags & 0x02) != 0
 
-			img, err := decodeANMFFrame(payload[16:], fw, fh)
-			if err != nil {
-				return nil, err
-			}
 			if fx+fw > canvasW {
 				canvasW = fx + fw
 			}
 			if fy+fh > canvasH {
 				canvasH = fy + fh
 			}
+			if err := CheckImageConfig(canvasW, canvasH); err != nil {
+				return nil, fmt.Errorf("decode webp: %w", err)
+			}
 			rawFrames = append(rawFrames, rawFrame{
 				rect:        image.Rect(fx, fy, fx+fw, fy+fh),
-				img:         img,
+				fw:          fw,
+				fh:          fh,
+				sub:         payload[16:],
 				delay:       dur,
 				disposeToBg: disposeToBg,
 				noBlend:     noBlend,
@@ -199,8 +222,8 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 			ob := img.Bounds()
 			origW, origH = ob.Dx(), ob.Dy()
 		}
-		if maxSide > 0 {
-			img = Shrink(img, maxSide)
+		if maxStaticSide > 0 {
+			img = Shrink(img, maxStaticSide)
 		}
 		b := img.Bounds()
 		return &AnimatedImage{
@@ -258,16 +281,21 @@ func DecodeWebPReaderWithLimit(r io.Reader, maxSide, maxFrames int) (*AnimatedIm
 
 	for i := 0; i <= lastKept; i++ {
 		rf := rawFrames[i]
+		frameImg, err := decodeANMFFrame(rf.sub, rf.fw, rf.fh)
+		rawFrames[i].sub = nil
+		if err != nil {
+			return nil, err
+		}
 		op := draw.Over
 		if rf.noBlend {
 			op = draw.Src
 		}
-		draw.Draw(canvas, rf.rect, rf.img, rf.img.Bounds().Min, op)
+		draw.Draw(canvas, rf.rect, frameImg, frameImg.Bounds().Min, op)
 
 		if nextKeep < keepCount && i == keepIdx[nextKeep] {
 			var snap image.Image
-			if maxSide > 0 && (canvasW > maxSide || canvasH > maxSide) {
-				snap = Shrink(canvas, maxSide)
+			if maxAnimSide > 0 && (canvasW > maxAnimSide || canvasH > maxAnimSide) {
+				snap = Shrink(canvas, maxAnimSide)
 			} else {
 				cp := image.NewRGBA(canvasRect)
 				copy(cp.Pix, canvas.Pix)
@@ -310,7 +338,7 @@ func decodeANMFFrame(sub []byte, fw, fh int) (image.Image, error) {
 		id := riff.FourCC{sub[off], sub[off+1], sub[off+2], sub[off+3]}
 		sz := int(binary.LittleEndian.Uint32(sub[off+4 : off+8]))
 		off += 8
-		if sz < 0 || off+sz > len(sub) {
+		if sz < 0 || sz > len(sub)-off {
 			return nil, errors.New("decode webp: invalid ANMF sub-chunk length")
 		}
 		chunk := sub[off : off+sz]
@@ -362,7 +390,19 @@ func decodeANMFFrame(sub []byte, fw, fh int) (image.Image, error) {
 	doc.WriteString("WEBP")
 	doc.Write(body.Bytes())
 
-	img, err := webp.Decode(&doc)
+	rawDoc := doc.Bytes()
+	cfg, err := webp.DecodeConfig(bytes.NewReader(rawDoc))
+	if err != nil {
+		return nil, fmt.Errorf("decode webp frame config: %w", err)
+	}
+	if err := CheckImageConfig(cfg.Width, cfg.Height); err != nil {
+		return nil, fmt.Errorf("decode webp frame: %w", err)
+	}
+	if cfg.Width > fw || cfg.Height > fh {
+		return nil, fmt.Errorf("decode webp frame: bitstream %dx%d exceeds ANMF %dx%d", cfg.Width, cfg.Height, fw, fh)
+	}
+
+	img, err := webp.Decode(bytes.NewReader(rawDoc))
 	if err != nil {
 		return nil, fmt.Errorf("decode webp frame: %w", err)
 	}

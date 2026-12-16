@@ -3,6 +3,7 @@ package meta
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -86,7 +87,13 @@ func (m Media) Downloadable() bool {
 func plainMedia(kind MediaKind, fbid, url, mime string, w, h, durMs int64, name string) Media {
 	key := "fb:" + fbid
 	if fbid == "" {
-		key = "fburl:" + strings.SplitN(url, "?", 2)[0]
+		base, query, hasQuery := strings.Cut(url, "?")
+		if hasQuery && strings.HasSuffix(base, "/safe_image.php") && query != "" {
+			sum := sha256.Sum256([]byte(url))
+			key = "fburl:" + base + "#" + hex.EncodeToString(sum[:8])
+		} else {
+			key = "fburl:" + base
+		}
 	}
 	return Media{Kind: kind, MimeType: mime, Width: int(w), Height: int(h), Duration: time.Duration(durMs) * time.Millisecond, FileName: name, key: key, url: url}
 }

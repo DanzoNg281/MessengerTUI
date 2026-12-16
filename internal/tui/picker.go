@@ -204,7 +204,7 @@ func (p *picker) handleKey(msg tea.KeyPressMsg, page int) (chosen string, cancel
 				p.complete = nil
 				return "", false
 			}
-			if len([]rune(msg.Text)) > 1 || (msg.Text != ":" && msg.Text != "~") {
+			if isExternalTextCommit(msg) || len([]rune(msg.Text)) > 1 || (msg.Text != ":" && msg.Text != "~") {
 				p.err = ""
 				p.filter += ins
 				p.sel = 0

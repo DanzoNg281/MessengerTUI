@@ -44,6 +44,7 @@ const (
 	gfxSyncInterval      = 30 * time.Millisecond // non-starving throttle interval for graphics sync
 	gfxSettleDelay       = 25 * time.Millisecond // trailing settle threshold after recent layout change
 	maxKittyPayloadCache = 24
+	maxKittyPayloadBytes = 8 << 20
 	maxSixelCropCache    = 16
 )
 
@@ -888,7 +889,7 @@ func decodeImageSized(path string, maxPhotoSide, maxGIFSide, maxGIFFrames int) (
 	}
 	isWebPHdr := hasWebPHeader(path)
 	if isWebPHdr || strings.EqualFold(filepath.Ext(path), ".webp") {
-		anim, err := termimg.DecodeWebPWithLimit(path, maxGIFSide, maxGIFFrames)
+		anim, err := termimg.DecodeWebPWithLimits(path, maxPhotoSide, maxGIFSide, maxGIFFrames)
 		if err == nil && anim != nil && len(anim.Frames) > 0 {
 			ow, oh := anim.OrigWidth, anim.OrigHeight
 			if ow <= 0 || oh <= 0 {
@@ -898,7 +899,7 @@ func decodeImageSized(path string, maxPhotoSide, maxGIFSide, maxGIFFrames int) (
 			if len(anim.Frames) > 1 {
 				return anim.Frames[0].Image, anim.Frames, ow, oh, nil
 			}
-			return termimg.Shrink(anim.Frames[0].Image, maxPhotoSide), nil, ow, oh, nil
+			return anim.Frames[0].Image, nil, ow, oh, nil
 		}
 		if isWebPHdr {
 			return nil, nil, 0, 0, fmt.Errorf("can't decode image: %w", err)
@@ -973,7 +974,7 @@ func (m *Model) requestMedia(md meta.Media, then string) tea.Cmd {
 }
 
 func (m Model) blocksMediaAutoAction(then string) bool {
-	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.showHelp || m.showManual {
+	if m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.react != nil || m.showHelp || m.showManual {
 		return true
 	}
 	if m.video != nil && then != "video" {
@@ -1014,7 +1015,7 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	e.state, e.path = mediaReady, msg.path
+	e.state, e.err, e.path = mediaReady, nil, msg.path
 	e.lastUsed = m.gfx.nextTouch()
 	if msg.origW > 0 && msg.origH > 0 {
 		e.origW, e.origH = msg.origW, msg.origH
@@ -1023,10 +1024,15 @@ func (m Model) handleMediaReady(msg mediaReadyMsg) (Model, tea.Cmd) {
 		e.isThumb = true
 	}
 	if msg.img != nil && msg.img != e.img {
+		m.gfx.freeEntryKitty(e)
 		e.img = msg.img
 		e.blocks = nil
 		e.sixel = nil
+		e.sixing = nil
+		e.sixelCrop = nil
+		e.sixingCrop = nil
 		e.kittyPNG = nil
+		e.kittyEncoding = nil
 		e.imgGen++
 	}
 	if msg.videoInfo != nil {
@@ -1924,6 +1930,7 @@ func (m Model) kittyEncodeCmd(p placement, frame int) tea.Cmd {
 	if frame >= 0 && frame < len(e.kittyPNG) && len(e.kittyPNG[frame]) > 0 {
 		prePNG = e.kittyPNG[frame]
 		e.kittyPNG[frame] = nil
+		e.byteSize = estimateEntryBytes(e)
 	}
 	return func() tea.Msg {
 		if len(prePNG) > 0 {
@@ -1935,6 +1942,9 @@ func (m Model) kittyEncodeCmd(p placement, frame int) tea.Cmd {
 }
 
 func (m Model) handleKittyEncoded(msg kittyEncodedMsg) (Model, tea.Cmd) {
+	if m.gfx == nil || !m.gfx.kittyEncoding[msg.id] {
+		return m, nil
+	}
 	delete(m.gfx.kittyEncoding, msg.id)
 	if msg.err != nil || msg.seq == "" {
 		if m.gfx.kittyFailed == nil {
@@ -1949,23 +1959,31 @@ func (m Model) handleKittyEncoded(msg kittyEncodedMsg) (Model, tea.Cmd) {
 	if m.gfx.kittyPayloads == nil {
 		m.gfx.kittyPayloads = map[uint32]string{}
 	}
-	if len(m.gfx.kittyPayloads) >= maxKittyPayloadCache {
-		keep := map[uint32]bool{}
-		for _, p := range m.placements(m.visibleMedia()) {
-			e := m.lookupPlacementEntry(p.key)
-			if e == nil {
-				continue
-			}
-			keep[m.gfx.kittyIDForFrame(e, p.frame)] = true
-			if e.animated() && len(e.frames) > 0 {
-				keep[m.gfx.kittyIDForFrame(e, (p.frame+1)%len(e.frames))] = true
-			}
+	keep := map[uint32]bool{}
+	for _, p := range m.placements(m.visibleMedia()) {
+		e := m.lookupPlacementEntry(p.key)
+		if e == nil {
+			continue
 		}
-		for k := range m.gfx.kittyPayloads {
+		keep[m.gfx.kittyIDForFrame(e, p.frame)] = true
+		if e.animated() && len(e.frames) > 0 {
+			keep[m.gfx.kittyIDForFrame(e, (p.frame+1)%len(e.frames))] = true
+		}
+	}
+	var payloadBytes int
+	for _, v := range m.gfx.kittyPayloads {
+		payloadBytes += len(v)
+	}
+	if len(m.gfx.kittyPayloads) >= maxKittyPayloadCache || payloadBytes+len(msg.seq) > maxKittyPayloadBytes {
+		for k, v := range m.gfx.kittyPayloads {
 			if !keep[k] {
 				delete(m.gfx.kittyPayloads, k)
+				payloadBytes -= len(v)
 			}
 		}
+	}
+	if payloadBytes+len(msg.seq) > maxKittyPayloadBytes && !keep[msg.id] {
+		return m, nil
 	}
 	m.gfx.kittyPayloads[msg.id] = msg.seq
 	return m, nil

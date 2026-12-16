@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/armadilloutil"
@@ -22,11 +23,21 @@ var httpURLFindRe = regexp.MustCompile(`(?i)https?://[^\s<>"'\]\)]+`)
 
 func hasControlChars(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return true
 		}
 	}
 	return false
+}
+
+func safeURLSegment(s string, allowSlash bool) string {
+	if s == "" || hasControlChars(s) || strings.ContainsAny(s, " \t\r\n?#\\") {
+		return ""
+	}
+	if !allowSlash && strings.ContainsRune(s, '/') {
+		return ""
+	}
+	return s
 }
 
 func isHTTPURL(raw string) bool {
@@ -111,10 +122,7 @@ func convertFBSchemeURL(u *url.URL) string {
 	host := strings.ToLower(u.Host)
 	path := strings.Trim(u.Path, "/")
 	safeSeg := func(s string) string {
-		if s == "" || strings.ContainsAny(s, " \t\r\n?#") {
-			return ""
-		}
-		return s
+		return safeURLSegment(s, true)
 	}
 	switch host {
 	case "reel", "reels":
@@ -378,18 +386,33 @@ func plainXMAsOf(wm *table.WrappedMessage, mediaOut *[]Media) ([]LinkPreview, []
 
 		mediaIdx := -1
 		if !wm.IsUnsent {
-			imgURL := firstNonEmpty(att.PreviewUrlLarge, att.PreviewUrl, att.ImageUrl, att.PreviewUrlFallback, att.ImageUrlFallback, bloksImg)
-			if isHTTPURL(imgURL) {
+			cands := []string{att.PreviewUrlLarge, att.PreviewUrl, att.ImageUrl, att.PreviewUrlFallback, att.ImageUrlFallback, bloksImg}
+			var primary, fallback string
+			for _, cand := range cands {
+				if !isHTTPURL(cand) || checkAttachmentURL(cand) != nil {
+					continue
+				}
+				if primary == "" {
+					primary = cand
+				} else if cand != primary && fallback == "" {
+					fallback = cand
+				}
+			}
+			if primary == "" {
+				primary = firstNonEmpty(att.PreviewUrlLarge, att.PreviewUrl, att.ImageUrl, att.PreviewUrlFallback, att.ImageUrlFallback, bloksImg)
+			}
+			if isHTTPURL(primary) {
 				md := plainMedia(
 					MediaImage,
 					att.AttachmentFbid,
-					imgURL,
+					primary,
 					firstNonEmpty(att.PreviewUrlMimeType, "image/jpeg"),
 					att.PreviewWidth,
 					att.PreviewHeight,
 					0,
 					"",
 				)
+				md.fallbackURL = fallback
 				*mediaOut = append(*mediaOut, md)
 				mediaIdx = len(*mediaOut) - 1
 			}
@@ -558,8 +581,8 @@ func armadilloExtendedContent(ecm *waArmadilloXMA.ExtendedContentMessage) (text,
 		resolved = bloksURL
 	}
 	if resolved == "" {
-		tid := strings.TrimSpace(ecm.GetTargetID())
-		uname := strings.TrimSpace(ecm.GetTargetUsername())
+		tid := safeURLSegment(strings.TrimSpace(ecm.GetTargetID()), false)
+		uname := safeURLSegment(strings.TrimSpace(ecm.GetTargetUsername()), false)
 		switch {
 		case isArmadilloFacebookTarget(tt) && tid != "":
 			switch tt {
@@ -576,6 +599,9 @@ func armadilloExtendedContent(ecm *waArmadilloXMA.ExtendedContentMessage) (text,
 			resolved = "https://www.facebook.com/" + uname
 		case isArmadilloInstagramTarget(tt) && uname != "":
 			resolved = "https://www.instagram.com/" + uname + "/"
+		}
+		if resolved != "" {
+			resolved = cleanShareURL(resolved)
 		}
 	}
 

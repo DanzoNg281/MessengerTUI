@@ -473,7 +473,7 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	for _, r := range reads {
 		c.emit(r)
 	}
-	if !initial && chatsChanged && len(live) == 0 && len(reads) == 0 && len(reactions) == 0 {
+	if !initial && chatsChanged && len(live) == 0 && len(reads) == 0 {
 		c.emit(ChatsEvent{})
 	}
 }

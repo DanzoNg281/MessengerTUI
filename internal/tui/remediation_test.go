@@ -429,3 +429,271 @@ func TestIMEUXPalettePickerLayoutScrollAndViewerNav(t *testing.T) {
 		t.Fatalf("sixelReadyMsg failed to prune old size or recount byteSize: %+v bytes=%d", se.sixel, se.byteSize)
 	}
 }
+
+func TestPostMergeLinkPreviewThumbnailDeadlockAndSanitization(t *testing.T) {
+	// 1. Unloaded and evicted LinkPreview thumbnails emit a MediaSpan so visibleMedia finds them
+	//    (and ModeOff suppresses thumbnail placeholders and visibleMedia entries).
+	m := testModel(100, 30, termimg.ModeBlocks)
+	ch := m.chats[0]
+	m.openID = ch.ID
+	thumb := meta.Media{Kind: meta.MediaImage, FileName: "preview-thumb.jpg", MimeType: "image/jpeg"}
+	st := m.state(ch.ID)
+	st.loaded = true
+	st.msgs = []meta.Message{{
+		ID:         "m-lp",
+		SenderID:   2,
+		SenderName: "Alice",
+		Time:       ts("2026-12-16 10:00"),
+		Media:      []meta.Media{thumb},
+		Links: []meta.LinkPreview{{
+			URL:        "https://example.com/post\u009d",
+			Title:      "Title\x1b[31m\u009b",
+			Kind:       "Shared link",
+			MediaIndex: 0,
+		}},
+		Reactions: []meta.Reaction{{
+			Emoji:      "👍\x1b[31m\x07\u009b",
+			SenderID:   2,
+			SenderName: "Alice\u009d",
+			Time:       ts("2026-12-16 10:00"),
+		}},
+	}}
+
+	layout := RenderMessagesLayout(st.msgs, 80, ts("2026-12-16 10:00"), m.st, RenderOpts{
+		LinkMedia: func(_, _ int, _ meta.Media, _ int) ([]string, int, int) {
+			return []string{"▣ loading preview…"}, 0, 0
+		},
+	})
+	if len(layout.Media) != 1 || layout.Media[0].Msg != 0 || layout.Media[0].Att != 0 || layout.Media[0].Lines != 1 {
+		t.Fatalf("unloaded link preview thumbnail missing from RenderMessagesLayout Media: %+v", layout.Media)
+	}
+	pe := m.gfx.entry(mediaKey(thumb))
+	pe.state = mediaReady
+	pe.img = testImg(40, 20)
+	if vis := m.visibleMedia(); len(vis) != 1 || mediaKey(vis[0].md) != mediaKey(thumb) {
+		t.Fatalf("loaded link preview thumbnail missing from visibleMedia(): %+v", vis)
+	}
+	rendered := m.render()
+	if strings.ContainsAny(rendered, "\x07\u009b\u009d") || strings.Contains(rendered, "\x1b]8;;") {
+		t.Fatalf("C0/C1 controls or invalid OSC-8 leaked into rendered link card or reaction pill: %q", rendered)
+	}
+	if cmd := m.openURL("https://:80"); cmd != nil {
+		t.Fatal("openURL accepted empty-hostname URL https://:80")
+	}
+
+	// Simulate ModeOff -> thumbnail skipped from link card & visibleMedia even if cached in gfx.entries.
+	mOff := testModel(100, 30, termimg.ModeOff)
+	mOff.openID = ch.ID
+	mOff.state(ch.ID).loaded = true
+	mOff.state(ch.ID).msgs = st.msgs
+	mOff.gfx.entries[mediaKey(thumb)] = pe
+	if tl, tc, tr := mOff.linkPreviewMediaLines(thumb, 40); len(tl) != 0 || tc != 0 || tr != 0 {
+		t.Fatalf("ModeOff linkPreviewMediaLines = (%v, %d, %d), want empty", tl, tc, tr)
+	}
+	if visOff := mOff.visibleMedia(); len(visOff) != 0 {
+		t.Fatalf("ModeOff should suppress link preview visibleMedia, got %+v", visOff)
+	}
+}
+
+func TestPostMergeIMEKeyExtendedAndOverlayStacking(t *testing.T) {
+	m := testModel(100, 30, termimg.ModeOff)
+	ch := m.chats[0]
+	m.openID = ch.ID
+	st := m.state(ch.ID)
+	st.loaded = true
+	st.msgs = []meta.Message{{ID: "m1", SenderID: 2, SenderName: "Lan", Text: "hi", Time: ts("2026-12-16 10:00")}}
+	_ = m.setFocus(focusCompose)
+
+	// External IME multi-rune commit matching key names ("enter", "f2", "ctrl+c", "up") must insert literals cleanly.
+	for _, word := range []string{"enter", " ", "f2", " ", "ctrl+c", " ", "up"} {
+		res, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyExtended, Text: word})
+		m = res.(Model)
+	}
+	if m.pal != nil || m.compose.Value() != "enter f2 ctrl+c up" {
+		t.Fatalf("external IME compose = %q (pal=%v), want literal words and nil palette", m.compose.Value(), m.pal != nil)
+	}
+
+	// Same protection in sidebar filter, picker (filter & typing), gif search, palette, and reaction custom input.
+	res, _ := m.handleKey(tea.KeyPressMsg{Code: tea.KeyEscape})
+	m = res.(Model)
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: '/', Text: "/"})
+	m = res.(Model)
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "enter"})
+	m = res.(Model)
+	if !m.filtering || m.filter.Value() != "enter" {
+		t.Fatalf("external IME filter = %q (filtering=%v)", m.filter.Value(), m.filtering)
+	}
+	m.exitFilter()
+
+	m.lastDir[pickFile] = t.TempDir()
+	m, _ = m.openPicker(pickFile)
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "esc"})
+	m = res.(Model)
+	if m.picker == nil || m.picker.filter != "esc" {
+		t.Fatalf("external IME picker filter = %+v, want filter=%q", m.picker, "esc")
+	}
+	m.picker = nil
+
+	// Also verify picker path-typing mode and palette against KeyExtended key-name strings.
+	m, _ = m.openPicker(pickFile)
+	m.picker.typing = true
+	m.picker.input = ""
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "enter"})
+	m = res.(Model)
+	if m.picker == nil || m.picker.input != "enter" {
+		t.Fatalf("external IME picker typing = %+v", m.picker)
+	}
+	m.picker = nil
+
+	m, _ = m.openPalette()
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "esc"})
+	m = res.(Model)
+	if m.pal == nil || m.pal.query != "esc" {
+		t.Fatalf("external IME palette = %+v, want query=%q", m.pal, "esc")
+	}
+	m.pal = nil
+
+	m, _ = m.openGifSearch()
+	res, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "tab"})
+	m = res.(Model)
+	if m.gif == nil || m.gif.input.Value() != "tab" {
+		t.Fatalf("external IME gif input = %q (gif=%v), want %q", func() string {
+			if m.gif == nil {
+				return "<nil>"
+			}
+			return m.gif.input.Value()
+		}(), m.gif != nil, "tab")
+	}
+	m.closeGifSearch()
+
+	// Reaction custom input: KeyExtended "enter", shift+backspace, ctrl+h, 16-rune cap, scrolled cursor, nil cursor on err, z-order.
+	m, _ = m.openReactionPicker(&st.msgs[0])
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyTab})
+	m = res.(Model)
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyExtended, Text: "enter"})
+	m = res.(Model)
+	if m.react == nil || m.react.customInput != "enter" {
+		t.Fatalf("reaction custom KeyExtended = %+v", m.react)
+	}
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyBackspace, Mod: tea.ModShift})
+	m = res.(Model)
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: 'h', Mod: tea.ModCtrl})
+	m = res.(Model)
+	if m.react.customInput != "ent" {
+		t.Fatalf("shift+backspace/ctrl+h in react custom = %q, want %q", m.react.customInput, "ent")
+	}
+	res, _ = m.Update(tea.PasteMsg{Content: strings.Repeat("🔥", 30)})
+	m = res.(Model)
+	if len([]rune(m.react.customInput)) != maxCustomEmojiRunes {
+		t.Fatalf("react customInput rune len = %d, want cap %d", len([]rune(m.react.customInput)), maxCustomEmojiRunes)
+	}
+	if m.blocksMediaAutoAction("view") != true {
+		t.Fatal("blocksMediaAutoAction should block viewer auto-open while m.react != nil")
+	}
+	m.react.customInput = ""
+	res, _ = m.handleKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m = res.(Model)
+	if c := m.activeCursor(); c != nil || m.react.err == "" {
+		t.Fatalf("reaction picker error should hide cursor, got cursor=%+v err=%q", c, m.react.err)
+	}
+
+	// Opening palette on top of m.react routes clicks to palette first (not hidden m.react).
+	_, rects, _, _, _, _ := m.reactionPickerLayout()
+	reacted := false
+	m.reactFn = func(context.Context, meta.Chat, meta.Message, string) error {
+		reacted = true
+		return nil
+	}
+	m, _ = m.openPalette()
+	px, py, _, _ := m.paletteBoxGeometry()
+	res, _ = m.handleClick(tea.MouseClickMsg{X: px - 1, Y: py, Button: tea.MouseLeft})
+	m = res.(Model)
+	if m.pal == nil || m.react == nil {
+		t.Fatalf("click outside palette dismissed overlay unexpectedly: pal=%v react=%v", m.pal != nil, m.react != nil)
+	}
+	res, reactCmd := m.handleClick(tea.MouseClickMsg{X: rects[0].col, Y: rects[0].row, Button: tea.MouseLeft})
+	m = res.(Model)
+	if reactCmd != nil {
+		_ = reactCmd()
+	}
+	if reacted {
+		t.Fatal("palette z-order failed to shield underlying react button click")
+	}
+}
+
+func TestPostMergeKittyBudgetCacheAndAttachWidths(t *testing.T) {
+	// Stale kittyEncodedMsg (not in kittyEncoding) is ignored, and payload byte budget is enforced.
+	mk := testModel(100, 30, termimg.ModeKitty)
+	ch := mk.chats[0]
+	mk.openID = ch.ID
+	gifMD := meta.Media{Kind: meta.MediaGIF, FileName: "loop.gif"}
+	mst := mk.state(ch.ID)
+	mst.loaded = true
+	mst.msgs = []meta.Message{{ID: "mg", SenderName: "Lan", Media: []meta.Media{gifMD}, Time: ts("2026-12-16 09:00")}}
+	ge := mk.gfx.entry(mediaKey(gifMD))
+	ge.state = mediaReady
+	ge.img = testImg(32, 32)
+	ge.frames = []termimg.Frame{{Image: testImg(32, 32)}, {Image: testImg(32, 32)}}
+
+	// Unlisted/evicted encode completion must not populate kittyPayloads.
+	mk, _ = mk.handleKittyEncoded(kittyEncodedMsg{id: 999, seq: "stale-seq"})
+	if mk.gfx.kittyPayloads[999] != "" {
+		t.Fatal("stale kittyEncodedMsg leaked into kittyPayloads")
+	}
+	// Oversized unpinned payload > maxKittyPayloadBytes is dropped.
+	mk.gfx.kittyEncoding[777] = true
+	mk, _ = mk.handleKittyEncoded(kittyEncodedMsg{id: 777, seq: strings.Repeat("x", maxKittyPayloadBytes+1)})
+	if mk.gfx.kittyPayloads[777] != "" {
+		t.Fatal("oversized unpinned kitty payload should be dropped")
+	}
+
+	// Kitty chat render cache must NOT invalidate when only GIF frameIdx advances.
+	_ = mk.render()
+	callsBefore := mk.gfx.renderCalls
+	ge.frameIdx = 1
+	_ = mk.render()
+	if mk.gfx.renderCalls != callsBefore {
+		t.Fatalf("Kitty GIF tick invalidated chatRenderCache: renderCalls %d -> %d", callsBefore, mk.gfx.renderCalls)
+	}
+
+	// ModeBlocks DOES still advance render on GIF frameIdx.
+	mb := testModel(100, 30, termimg.ModeBlocks)
+	mb.openID = ch.ID
+	mb.state(ch.ID).loaded = true
+	mb.state(ch.ID).msgs = mst.msgs
+	be := mb.gfx.entry(mediaKey(gifMD))
+	be.state = mediaReady
+	be.img = testImg(32, 32)
+	be.frames = ge.frames
+	_ = mb.render()
+	bCalls := mb.gfx.renderCalls
+	be.frameIdx = 1
+	_ = mb.render()
+	if mb.gfx.renderCalls != bCalls+1 {
+		t.Fatalf("ModeBlocks GIF tick failed to update chatRenderCache: renderCalls %d -> %d", bCalls, mb.gfx.renderCalls)
+	}
+
+	// Attach bar must never overflow cw across supported widths 60..130 in off, telex, and vni modes.
+	for _, mode := range []string{"off", "telex", "vni"} {
+		mw := testModel(100, 30, termimg.ModeOff)
+		mw.applyVietnameseConfig(mode)
+		for w := 60; w <= 130; w++ {
+			mw.width, mw.height = w, 24
+			mw.layout()
+			cw := mw.contentWidth()
+			if got := ansi.StringWidth(mw.renderAttachBar(cw)); got > cw {
+				t.Fatalf("attach bar overflow at width=%d cw=%d mode=%s: got %d", w, cw, mode, got)
+			}
+		}
+	}
+
+	// Failed multiline sentMsg restores value AND syncs compose height.
+	ms := testModel(100, 30, termimg.ModeOff)
+	ms.openID = ch.ID
+	ms.sending = 1
+	res, _ := ms.update(sentMsg{chat: ch, text: "line1\nline2\nline3", err: fmt.Errorf("net down")})
+	ms = res.(Model)
+	if ms.compose.Height() < 3 {
+		t.Fatalf("failed multiline restore did not sync compose height: height=%d", ms.compose.Height())
+	}
+}

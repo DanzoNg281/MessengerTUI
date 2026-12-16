@@ -706,7 +706,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.emoji == "" {
 			m.notice = "Removed reaction"
 		} else {
-			m.notice = "Reacted " + msg.emoji
+			m.notice = "Reacted " + sanitize(msg.emoji)
 		}
 		return m, nil
 
@@ -737,6 +737,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				if msg.chat.ID == m.openID && strings.TrimSpace(m.compose.Value()) == "" {
 					m.resetVN()
 					m.compose.SetValue(msg.text)
+					m.compose.CursorEnd()
+					m.syncComposeHeight()
 				} else if msg.chat.ID != 0 {
 					st := m.state(msg.chat.ID)
 					if strings.TrimSpace(st.draft) == "" {
@@ -817,7 +819,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			text := strings.TrimSpace(sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " ")))
 			if text != "" {
 				m.react.custom = true
-				m.react.customInput += text
+				m.react.customInput = appendCustomEmoji(m.react.customInput, text)
 				m.react.err = ""
 			}
 			return m, nil
@@ -1140,6 +1142,7 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 		}
 		m.selMsg = ""
 		m.selAtt = ""
+		m.react = nil
 		m.closeViewer()
 	}
 	hadUnread := ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0
@@ -1357,6 +1360,14 @@ func (m *Model) routeVNKey(
 	cursorCol int,
 	apply func(tea.Msg) tea.Cmd,
 ) tea.Cmd {
+	if isExternalTextCommit(msg) {
+		m.resetVN()
+		text := sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Text, "\r\n", " "), "\n", " "))
+		if text == "" {
+			return nil
+		}
+		return apply(tea.PasteMsg{Content: text})
+	}
 	if !m.vnActive {
 		m.resetVN()
 		return apply(msg)
@@ -1431,17 +1442,18 @@ func (m *Model) updateGifInputKey(ti textinput.Model, msg tea.KeyPressMsg) (text
 
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
-	if k == "ctrl+c" {
+	extCommit := isExternalTextCommit(msg)
+	if !extCommit && k == "ctrl+c" {
 		return m, m.quit()
 	}
 	if m.tooSmall() {
-		if k == "q" {
+		if !extCommit && k == "q" {
 			return m, m.quit()
 		}
 		return m, nil
 	}
 	if m.fatal != "" {
-		if k == "q" || k == "esc" {
+		if !extCommit && (k == "q" || k == "esc") {
 			return m, m.quit()
 		}
 		return m, nil
@@ -1451,7 +1463,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	// Leader key: Ctrl+Space (Konsole sends NUL, decoded as ctrl+space) or F2.
-	if k == "ctrl+space" || k == "ctrl+@" || k == "f2" {
+	if !extCommit && (k == "ctrl+space" || k == "ctrl+@" || k == "f2") {
 		if m.pal != nil {
 			m.pal = nil
 			return m, nil
@@ -1542,45 +1554,49 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	switch k {
-	case "ctrl+r":
-		return m, m.startVoice()
-	case "ctrl+f":
-		return m.openPicker(pickPhoto)
-	case "ctrl+g":
-		return m.openGifSearch()
-	case "ctrl+\\":
-		m.toggleVietnamese()
-		return m, nil
+	if !extCommit {
+		switch k {
+		case "ctrl+r":
+			return m, m.startVoice()
+		case "ctrl+f":
+			return m.openPicker(pickPhoto)
+		case "ctrl+g":
+			return m.openGifSearch()
+		case "ctrl+\\":
+			m.toggleVietnamese()
+			return m, nil
+		}
 	}
 
 	if m.filtering {
-		switch k {
-		case "esc":
-			m.resetVN()
-			m.filtering = false
-			m.filter.SetValue("")
-			m.filter.Blur()
-			m.rebuildRows()
-			return m, nil
-		case "enter":
-			if m.sel < len(m.rows) && !m.rows[m.sel].header {
-				ch := m.rows[m.sel].chat
+		if !extCommit {
+			switch k {
+			case "esc":
 				m.resetVN()
 				m.filtering = false
 				m.filter.SetValue("")
 				m.filter.Blur()
-				cmd := m.activate(ch)
 				m.rebuildRows()
-				return m, tea.Batch(cmd, m.setFocus(focusCompose))
+				return m, nil
+			case "enter":
+				if m.sel < len(m.rows) && !m.rows[m.sel].header {
+					ch := m.rows[m.sel].chat
+					m.resetVN()
+					m.filtering = false
+					m.filter.SetValue("")
+					m.filter.Blur()
+					cmd := m.activate(ch)
+					m.rebuildRows()
+					return m, tea.Batch(cmd, m.setFocus(focusCompose))
+				}
+				return m, nil
+			case "up", "ctrl+k", "ctrl+p":
+				m.moveSel(-1)
+				return m, nil
+			case "down", "ctrl+j", "ctrl+n":
+				m.moveSel(1)
+				return m, nil
 			}
-			return m, nil
-		case "up", "ctrl+k", "ctrl+p":
-			m.moveSel(-1)
-			return m, nil
-		case "down", "ctrl+j", "ctrl+n":
-			m.moveSel(1)
-			return m, nil
 		}
 		var cmd tea.Cmd
 		m.filter, cmd = m.updateFilterKey(m.filter, msg)
@@ -1588,24 +1604,37 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
-	switch k {
-	case "tab":
-		return m, m.setFocus((m.focus + 1) % 3)
-	case "shift+tab":
-		return m, m.setFocus((m.focus + 2) % 3)
+	if !extCommit {
+		switch k {
+		case "tab":
+			return m, m.setFocus((m.focus + 1) % 3)
+		case "shift+tab":
+			return m, m.setFocus((m.focus + 2) % 3)
+		}
 	}
 
 	if m.focus == focusCompose {
-		switch k {
-		case "esc":
-			return m, m.setFocus(focusSidebar)
-		case "enter":
-			text := strings.TrimSpace(m.compose.Value())
-			ch, ok := m.openChat()
-			if text == "" || !ok || m.client == nil {
-				return m, nil
-			}
-			if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
+		if !extCommit {
+			switch k {
+			case "esc":
+				return m, m.setFocus(focusSidebar)
+			case "enter":
+				text := strings.TrimSpace(m.compose.Value())
+				ch, ok := m.openChat()
+				if text == "" || !ok || m.client == nil {
+					return m, nil
+				}
+				if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
+					if ch.Encrypted && m.enc != connUp {
+						m.errText = "Encrypted chats aren't connected yet; try again in a moment."
+						return m, nil
+					}
+					m.compose.Reset()
+					m.state(ch.ID).draft = ""
+					m.syncComposeHeight()
+					m.resetVN()
+					return m, m.sendImageCmd(path)
+				}
 				if ch.Encrypted && m.enc != connUp {
 					m.errText = "Encrypted chats aren't connected yet; try again in a moment."
 					return m, nil
@@ -1614,24 +1643,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.state(ch.ID).draft = ""
 				m.syncComposeHeight()
 				m.resetVN()
-				return m, m.sendImageCmd(path)
+				m.sending++
+				return m, m.sendCmd(ch, text)
+			case "pgup":
+				m.resetVN()
+				return m, m.scroll(m.msgAreaHeight() - 1)
+			case "pgdown":
+				m.resetVN()
+				return m, m.scroll(-(m.msgAreaHeight() - 1))
 			}
-			if ch.Encrypted && m.enc != connUp {
-				m.errText = "Encrypted chats aren't connected yet; try again in a moment."
-				return m, nil
-			}
-			m.compose.Reset()
-			m.state(ch.ID).draft = ""
-			m.syncComposeHeight()
-			m.resetVN()
-			m.sending++
-			return m, m.sendCmd(ch, text)
-		case "pgup":
-			m.resetVN()
-			return m, m.scroll(m.msgAreaHeight() - 1)
-		case "pgdown":
-			m.resetVN()
-			return m, m.scroll(-(m.msgAreaHeight() - 1))
 		}
 		var cmd tea.Cmd
 		m.compose, cmd = m.updateComposeKey(m.compose, msg)
@@ -1896,9 +1916,6 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	if m.fatal != "" || m.tooSmall() || m.liveRecordingActive() {
 		return m, nil
 	}
-	if m.react != nil {
-		return m.handleReactionPickerClick(msg)
-	}
 	if msg.Button != tea.MouseLeft && msg.Button != tea.MouseRight {
 		return m, nil
 	}
@@ -1916,6 +1933,12 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.gif != nil {
 		return m.handleGifClick(msg)
+	}
+	if m.vrec != nil {
+		return m, nil
+	}
+	if m.react != nil {
+		return m.handleReactionPickerClick(msg)
 	}
 	if m.overlayOpen() {
 		return m, nil
@@ -2270,7 +2293,7 @@ func (m Model) messageLinesLayout(ch meta.Chat, st *chatState) ([]string, Render
 }
 
 func nextRenderExpiry(msgs []meta.Message, now time.Time) time.Time {
-	loc := now.Location()
+	loc := time.Local
 	y, mo, d := now.In(loc).Date()
 	until := time.Date(y, mo, d+1, 0, 0, 0, 0, loc)
 	for i := range msgs {
@@ -2363,7 +2386,9 @@ func (m Model) hashChatMessages(msgs []meta.Message) uint64 {
 					h = fnvMixUint64(h, e.imgGen)
 					h = fnvMixUint64(h, uint64(e.origW))
 					h = fnvMixUint64(h, uint64(e.origH))
-					h = fnvMixUint64(h, uint64(e.currentFrameIdx()))
+					if m.gfx.caps.Mode == termimg.ModeBlocks {
+						h = fnvMixUint64(h, uint64(e.currentFrameIdx()))
+					}
 					h = fnvMixBool(h, e.img != nil)
 					if e.img != nil {
 						b := e.img.Bounds()

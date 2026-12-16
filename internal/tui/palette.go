@@ -101,9 +101,14 @@ func isCommittedTextKey(msg tea.KeyPressMsg) bool {
 	return true
 }
 
+func isExternalTextCommit(msg tea.KeyPressMsg) bool {
+	return msg.Code == tea.KeyExtended && msg.Text != "" && msg.Mod&(tea.ModCtrl|tea.ModAlt) == 0
+}
+
 // handleKey handles a Bubble Tea KeyPressMsg, including multi-rune IME commits.
 func (p *palette) handleKey(msg tea.KeyPressMsg) (cmd *Command, closePalette bool) {
-	if (p.searching || p.query != "") && isCommittedTextKey(msg) {
+	extCommit := isExternalTextCommit(msg)
+	if (p.searching || p.query != "" || extCommit) && isCommittedTextKey(msg) {
 		if ins := sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Text, "\r\n", " "), "\n", " ")); ins != "" {
 			p.searching = true
 			p.query += ins

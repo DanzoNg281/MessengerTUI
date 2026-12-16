@@ -269,3 +269,46 @@ func TestSignalStopDoesNotBlock(t *testing.T) {
 		t.Fatal("child process did not exit after SignalStop")
 	}
 }
+
+func TestOpenExternalURL(t *testing.T) {
+	binDir := t.TempDir()
+	argFile := filepath.Join(binDir, "xdg-open.arg")
+	script := filepath.Join(binDir, "xdg-open")
+	body := "#!/bin/sh\nprintf '%s' \"$1\" > " + "'" + argFile + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
+
+	for _, bad := range []string{
+		"",
+		"file:///etc/passwd",
+		"javascript:alert(1)",
+		"https://:80",
+		"https://example.com/a\nb",
+		"https://example.com/a b",
+		"-flag",
+	} {
+		if err := OpenExternalURL(bad); err == nil {
+			t.Fatalf("OpenExternalURL(%q) succeeded, want error", bad)
+		}
+	}
+
+	want := "https://example.com/watch?v=123"
+	if err := OpenExternalURL(want); err != nil {
+		t.Fatalf("OpenExternalURL(%q): %v", want, err)
+	}
+	var got string
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b, err := os.ReadFile(argFile)
+		if err == nil && len(b) > 0 {
+			got = string(b)
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got != want {
+		t.Fatalf("xdg-open received %q, want %q (must not prefix ./)", got, want)
+	}
+}

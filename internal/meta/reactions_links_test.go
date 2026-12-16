@@ -508,4 +508,42 @@ func TestE2EELinkAndFacebookPostExtraction(t *testing.T) {
 	if cLinks[0].URL != "https://example.com/news" || cLinks[0].Title != "Example News" || cLinks[0].MediaIndex != 0 {
 		t.Fatalf("cLinks[0] = %+v", cLinks[0])
 	}
+
+	// Sanitization strips C0/C1 control characters and OSC-8 breakouts from reactions and E2EE TargetID/TargetUsername.
+	if got := displayReaction("\x1b[31m❤\x07\u009b"); got != "[31m❤️" || strings.ContainsAny(got, "\x1b\x07\n\u009b") {
+		t.Fatalf("displayReaction failed to strip controls: %q", got)
+	}
+	if got := wireReaction("👍\n\u009d"); got != "👍" {
+		t.Fatalf("wireReaction failed to strip controls: %q", got)
+	}
+	badID := "123\x07\x1b]8;;https://evil.test\x07"
+	badArm := &waArmadilloApplication.Armadillo{
+		Payload: &waArmadilloApplication.Armadillo_Payload{
+			Payload: &waArmadilloApplication.Armadillo_Payload_Content{
+				Content: &waArmadilloApplication.Armadillo_Content{
+					Content: &waArmadilloApplication.Armadillo_Content_ExtendedContentMessage{
+						ExtendedContentMessage: &waArmadilloXMA.ExtendedContentMessage{
+							TargetType:     &tt,
+							TargetID:       &badID,
+							TargetUsername: proto.String("user/../../etc"),
+							TitleText:      proto.String("Bad Link"),
+						},
+					},
+				},
+			},
+		},
+	}
+	_, _, _, badLinks := fbMessageContentWithLinks(badArm)
+	if len(badLinks) != 1 || badLinks[0].URL != "" {
+		t.Fatalf("expected malicious TargetID/TargetUsername to be rejected from URL, got %+v", badLinks)
+	}
+}
+
+func TestClientReactWhenE2EENilDoesNotPanic(t *testing.T) {
+	c := newTestClient(100)
+	c.e2eeReady.Set()
+	err := c.React(context.Background(), Chat{ID: 42, Encrypted: true}, Message{ID: "m1"}, "❤️")
+	if err == nil {
+		t.Fatal("expected error when e2ee client is nil, got nil")
+	}
 }

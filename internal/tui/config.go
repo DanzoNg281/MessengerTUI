@@ -168,15 +168,35 @@ func LoadConfig(path string) (cfg Config, created bool, err error) {
 	}
 	cfg, err = ParseConfig(data)
 	if err != nil {
-		return cfg, false, fmt.Errorf("%s: %s", path, scrubConfigSecrets(err.Error()))
+		return cfg, false, fmt.Errorf("%s: %s", path, scrubConfigSecrets(err.Error(), extractRawGiphyKeys(data)...))
 	}
 	return cfg, false, nil
 }
 
 var (
 	tomlTableHeaderLine = regexp.MustCompile(`(?m)^[ \t]*\[`)
-	giphyKeyAssignRe    = regexp.MustCompile(`(?i)(giphy_api_key\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s#\n]+)`)
+	giphyKeyAssignRe    = regexp.MustCompile(`(?im)(giphy_api_key\s*=\s*)(?:"(?:\\.|[^"\\\n])*"|'[^'\n]*'|[^\s#\n]+)`)
 )
+
+func extractRawGiphyKeys(data []byte) []string {
+	var out []string
+	for _, m := range giphyKeyAssignRe.FindAllStringSubmatch(string(data), -1) {
+		if len(m) < 2 {
+			continue
+		}
+		rawVal := strings.TrimSpace(strings.TrimPrefix(m[0], m[1]))
+		if len(rawVal) >= 2 && ((rawVal[0] == '"' && rawVal[len(rawVal)-1] == '"') || (rawVal[0] == '\'' && rawVal[len(rawVal)-1] == '\'')) {
+			if uq, err := strconv.Unquote(rawVal); err == nil && uq != "" {
+				out = append(out, uq)
+			}
+			rawVal = rawVal[1 : len(rawVal)-1]
+		}
+		if rawVal != "" {
+			out = append(out, rawVal)
+		}
+	}
+	return out
+}
 
 func scrubConfigSecrets(msg string, secrets ...string) string {
 	for _, s := range secrets {
@@ -320,7 +340,7 @@ func writeConfigStringSetting(path, key, value string, redact bool, readBack fun
 		s += "\n"
 	}
 
-	secrets := []string(nil)
+	secrets := extractRawGiphyKeys([]byte(s))
 	if redact && value != "" {
 		secrets = append(secrets, value)
 	}

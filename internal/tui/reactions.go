@@ -81,6 +81,9 @@ func applyReaction(msg *meta.Message, senderID int64, senderName string, fromMe 
 }
 
 func (m Model) openReactionPicker(target *meta.Message) (Model, tea.Cmd) {
+	if m.liveRecordingActive() || m.vrec != nil {
+		return m, nil
+	}
 	ch, ok := m.openChat()
 	if !ok {
 		m.errText = "Open a chat first"
@@ -114,6 +117,10 @@ func (m Model) openReactionPicker(target *meta.Message) (Model, tea.Cmd) {
 	}
 	m.selMsg = messageKey(picked)
 	cleanup := m.closeVideo()
+	m.closeViewer()
+	m.showHelp, m.showManual = false, false
+	m.picker = nil
+	m.closeGifSearch()
 	m.resetVN()
 	sel := 0
 	if mine, ok := myReactionOn(picked); ok {
@@ -217,95 +224,114 @@ func hasNonASCII(s string) bool {
 	return false
 }
 
+const maxCustomEmojiRunes = 16
+
+func appendCustomEmoji(cur, addition string) string {
+	r := []rune(cur)
+	if len(r) >= maxCustomEmojiRunes {
+		return cur
+	}
+	add := []rune(addition)
+	if len(r)+len(add) > maxCustomEmojiRunes {
+		add = add[:maxCustomEmojiRunes-len(r)]
+	}
+	return string(append(r, add...))
+}
+
 func (m Model) handleReactionPickerKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p := m.react
 	k := msg.String()
+	extCommit := isExternalTextCommit(msg)
 	total := len(defaultReactions) + 1 // +1 for Remove
 
 	if p.custom {
-		switch k {
-		case "esc":
-			if p.customInput == "" {
-				m.react = nil
-			} else {
+		if !extCommit {
+			switch k {
+			case "esc":
+				if p.customInput == "" {
+					m.react = nil
+				} else {
+					p.custom = false
+					p.customInput = ""
+					p.err = ""
+				}
+				return m, nil
+			case "tab":
 				p.custom = false
-				p.customInput = ""
 				p.err = ""
-			}
-			return m, nil
-		case "tab":
-			p.custom = false
-			p.err = ""
-			return m, nil
-		case "enter":
-			em := strings.TrimSpace(p.customInput)
-			if em == "" {
-				p.err = "Enter an emoji first"
+				return m, nil
+			case "enter":
+				em := strings.TrimSpace(p.customInput)
+				if em == "" {
+					p.err = "Enter an emoji first"
+					return m, nil
+				}
+				chat, target := p.chat, p.msg
+				m.react = nil
+				return m, m.triggerReaction(chat, target, em)
+			case "backspace", "shift+backspace", "ctrl+h":
+				if r := []rune(p.customInput); len(r) > 0 {
+					p.customInput = string(r[:len(r)-1])
+				}
+				p.err = ""
 				return m, nil
 			}
-			chat, target := p.chat, p.msg
-			m.react = nil
-			return m, m.triggerReaction(chat, target, em)
-		case "backspace":
-			if r := []rune(p.customInput); len(r) > 0 {
-				p.customInput = string(r[:len(r)-1])
-			}
-			p.err = ""
-			return m, nil
 		}
 		if t, ok := isPrintableEmojiInput(msg); ok {
-			p.customInput += t
+			p.customInput = appendCustomEmoji(p.customInput, t)
 			p.err = ""
 		}
 		return m, nil
 	}
 
-	switch k {
-	case "esc", "q":
-		m.react = nil
-		return m, nil
-	case "tab":
-		p.custom = true
-		p.err = ""
-		return m, nil
-	case "left", "h":
-		p.sel = (p.sel - 1 + total) % total
-		return m, nil
-	case "right", "l":
-		p.sel = (p.sel + 1) % total
-		return m, nil
-	case "up", "k", "down", "j":
-		if p.sel < 5 {
-			p.sel += 5
-		} else {
-			p.sel -= 5
-		}
-		return m, nil
-	case "enter", "space", " ":
-		chosen := ""
-		if p.sel < len(defaultReactions) {
-			chosen = defaultReactions[p.sel]
-		}
-		chat, target := p.chat, p.msg
-		m.react = nil
-		return m, m.triggerReaction(chat, target, chosen)
-	case "0", "backspace", "delete":
-		chat, target := p.chat, p.msg
-		m.react = nil
-		return m, m.triggerReaction(chat, target, "")
-	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
-		idx := int(k[0] - '1')
-		if idx >= 0 && idx < len(defaultReactions) {
+	if !extCommit {
+		switch k {
+		case "esc", "q":
+			m.react = nil
+			return m, nil
+		case "tab":
+			p.custom = true
+			p.err = ""
+			return m, nil
+		case "left", "h":
+			p.sel = (p.sel - 1 + total) % total
+			return m, nil
+		case "right", "l":
+			p.sel = (p.sel + 1) % total
+			return m, nil
+		case "up", "k", "down", "j":
+			if p.sel < 5 {
+				p.sel += 5
+			} else {
+				p.sel -= 5
+			}
+			return m, nil
+		case "enter", "space", " ":
+			chosen := ""
+			if p.sel < len(defaultReactions) {
+				chosen = defaultReactions[p.sel]
+			}
 			chat, target := p.chat, p.msg
 			m.react = nil
-			return m, m.triggerReaction(chat, target, defaultReactions[idx])
+			return m, m.triggerReaction(chat, target, chosen)
+		case "0", "backspace", "delete":
+			chat, target := p.chat, p.msg
+			m.react = nil
+			return m, m.triggerReaction(chat, target, "")
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+			idx := int(k[0] - '1')
+			if idx >= 0 && idx < len(defaultReactions) {
+				chat, target := p.chat, p.msg
+				m.react = nil
+				return m, m.triggerReaction(chat, target, defaultReactions[idx])
+			}
+			return m, nil
 		}
-	default:
-		if t, ok := isPrintableEmojiInput(msg); ok && hasNonASCII(t) {
-			p.custom = true
-			p.customInput += t
-			p.err = ""
-		}
+	}
+	if t, ok := isPrintableEmojiInput(msg); ok && hasNonASCII(t) {
+		p.custom = true
+		p.customInput = appendCustomEmoji(p.customInput, t)
+		p.err = ""
 	}
 	return m, nil
 }
@@ -393,14 +419,14 @@ func (m Model) reactionPickerLayout() ([]string, []reactionBtnRect, int, int, in
 
 	var customLine string
 	if p.custom {
-		customLine = "  Custom emoji: " + p.customInput
+		customLine, _ = renderScrolledInput("  Custom emoji: ", p.customInput, max(w-3, 6))
 		if p.err != "" {
 			customLine = "  " + m.st.Err.Render(p.err)
 		}
 	} else {
 		hint := "Tab type custom emoji"
 		if hasMine {
-			hint += " · current: " + mine
+			hint += " · current: " + sanitize(mine)
 		}
 		customLine = "  " + m.st.Dim.Render(ansi.Truncate(hint, max(innerW-4, 8), "…"))
 	}
@@ -409,7 +435,7 @@ func (m Model) reactionPickerLayout() ([]string, []reactionBtnRect, int, int, in
 	if groups := aggregateReactions(p.msg.Reactions); len(groups) > 0 {
 		var parts []string
 		for _, g := range groups {
-			parts = append(parts, g.emoji+" "+strings.Join(g.names, ", "))
+			parts = append(parts, sanitize(g.emoji)+" "+strings.Join(g.names, ", "))
 		}
 		summaryLine = "  " + m.st.Dim.Render(ansi.Truncate("Reacted: "+strings.Join(parts, " · "), max(innerW-4, 8), "…"))
 	}

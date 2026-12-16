@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.mau.fi/util/variationselector"
 	"go.mau.fi/whatsmeow"
@@ -22,10 +23,27 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
 
+func cleanReactionText(emoji string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, emoji)
+	cleaned = strings.TrimSpace(cleaned)
+	if cleaned == "" {
+		return ""
+	}
+	if r := []rune(cleaned); len(r) > 32 {
+		cleaned = string(r[:32])
+	}
+	return cleaned
+}
+
 // displayReaction normalizes an incoming or outgoing emoji for terminal display.
 // Empty stays empty (reaction removed).
 func displayReaction(emoji string) string {
-	s := strings.TrimSpace(emoji)
+	s := cleanReactionText(emoji)
 	if s == "" {
 		return ""
 	}
@@ -35,7 +53,7 @@ func displayReaction(emoji string) string {
 // wireReaction normalizes a user-chosen emoji for Meta's reaction protocol.
 // Empty stays empty (reaction removed).
 func wireReaction(emoji string) string {
-	s := strings.TrimSpace(emoji)
+	s := cleanReactionText(emoji)
 	if s == "" {
 		return ""
 	}
@@ -129,12 +147,16 @@ func (c *Client) React(ctx context.Context, chat Chat, msg Message, emoji string
 	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
 		return fmt.Errorf("not connected to encrypted chats: %w", err)
 	}
+	cli := c.e2eeClient()
+	if cli == nil {
+		return errors.New("not connected to encrypted chats")
+	}
 	consumerMsg := wrapWAReaction(&waConsumerApplication.ConsumerApplication_ReactionMessage{
 		Key:               key,
 		Text:              proto.String(wire),
 		SenderTimestampMS: proto.Int64(time.Now().UnixMilli()),
 	})
-	_, err := c.e2ee.SendFBMessage(ctx, jid, consumerMsg, nil, whatsmeow.SendRequestExtra{
+	_, err := cli.SendFBMessage(ctx, jid, consumerMsg, nil, whatsmeow.SendRequestExtra{
 		ID: makeWAMessageID(methods.GenerateEpochID()),
 	})
 	if err != nil {

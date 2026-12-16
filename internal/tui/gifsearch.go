@@ -158,6 +158,7 @@ func (m Model) openGifSearch() (Model, tea.Cmd) {
 	cleanup := m.closeVideo()
 	m.closeGifSearch()
 	m.picker = nil
+	m.react = nil
 	if m.gfx != nil {
 		m.gfx.pruneIdlePreviews()
 	}
@@ -521,62 +522,64 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 	gs := m.gif
 	k := msg.String()
 	page := max(min(26, m.height-2)-8, 1)
-	switch k {
-	case "ctrl+\\":
-		m.toggleVietnamese()
-		return m, nil
-	case "esc":
-		m.closeGifSearch()
-		if m.gfx != nil {
-			m.gfx.purgePreviews()
-		}
-		return m, nil
-	case "tab":
-		m.closeGifSearch()
-		return m.openPicker(pickGIF)
-	case "up", "ctrl+p":
-		return m.gifMove(-1)
-	case "down", "ctrl+n":
-		return m.gifMove(1)
-	case "pgup":
-		return m.gifMove(-page)
-	case "pgdown":
-		return m.gifMove(page)
-	case "enter":
-		in := strings.TrimSpace(gs.input.Value())
-		if giphy.IsPageURL(in) && (len(gs.items) == 0 || gs.resolvedURL != in) {
-			gs.lastQuery = ""
-			return m.onGifInputChanged()
-		}
-		if !giphy.IsPageURL(in) && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
+	if !isExternalTextCommit(msg) {
+		switch k {
+		case "ctrl+\\":
+			m.toggleVietnamese()
+			return m, nil
+		case "esc":
 			m.closeGifSearch()
 			if m.gfx != nil {
 				m.gfx.purgePreviews()
 			}
-			return m, m.sendFileCmd(pickGIF, in)
-		}
-		if !giphy.IsPageURL(in) && (in != gs.query || (gs.loading && len(gs.items) == 0)) && m.giphyClient().HasAPIKey() {
-			gs.cancelAnim()
-			gs.lastQuery = in
-			gs.seq++
-			gs.loading = true
-			gs.loadingMore = false
-			gs.err = ""
-			if in == "" {
-				return m, m.gifTrendingCmd(gs.seq, 0, false)
+			return m, nil
+		case "tab":
+			m.closeGifSearch()
+			return m.openPicker(pickGIF)
+		case "up", "ctrl+p":
+			return m.gifMove(-1)
+		case "down", "ctrl+n":
+			return m.gifMove(1)
+		case "pgup":
+			return m.gifMove(-page)
+		case "pgdown":
+			return m.gifMove(page)
+		case "enter":
+			in := strings.TrimSpace(gs.input.Value())
+			if giphy.IsPageURL(in) && (len(gs.items) == 0 || gs.resolvedURL != in) {
+				gs.lastQuery = ""
+				return m.onGifInputChanged()
 			}
-			return m, m.gifSearchCmd(gs.seq, in, 0, false)
-		}
-		if !gs.loading {
-			if g, ok := gs.current(); ok {
+			if !giphy.IsPageURL(in) && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
 				m.closeGifSearch()
 				if m.gfx != nil {
 					m.gfx.purgePreviews()
 				}
-				return m, m.sendGiphyCmd(g)
+				return m, m.sendFileCmd(pickGIF, in)
 			}
+			if !giphy.IsPageURL(in) && (in != gs.query || (gs.loading && len(gs.items) == 0)) && m.giphyClient().HasAPIKey() {
+				gs.cancelAnim()
+				gs.lastQuery = in
+				gs.seq++
+				gs.loading = true
+				gs.loadingMore = false
+				gs.err = ""
+				if in == "" {
+					return m, m.gifTrendingCmd(gs.seq, 0, false)
+				}
+				return m, m.gifSearchCmd(gs.seq, in, 0, false)
+			}
+			if !gs.loading {
+				if g, ok := gs.current(); ok {
+					m.closeGifSearch()
+					if m.gfx != nil {
+						m.gfx.purgePreviews()
+					}
+					return m, m.sendGiphyCmd(g)
+				}
+			}
+			return m, nil
 		}
-		return m, nil
 	}
 	var inputCmd tea.Cmd
 	gs.input, inputCmd = m.updateGifInputKey(gs.input, msg)
@@ -681,7 +684,6 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 		left = append(left, " "+m.st.Dim.Render(sub))
 	}
 
-	avail := max(listLimit-2, 1)
 	switch {
 	case gs.missingKey && len(gs.items) == 0 && !gs.loading:
 		hintLines := []string{
@@ -712,17 +714,17 @@ func (m Model) renderGifSearch() ([]string, int, int) {
 	case len(gs.items) == 0:
 		left = append(left, "", " "+m.st.Dim.Render("(no GIFs found)"))
 	default:
+		itemSlots := gifVisibleSlots(listLimit, gs.loadingMore)
 		gs.sel = min(max(gs.sel, 0), len(gs.items)-1)
 		top := gs.top
 		if gs.sel < top {
 			top = gs.sel
 		}
-		if gs.sel >= top+avail {
-			top = gs.sel - avail + 1
+		if gs.sel >= top+itemSlots {
+			top = gs.sel - itemSlots + 1
 		}
-		top = min(max(top, 0), max(len(gs.items)-avail, 0))
+		top = min(max(top, 0), max(len(gs.items)-itemSlots, 0))
 		gs.top = top
-		itemSlots := gifVisibleSlots(listLimit, gs.loadingMore)
 		for i := top; i < len(gs.items) && len(left) < 2+itemSlots; i++ {
 			g := gs.items[i]
 			sizeCol := ""
