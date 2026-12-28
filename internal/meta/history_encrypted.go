@@ -253,7 +253,7 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 	}
 	senderID, _ := strconv.ParseInt(bm.GetMetadata().GetSenderID(), 10, 64)
 	msgID := bm.GetMetadata().GetMessageID()
-	return Message{
+	msg := Message{
 		ID:         msgID,
 		ChatID:     chat.ID,
 		SenderID:   senderID,
@@ -263,17 +263,23 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 		Body:       body,
 		Media:      att,
 		Links:      links,
-		Reactions:  c.archiveReactionsLocked(msgID, dm.Supplementals),
 		ReplyTo:    c.waReplyOfLocked(&app, replyOverride),
 		Time:       time.UnixMilli(dm.Message.TimestampMS),
 		Encrypted:  true,
-	}, true
+	}
+	if ca, ok := decoded.Message.(*waConsumerApplication.ConsumerApplication); ok && ca.GetPayload().GetApplicationData().GetRevoke() != nil {
+		msg.Unsent = true
+	} else {
+		c.applySupplementalsLocked(&msg, dm.Supplementals)
+	}
+	return msg, true
 }
 
-func (c *Client) archiveReactionsLocked(msgID string, supplementals map[string]*securehistory.DecryptedProtobuf) []Reaction {
+func (c *Client) applySupplementalsLocked(msg *Message, supplementals map[string]*securehistory.DecryptedProtobuf) {
 	if len(supplementals) == 0 {
-		return nil
+		return
 	}
+	var editTime int64
 	type entry struct {
 		senderID int64
 		tsMs     int64
@@ -300,16 +306,33 @@ func (c *Client) archiveReactionsLocked(msgID string, supplementals map[string]*
 		if !ok {
 			continue
 		}
+		meta := sup.Message.GetMetadata()
+		senderID, _ := strconv.ParseInt(meta.GetSenderID(), 10, 64)
+		tsMs := meta.GetTimestampMS()
+		if senderID != 0 && senderID == msg.SenderID {
+			if revoke := ca.GetPayload().GetApplicationData().GetRevoke(); revoke != nil {
+				if id := revoke.GetKey().GetID(); id == "" || id == msg.ID {
+					msg.Unsent, msg.Edited = true, false
+					msg.Text, msg.Body = "[message unsent]", "[message unsent]"
+					msg.Media, msg.Links, msg.ReplyTo = nil, nil, nil
+					return
+				}
+			}
+			if edit := ca.GetPayload().GetContent().GetEditMessage(); edit.GetMessage() != nil && (!msg.Edited || tsMs > editTime) {
+				if id := edit.GetKey().GetID(); id == "" || id == msg.ID {
+					msg.Edited, editTime = true, tsMs
+					msg.Text, msg.Body = edit.GetMessage().GetText(), edit.GetMessage().GetText()
+					msg.Media, msg.Links = nil, nil
+				}
+			}
+		}
 		rm := ca.GetPayload().GetContent().GetReactionMessage()
 		if rm == nil {
 			continue
 		}
-		if target := rm.GetKey().GetID(); target != "" && target != msgID {
+		if target := rm.GetKey().GetID(); target != "" && target != msg.ID {
 			continue
 		}
-		meta := sup.Message.GetMetadata()
-		senderID, _ := strconv.ParseInt(meta.GetSenderID(), 10, 64)
-		tsMs := meta.GetTimestampMS()
 		if tsMs == 0 && rm.GetSenderTimestampMS() > 0 {
 			tsMs = rm.GetSenderTimestampMS()
 		}
@@ -333,10 +356,10 @@ func (c *Client) archiveReactionsLocked(msgID string, supplementals map[string]*
 		})
 	}
 	if len(out) == 0 {
-		return nil
+		return
 	}
 	sortReactions(out)
-	return out
+	msg.Reactions = out
 }
 
 const historyUploadTimeout = 2 * time.Minute
@@ -398,7 +421,12 @@ func buildMinosSentMessage(
 	}
 	franking := hmac.New(sha256.New, metadata.GetFrankingKey())
 	franking.Write(transportBytes)
+	var deletedID string
+	if ca, ok := message.(*waConsumerApplication.ConsumerApplication); ok {
+		deletedID = ca.GetPayload().GetApplicationData().GetRevoke().GetKey().GetID()
+	}
 	return &securehistory.MinosSentMessage{
+		DeletedID:      deletedID,
 		BackupID:       backupID,
 		SenderID:       senderID,
 		OtherUserID:    otherUserID,

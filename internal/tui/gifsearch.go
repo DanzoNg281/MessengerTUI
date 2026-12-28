@@ -13,6 +13,7 @@ import (
 
 	"github.com/truong/messenger-tui/internal/giphy"
 	"github.com/truong/messenger-tui/internal/media"
+	"github.com/truong/messenger-tui/internal/meta"
 )
 
 const (
@@ -361,21 +362,18 @@ func (m *Model) sendGiphyCmd(g giphy.GIF) tea.Cmd {
 		m.errText = "Encrypted chats aren't connected yet"
 		return nil
 	}
-	m.sending++
-	m.notice = "Sending GIF…"
 	c, gc, ctx := m.client, m.giphyClient(), m.ctx
-	return func() tea.Msg {
+	return m.submit(outgoing{chat: ch, preview: "GIF: " + g.Title, send: func() (meta.Message, error) {
 		dir, err := media.CacheDir()
 		if err != nil {
-			return sentMsg{chat: ch, err: err}
+			return meta.Message{}, err
 		}
 		local, err := gc.DownloadGIF(ctx, g, dir)
 		if err != nil {
-			return sentMsg{chat: ch, err: fmt.Errorf("downloading GIF: %w", err)}
+			return meta.Message{}, fmt.Errorf("downloading GIF: %w", err)
 		}
-		msg, err := c.SendGIF(ctx, ch, local)
-		return sentMsg{chat: ch, msg: msg, err: err}
-	}
+		return c.SendGIF(ctx, ch, local)
+	}})
 }
 
 func (m Model) handleGifDebounce(msg gifDebounceMsg) (Model, tea.Cmd) {
@@ -532,7 +530,8 @@ func (m Model) handleGifKey(msg tea.KeyPressMsg) (Model, tea.Cmd) {
 		}
 		if !giphy.IsPageURL(in) && (strings.HasPrefix(in, "http://") || strings.HasPrefix(in, "https://")) {
 			m.closeGifSearch()
-			return m, m.sendFileCmd(pickGIF, in)
+			cmd := m.sendFileCmd(pickGIF, in)
+			return m, cmd
 		}
 		if !giphy.IsPageURL(in) && (in != gs.query || (gs.loading && len(gs.items) == 0)) && m.giphyClient().HasAPIKey() {
 			gs.cancelAnim()

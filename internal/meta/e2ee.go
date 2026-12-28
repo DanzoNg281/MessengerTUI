@@ -160,6 +160,24 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 			return true // internal sync between our own devices
 		}
 		if ca, ok := evt.Message.(*waConsumerApplication.ConsumerApplication); ok {
+			edit := ca.GetPayload().GetContent().GetEditMessage()
+			revoke := ca.GetPayload().GetApplicationData().GetRevoke()
+			if edit != nil || revoke != nil {
+				chatID, _ := strconv.ParseInt(evt.Info.Chat.User, 10, 64)
+				sender, _ := strconv.ParseInt(evt.Info.Sender.User, 10, 64)
+				if evt.Info.IsFromMe {
+					sender = c.me.FBID
+				}
+				key := edit.GetKey()
+				if revoke != nil {
+					key = revoke.GetKey()
+				}
+				if chatID != 0 && sender != 0 && key.GetID() != "" {
+					c.emit(ChangeEvent{ChatID: chatID, SenderID: sender, MessageID: key.GetID(),
+						Text: edit.GetMessage().GetText(), Unsend: revoke != nil})
+				}
+				return true
+			}
 			if rm := ca.GetPayload().GetContent().GetReactionMessage(); rm != nil {
 				c.handleWAReaction(evt.Info, rm)
 				return true

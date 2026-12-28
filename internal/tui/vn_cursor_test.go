@@ -244,13 +244,21 @@ func TestBuiltInVietnameseInputComposeFilterAndGif(t *testing.T) {
 		t.Fatalf("Ctrl+\\ should restore VNI, got active=%v method=%s", m.vnActive, m.vnMethod)
 	}
 
-	// Chat switch resets active word buffer.
+	// Switching chats resets the active word and isolates the two drafts.
 	m.compose.Reset()
 	m = typeRunes(m, "a")
 	m.activate(m.chats[1])
 	m = typeRunes(m, "1")
+	if got := m.compose.Value(); got != "1" {
+		t.Fatalf("previous chat affected VNI input: %q", got)
+	}
+	m.activate(m.chats[0])
+	if got := m.compose.Value(); got != "a" {
+		t.Fatalf("original draft was not restored: %q", got)
+	}
+	m = typeRunes(m, "1")
 	if got := m.compose.Value(); got != "a1" {
-		t.Fatalf("activate() did not reset vn engine: %q", got)
+		t.Fatalf("VNI modified the restored draft: %q", got)
 	}
 
 	// Sidebar filter uses vnime.

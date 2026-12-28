@@ -18,6 +18,7 @@ var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 func (m Model) View() tea.View {
 	v := tea.NewView(m.render())
 	v.AltScreen = true
+	v.ReportFocus = true
 	v.MouseMode = tea.MouseModeCellMotion // mouse wheel scrolling
 	v.WindowTitle = "messenger-tui"
 	v.Cursor = m.activeCursor()
@@ -34,6 +35,9 @@ func (m Model) activeCursor() *tea.Cursor {
 		c.Shape = tea.CursorBar
 		c.Blink = true
 		return c
+	}
+	if m.dialog != nil {
+		return m.dialogCursor()
 	}
 	if m.pal != nil {
 		if !m.pal.searching && m.pal.query == "" {
@@ -111,6 +115,9 @@ func (m Model) activeCursor() *tea.Cursor {
 // --- layout ---
 
 func (m Model) sidebarWidth() int {
+	if m.sidebarHidden {
+		return 0
+	}
 	if m.width < 90 {
 		return min(max(m.width*34/100, 24), 32)
 	}
@@ -130,7 +137,7 @@ func (m Model) composeH() int {
 
 // msgAreaHeight is the number of message lines inside the chat pane.
 func (m Model) msgAreaHeight() int {
-	return max(m.bodyHeight()-2-1-m.replyBarH()-m.composeH()-1, 1) // borders, divider, optional reply bar, compose, attach bar
+	return max(m.bodyHeight()-2-1-m.failedBarH()-m.replyBarH()-m.composeH()-1, 1)
 }
 
 // sidebarRowsHeight is the number of lines available for chat rows.
@@ -141,7 +148,7 @@ func (m Model) msgOriginRow() int { return 3 }
 func (m Model) msgOriginCol() int { return m.sidebarWidth() + 3 }
 
 // replyBarY is the 0-based screen row where the optional compose reply bar sits.
-func (m Model) replyBarY() int { return m.msgOriginRow() - 1 + m.msgAreaHeight() + 1 }
+func (m Model) replyBarY() int { return m.msgOriginRow() - 1 + m.msgAreaHeight() + 1 + m.failedBarH() }
 
 // attachBarY is the 0-based screen row of the compose attach bar.
 func (m Model) attachBarY() int { return m.replyBarY() + m.replyBarH() + m.composeH() }
@@ -154,6 +161,7 @@ func rowLines(r row) int {
 }
 
 func (m *Model) layout() {
+	m.sizeDialog()
 	m.compose.SetWidth(max(m.contentWidth(), 10))
 	m.compose.SetHeight(m.composeH())
 	m.filter.SetWidth(max(m.sidebarWidth()-8, 5))
@@ -171,10 +179,16 @@ func (m Model) render() string {
 		return ""
 	}
 	if m.width < 60 || m.height < 16 {
+		if m.confirmQuit {
+			return "Unsent work. Ctrl+C to quit, Esc to stay."
+		}
 		return "messenger-tui needs at least 60×16 cells.\nMake the window bigger, or press q to quit."
 	}
 	lines := []string{m.renderTitleBar()}
-	side := m.renderSidebar(m.sidebarWidth(), m.bodyHeight())
+	side := make([]string, m.bodyHeight())
+	if !m.sidebarHidden {
+		side = m.renderSidebar(m.sidebarWidth(), m.bodyHeight())
+	}
 	right := m.renderRight(m.rightWidth(), m.bodyHeight())
 	for i := 0; i < m.bodyHeight(); i++ {
 		lines = append(lines, side[i]+right[i])
@@ -268,7 +282,11 @@ func (m Model) frameBottom(w int, focused bool) string {
 
 func (m Model) renderSidebar(w, h int) []string {
 	focused := m.focus == focusSidebar && !m.overlayOpen()
-	lines := []string{m.frameTop(m.st.Title.Render("Chats"), w, focused)}
+	title := "Chats"
+	if m.unreadOnly {
+		title = "Unread · u all"
+	}
+	lines := []string{m.frameTop(m.st.Title.Render(title), w, focused)}
 	inner := w - 4
 	if m.filtering {
 		lines = append(lines, m.frameMid(m.filter.View(), w, focused))
@@ -278,7 +296,9 @@ func (m Model) renderSidebar(w, h int) []string {
 	}
 	rowsH := h - 3
 	var body []string
-	if len(m.rows) == 0 {
+	if m.unreadOnly && !m.filtering && len(m.rows) == 0 {
+		body = append(body, m.st.Dim.Render("All caught up"))
+	} else if len(m.rows) == 0 {
 		msg := "No chats yet"
 		if m.client == nil {
 			msg = spinnerFrames[m.spin%len(spinnerFrames)] + " Loading your chats…"
@@ -419,6 +439,16 @@ func (m Model) renderRow(r row, selected bool, w int) []string {
 	if isUnread {
 		prevStyle = m.st.Unread.UnsetBold()
 	}
+	if st := m.states[ch.ID]; st != nil {
+		switch {
+		case len(st.failed) > 0:
+			preview, prevStyle = "Not sent", m.st.Err
+		case st.sending > 0:
+			preview, prevStyle = "Sending…", m.st.Dim
+		case st.draft != "" || st.draftReply != nil:
+			preview, prevStyle = "Draft", m.st.Warn
+		}
+	}
 	prevW := w - 5 - tagW - ansi.StringWidth(badge)
 	line2 := seg(lipgloss.NewStyle(), "     ") + tags +
 		seg(prevStyle, fit(ansi.Truncate(preview, max(prevW, 1), "…"), max(prevW, 1)))
@@ -518,7 +548,9 @@ func (m Model) renderRight(w, h int) []string {
 
 	// divider: typing indicator or scroll position
 	div := ""
-	if t, ok := m.typing[ch.ID]; ok && time.Now().Before(t.until) {
+	if st != nil && st.offset > 0 && m.unread[ch.ID] > 0 {
+		div = m.st.Accent.Render(fmt.Sprintf("↓ %d new · End or click", m.unread[ch.ID]))
+	} else if t, ok := m.typing[ch.ID]; ok && time.Now().Before(t.until) {
 		div = m.st.Accent.Render(sanitize(t.name) + " is typing" + strings.Repeat(".", 1+m.spin%3))
 	} else if st != nil && st.offset > 0 {
 		div = m.st.Dim.Render("↓ newer messages below · End jumps there")
@@ -526,6 +558,10 @@ func (m Model) renderRight(w, h int) []string {
 	lines = append(lines, m.frameDivider(div, w, msgFocused || compFocused))
 
 	// compose
+	if m.failedBarH() > 0 {
+		preview, actions := m.renderFailedBar()
+		lines = append(lines, m.frameMid(preview, w, compFocused), m.frameMid(actions, w, compFocused))
+	}
 	if m.replyBarH() > 0 {
 		lines = append(lines, m.frameMid(m.renderReplyBar(cw), w, compFocused))
 	}
@@ -567,7 +603,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("a " + Icons.Photo + " photo"), "photo"},
 			{m.st.Dim.Render(" · "), ""},
-			{m.st.Dim.Render("r " + Icons.Voice + " voice"), "voice"},
+			{m.st.Dim.Render("w " + Icons.Voice + " voice"), "voice"},
 			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("g " + Icons.GIF + " GIF"), "gif"},
 			{m.st.Dim.Render(" · "), ""},
@@ -583,7 +619,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("a photo"), "photo"},
 			{m.st.Dim.Render(" · "), ""},
-			{m.st.Dim.Render("r voice"), "voice"},
+			{m.st.Dim.Render("w voice"), "voice"},
 			{m.st.Dim.Render(" · "), ""},
 			{m.st.Dim.Render("g GIF"), "gif"},
 			{m.st.Dim.Render(" · "), ""},
@@ -599,7 +635,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render("  "), ""},
 			{m.st.Dim.Render("a photo"), "photo"},
 			{m.st.Dim.Render(" "), ""},
-			{m.st.Dim.Render("r voice"), "voice"},
+			{m.st.Dim.Render("w voice"), "voice"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("g GIF"), "gif"},
 			{m.st.Dim.Render(" "), ""},
@@ -615,7 +651,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("a photo"), "photo"},
 			{m.st.Dim.Render(" "), ""},
-			{m.st.Dim.Render("r voice"), "voice"},
+			{m.st.Dim.Render("w voice"), "voice"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("g GIF"), "gif"},
 			{m.st.Dim.Render(" "), ""},
@@ -631,7 +667,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("a:pic"), "photo"},
 			{m.st.Dim.Render(" "), ""},
-			{m.st.Dim.Render("r:mic"), "voice"},
+			{m.st.Dim.Render("w:mic"), "voice"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("g:GIF"), "gif"},
 			{m.st.Dim.Render(" "), ""},
@@ -647,7 +683,7 @@ func (m Model) attachBarSegments(cw int) []attachSeg {
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("a" + Icons.Photo), "photo"},
 			{m.st.Dim.Render(" "), ""},
-			{m.st.Dim.Render("r" + Icons.Voice), "voice"},
+			{m.st.Dim.Render("w" + Icons.Voice), "voice"},
 			{m.st.Dim.Render(" "), ""},
 			{m.st.Dim.Render("g" + Icons.GIF), "gif"},
 			{m.st.Dim.Render(" "), ""},
@@ -676,7 +712,7 @@ func (m Model) attachBarAction(cw, relX int) string {
 }
 
 func (m Model) renderAttachBar(cw int) string {
-	if m.sending > 0 {
+	if m.sendingHere() {
 		return m.st.Dim.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " sending…")
 	}
 	var b strings.Builder
@@ -801,11 +837,46 @@ func padLines(lines []string, w, h int) []string {
 	return lines
 }
 
+const moreErrorHint = " F2 more "
+
+func (m Model) errorLines(w int) []string {
+	errText := m.errText
+	if errText == "" && !m.overlayOpen() && m.failedBarH() > 0 {
+		errText = m.states[m.openID].failed[0].reason
+	}
+	if errText == "" {
+		return nil
+	}
+	line := sanitize(strings.Join(strings.Fields(errText), " "))
+	if ansi.StringWidth(line) <= w-3 {
+		return []string{line}
+	}
+	limit := max(1, w-3-ansi.StringWidth(moreErrorHint))
+	return strings.Split(ansi.Hardwrap(line, limit, false), "\n")
+}
+
+func (m *Model) nextErrorPage() bool {
+	if n := len(m.errorLines(m.width)); n > 1 {
+		m.errPage = (m.errPage + 1) % n
+		return true
+	}
+	return false
+}
+
 func (m Model) renderStatus(w int) string {
+	if m.confirmQuit {
+		return fit(m.st.Warn.Render(" Unsent work will be lost. Ctrl+C to quit · Esc to stay"), w)
+	}
 	left := " "
+	if lines := m.errorLines(w); len(lines) > 0 {
+		hint := ""
+		if len(lines) > 1 {
+			hint = m.st.Key.Render(moreErrorHint)
+		}
+		left += m.st.Err.Render(Icons.Close + " " + lines[m.errPage%len(lines)])
+		return fit(left, w-ansi.StringWidth(hint)) + hint
+	}
 	switch {
-	case m.errText != "":
-		left += m.st.Err.Render(Icons.Close + " " + m.errText)
 	case m.phase != "":
 		left += m.st.Warn.Render(spinnerFrames[m.spin%len(spinnerFrames)] + " " + m.phase)
 	case m.player != nil:
@@ -826,9 +897,9 @@ func (m Model) renderStatus(w int) string {
 			}
 		}
 	case m.focus == focusMessages && !m.overlayOpen():
-		right = k("[ ]", "select") + k("r", "reply") + k("e", "react") + k("o", "open") + k("^Space", "commands")
+		right = k("[ ]", "select") + k("r", "reply") + k("e", "react") + k("a", "actions") + k("^Space", "commands")
 		if ansi.StringWidth(right) > w-12 {
-			right = k("r", "reply") + k("e", "react") + k("^Space", "commands")
+			right = k("r", "reply") + k("a", "actions") + k("^Space", "commands")
 		}
 	}
 	space := w - ansi.StringWidth(right)
@@ -852,15 +923,22 @@ func (m Model) helpLines(w int) []string {
 	}
 	add("Anywhere",
 		"Ctrl+Space", "command palette (then a single key, see below)",
+		"F2", "page through a long error",
 		"Ctrl+\\", "toggle Vietnamese typing (Telex/VNI <-> EN)",
-		"Ctrl+F / G / R", "photo picker · GIPHY GIF search · voice recorder",
+		"Ctrl+P", "search commands",
+		"Ctrl+K / F", "search chats / loaded messages",
+		"Ctrl+B", "hide or show sidebar",
+		"Alt+↑ / ↓", "previous / next unread chat",
+		"Ctrl+U / G / R", "attach · GIPHY search · voice recorder",
+		"Ctrl+E", "insert emoji",
+		"Alt+V", "preview a PNG from the clipboard",
 		"Tab / S-Tab", "move between chat list, messages and compose box",
 		"?", "this sheet (when not typing)",
 		"q / Ctrl+C", "quit (q only when not typing)",
 		"click / wheel", "click chats, attachments, attach bar or panes, wheel scrolls")
 	add("Ctrl+Space then…",
 		"a", "send a photo",
-		"r", "record a voice message",
+		"w", "record a voice message",
 		"g", "search GIPHY, local .gif or link",
 		"v", "send a video clip",
 		"f", "send a file",
@@ -868,7 +946,14 @@ func (m Model) helpLines(w int) []string {
 		"c", "copy the selected message",
 		"o", "view / play / open link",
 		"e", "react to a message",
-		">", "reply to the selected message",
+		"r or >", "reply to the selected message",
+		"s / y", "search loaded messages / media gallery",
+		"u / [ / ]", "unread only / previous / next unread chat",
+		"j / d", "first unread message / mark chat read",
+		"b / z", "pin / mute open chat (toggle)",
+		"h / k", "toggle sidebar / message actions",
+		": / A / I", "emoji / attach / clipboard image",
+		",", "settings and privacy",
 		"n", "load more chats",
 		"t", "switch theme",
 		"i", "change how images are drawn",
@@ -878,6 +963,7 @@ func (m Model) helpLines(w int) []string {
 		"R", "reload config.toml",
 		"Tab", "type to search all commands")
 	add("Chat list",
+		"u", "toggle unread chats only",
 		"j k ↑ ↓", "move",
 		"Enter", "open chat and start typing",
 		"Space", "open chat, stay in the list",
@@ -887,15 +973,17 @@ func (m Model) helpLines(w int) []string {
 	add("Messages",
 		"j k PgUp PgDn", "scroll (the top loads older messages)",
 		"g G", "oldest / newest",
-		"[ ]", "select previous / next message",
-		"{ }", "jump to previous / next attachment",
+		"[ ] or Shift+↑↓", "select previous / next message",
+		"u", "jump to the first unread message",
+		"a / Shift+F10", "actions: reply, react, edit, unsend, forward",
+		"{ }", "jump to previous / next attachment or link",
 		"y", "copy the selected message",
 		"r", "reply to the selected (or latest) message",
 		"e", "react to a message (1-9 presets, 0 remove, Tab custom)",
 		"Enter o", "view photo/GIF, play voice/video, or open shared link",
 		"p", "play / stop voice message",
 		"O", "open attachment, link or pop out video externally",
-		"click", "click quote to jump, links, reaction pills, or right-click to react",
+		"right-click", "show message actions",
 		"i", "start typing")
 	add("Photo / GIF viewer & video player",
 		"Space", "pause / resume GIF or video",
@@ -907,7 +995,11 @@ func (m Model) helpLines(w int) []string {
 		"Enter", "send",
 		"Alt+Enter", "new line (Shift+Enter in terminals that support it)",
 		"PgUp PgDn", "scroll messages while typing",
-		"Esc", "back to the chat list")
+		"Esc", "cancel reply or return to the chat list")
+	add("Failed sends (messages or compose)",
+		"F5", "retry",
+		"F6", "next failure",
+		"F8", "discard")
 	return out
 }
 
@@ -935,10 +1027,23 @@ func (m Model) manualLines(w int) []string {
 }
 
 const manualText = `# Getting started
-Run "messenger-tui login" once to sign in through a browser window, then "messenger-tui" to open the app. Chats are grouped in the sidebar: Recent, your own categories, People and Groups. ◈ marks end-to-end encrypted chats, and unread badges show message counts on chats, collapsed sections, and the title bar. Opening a chat marks it read on your other devices, and reading a chat on your phone clears its badge here automatically.
+Run "messenger-tui" to sign in and open the app. ◈ marks encrypted chats. Ctrl+P searches commands. Ctrl+K searches chats. Ctrl+B hides or shows the sidebar. Press u in the sidebar to show only unread chats, Alt+↑ or Alt+↓ to move between them, and u in Messages to jump to the first loaded unread message. Click the divider above the composer to return to the newest messages.
+
+# Settings and privacy
+Press Ctrl+Space then , for settings. By default opening a chat marks it read. Enable manual read receipts to send them only with Ctrl+Space d. Ctrl+Space b pins the open chat. Ctrl+Space z mutes its local desktop alerts. Notifications start off. Private shows a generic alert, sender adds a name, and preview also shows message text. These alerts can appear on the lock screen.
+
+# Search and actions
+Ctrl+F searches loaded messages in the current chat by text, name or date. Ctrl+Space y opens the media gallery. Type to filter, Enter to open or Tab to jump to the original. Scroll up in the chat to load older history before searching.
+
+Right-click a message or select it with [ or ] and press a for actions. Edit your own text with Enter to save. Unsend requests removal for everyone. Forward sends a new copy of text, links or one attachment. Confirm the destination and check whether it is encrypted before sending.
 
 # Sending
-Type in the compose box and press Enter. Alt+Enter adds a new line. Press Ctrl+Space and then a for a photo (or Ctrl+F), g for GIF search (or Ctrl+G), v for a video clip, f for a file, or r for a voice message (or Ctrl+R). You can also click the actions in the attach bar below the compose box. The file browser shows a preview of the highlighted picture or video poster: type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
+Enter sends. Alt+Enter adds a new line. Ctrl+E inserts an emoji. Ctrl+U picks a file and detects its type. Alt+V previews a clipboard PNG. Pasting a single local file path into compose lets you send the attachment or insert the path as text. Press Ctrl+Space then a for a photo, g for GIF search, v for a video, f for a file, or w for voice. In the file browser, type to filter, Backspace or ← goes up a folder, Tab or : lets you type a path or paste a link.
+
+# Drafts and failed sends
+Switching chats keeps your text and reply target in the original chat. Drafts and failed sends stay in memory until you quit. If warned about unsent work, press Esc to stay or Ctrl+C to quit.
+
+Open a chat marked Not sent to see the failed message above the composer. Click an action or press F5 to retry, F6 to cycle through failures, or F8 to discard while in messages or compose. Check for delivery before retrying after a timeout. Retrying an attachment reads the file or link again. Failed voice messages return to the recorder for review.
 
 # Vietnamese typing
 Press Ctrl+\ (or click the EN/TELEX/VNI badge on the attach bar) to toggle built-in Vietnamese input while typing in the compose box, chat filter, or GIPHY search. Press Ctrl+Space then l to cycle off, telex, and vni and save your default to config.toml. Keeping your OS keyboard on English avoids any hover preedit bubble.
@@ -947,7 +1052,7 @@ Press Ctrl+\ (or click the EN/TELEX/VNI badge on the attach bar) to toggle built
 Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an animated inline preview. Type to search, move with ↑/↓ or the mouse wheel, press Enter (or click twice) to send, and press Tab to switch to local .gif files or direct links. Live search needs a free API key from developers.giphy.com, set via GIPHY_API_KEY or giphy_api_key in config.toml. Without a key, pasting any giphy.com or gph.is page link still resolves and sends via oEmbed.
 
 # Voice messages
-Ctrl+Space r starts recording with a live level meter. Press Enter (or Space) to stop, then p to listen, Enter to send, r to record again or Esc to throw it away. Clips are sent as AAC audio, the format Messenger's apps use. Real-time voice or video calls aren't supported.
+Ctrl+Space w or Ctrl+R starts recording with a live level meter. Press Enter (or Space) to stop, then p to listen, Enter to send, r to record again or Esc to throw it away. Clips are sent as AAC audio, the format Messenger's apps use. Real-time voice or video calls aren't supported.
 
 # Replies
 Select any message and press r (or Ctrl+Space then >) to quote and reply to it. Press Esc in the compose box (or click the close chip on the reply bar) to cancel the reply, and click any quoted preview above a message to jump to the original.
@@ -956,7 +1061,7 @@ Select any message and press r (or Ctrl+Space then >) to quote and reply to it. 
 Photos, stickers, animated GIFs and video poster thumbnails are drawn inline. Animated GIFs play smoothly in chat bubbles, the full-size viewer (press Space to pause or resume) and the GIPHY preview pane. Click any photo, GIF, video, voice message or file with the mouse to view or play it, or select a message with [ and ] (and jump between attachments with { and }), then press Enter to open it and O to pop out in an external app.
 
 # Reactions and shared links
-Select any message and press e (or Ctrl+Space then e, or right-click a message) to open the reaction picker: press 1-9 for quick emojis, 0 or Backspace to remove your reaction, or Tab to type any custom emoji. Clicking an existing reaction pill below a message toggles your reaction directly.
+Select a message and press e or choose React from its actions. Press 1-9 for quick emojis, 0 or Backspace to remove your reaction, or Tab to type a custom emoji. Clicking an existing reaction pill below a message toggles your reaction directly.
 
 Shared Facebook posts and external links show a preview card with title, author, thumbnail when available, and clickable links (both OSC 8 terminal links and left-click / Enter / o to open in your browser).
 
@@ -991,7 +1096,7 @@ Debug logs: MESSENGER_TUI_DEBUG=1 writes ~/.config/messenger-tui/debug.log.`
 // --- popups ---
 
 func (m Model) overlayOpen() bool {
-	return m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.react != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil
+	return m.dialog != nil || m.pal != nil || m.picker != nil || m.gif != nil || m.vrec != nil || m.react != nil || m.showHelp || m.showManual || m.viewer != "" || m.video != nil
 }
 
 // popup returns a floating box to draw over the screen, if any.
@@ -1000,6 +1105,8 @@ func (m Model) popup() ([]string, int, int) {
 		return nil, 0, 0
 	}
 	switch {
+	case m.dialog != nil:
+		return m.renderDialog()
 	case m.pal != nil:
 		return m.renderPalette()
 	case m.picker != nil:

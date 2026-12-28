@@ -23,6 +23,7 @@ func (c *Client) plainMessageLocked(wm *table.WrappedMessage) Message {
 		ChatID:   c.chatKeyLocked(wm.ThreadKey),
 		SenderID: wm.SenderId,
 		FromMe:   wm.SenderId == c.me.FBID,
+		Edited:   wm.EditCount > 0 && !wm.IsUnsent,
 		Text:     wm.Text,
 		Time:     time.UnixMilli(wm.TimestampMs),
 	}
@@ -50,6 +51,7 @@ func (c *Client) plainMessageLocked(wm *table.WrappedMessage) Message {
 		m.Text = "👍"
 		m.Body = "👍"
 	} else if wm.IsUnsent {
+		m.Unsent = true
 		m.Text = "[message unsent]"
 		m.Body = m.Text
 	} else if len(m.Links) > 0 {

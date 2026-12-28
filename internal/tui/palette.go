@@ -17,7 +17,7 @@ type Command struct {
 // Commands lists everything the palette offers, in display order.
 var Commands = []Command{
 	{"a", "photo", "Send a photo", "browse files with a preview"},
-	{"r", "voice", "Record a voice message", "live level meter, listen before sending"},
+	{"w", "voice", "Record a voice message", "Ctrl+R"},
 	{"g", "gif", "Send a GIF", "search GIPHY, local .gif or link"},
 	{"v", "video", "Send a video", "browse video clips with a preview"},
 	{"f", "file", "Send a file", "any document"},
@@ -25,7 +25,22 @@ var Commands = []Command{
 	{"c", "copy", "Copy the selected message", "full text to the clipboard"},
 	{"o", "open", "View / play / open link", ""},
 	{"e", "react", "React to a message", "add, change or remove an emoji reaction"},
-	{">", "reply", "Reply to a message", "quote the selected message"},
+	{"r", "reply", "Reply to a message", "quote the selected message"},
+	{"s", "find", "Search messages", "Ctrl+F · this conversation"},
+	{"u", "unread", "Toggle unread chats only", "sidebar filter"},
+	{"]", "next_unread", "Next unread chat", "Alt+Down"},
+	{"[", "prev_unread", "Previous unread chat", "Alt+Up"},
+	{"j", "first_unread", "Jump to first unread", "in this chat"},
+	{"d", "mark_read", "Mark chat read", "send read receipt"},
+	{"b", "pin", "Pin or unpin this chat", ""},
+	{"z", "mute", "Mute or unmute this chat", "desktop notifications"},
+	{"h", "sidebar", "Hide or show sidebar", "Ctrl+B"},
+	{"k", "actions", "Message actions", "Shift+F10 · edit, unsend, forward"},
+	{"y", "gallery", "Media gallery", "attachments in this chat"},
+	{":", "emoji", "Insert emoji", "Ctrl+E"},
+	{"A", "attach", "Attach a file", "Ctrl+U · auto-detect media"},
+	{"I", "clipboard", "Paste clipboard image", "Alt+V · confirm before sending"},
+	{",", "settings", "Settings", "preferences and privacy"},
 	{"n", "more", "Load more chats", "older conversations"},
 	{"t", "theme", "Switch color theme", "messenger, light, dracula"},
 	{"i", "images", "Change how images are drawn", "kitty, sixel, half-blocks, off"},
@@ -39,12 +54,28 @@ var Commands = []Command{
 
 // CommandByKey finds the command bound to a key after the leader.
 func CommandByKey(k string) (Command, bool) {
+	if k == ">" {
+		k = "r"
+	}
 	for _, c := range Commands {
 		if c.Key != "" && c.Key == k {
 			return c, true
 		}
 	}
 	return Command{}, false
+}
+
+func validShortcut(k, id string) bool {
+	if !(strings.HasPrefix(k, "alt+") || strings.HasPrefix(k, "ctrl+")) ||
+		k == "ctrl+c" || k == "ctrl+space" || k == "ctrl+@" || k == "ctrl+v" || k == "alt+enter" {
+		return false
+	}
+	for _, cmd := range Commands {
+		if cmd.ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // FilterCommands fuzzy-matches titles and hints, best first.

@@ -88,6 +88,10 @@ func (m Model) startReply(target *meta.Message) (Model, tea.Cmd) {
 		m.errText = "No message selected to reply to"
 		return m, nil
 	}
+	if picked.Unsent {
+		m.errText = "This message was unsent"
+		return m, nil
+	}
 	if picked.ID == "" {
 		m.errText = "Wait for this message to finish sending before replying"
 		return m, nil
@@ -102,24 +106,25 @@ func (m Model) startReply(target *meta.Message) (Model, tea.Cmd) {
 	return m, tea.Batch(cleanup, m.setFocus(focusCompose))
 }
 
-func (m Model) sendReplyCmd(chat meta.Chat, text string, target meta.Message) tea.Cmd {
+func (m *Model) sendTextCmd(chat meta.Chat, text string, target meta.Message) tea.Cmd {
+	return m.submit(m.textSend(chat, text, target))
+}
+
+func (m Model) textSend(chat meta.Chat, text string, target meta.Message) outgoing {
 	c, fn, ctx := m.client, m.sendReplyFn, m.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rt := &replyTarget{chatID: chat.ID, msg: target}
-	return func() tea.Msg {
-		var (
-			msg meta.Message
-			err error
-		)
-		if fn != nil {
-			msg, err = fn(ctx, chat, text, target)
-		} else {
-			msg, err = c.SendReply(ctx, chat, text, target)
-		}
-		return sentMsg{chat: chat, msg: msg, text: text, err: err, replyTo: rt}
+	preview := text
+	if target.ID != "" {
+		preview = Icons.Reply + " " + text
 	}
+	return outgoing{chat: chat, preview: preview, send: func() (meta.Message, error) {
+		if fn != nil {
+			return fn(ctx, chat, text, target)
+		}
+		return c.SendReply(ctx, chat, text, target)
+	}}
 }
 
 func (m *Model) jumpToMessageID(id string) {

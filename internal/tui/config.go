@@ -31,12 +31,18 @@ const (
 
 // Config is ~/.config/messenger-tui/config.toml.
 type Config struct {
-	Theme           string     `toml:"theme"`
-	RecentCount     int        `toml:"recent_count"`
-	GiphyAPIKey     string     `toml:"giphy_api_key"`
-	VideoPlayer     string     `toml:"video_player"`
-	VietnameseInput string     `toml:"vietnamese_input"`
-	Categories      []Category `toml:"category"`
+	Theme           string            `toml:"theme"`
+	RecentCount     int               `toml:"recent_count"`
+	GiphyAPIKey     string            `toml:"giphy_api_key"`
+	VideoPlayer     string            `toml:"video_player"`
+	VietnameseInput string            `toml:"vietnamese_input"`
+	Notifications   string            `toml:"notifications"`
+	ManualRead      bool              `toml:"manual_read"`
+	Compact         bool              `toml:"compact_sidebar"`
+	Pinned          []int64           `toml:"pinned"`
+	Muted           []int64           `toml:"muted"`
+	Shortcuts       map[string]string `toml:"shortcuts"`
+	Categories      []Category        `toml:"category"`
 }
 
 // EffectiveVideoPlayer returns the active video playback mode ("terminal" or "ffplay").
@@ -60,7 +66,7 @@ func (c Config) EffectiveVietnameseInput() string {
 }
 
 // DefaultConfig is used when the file is missing or a key is left out.
-func DefaultConfig() Config { return Config{RecentCount: 10} }
+func DefaultConfig() Config { return Config{RecentCount: 10, Notifications: "off"} }
 
 const exampleConfig = `# messenger-tui configuration
 #
@@ -72,6 +78,12 @@ const exampleConfig = `# messenger-tui configuration
 
 # How many chats the "Recent" section shows (0 hides it). Default: 10.
 # recent_count = 10
+# compact_sidebar = false
+# notifications = "off"  # off, private, sender, preview
+# manual_read = false
+# pinned = []
+# muted = []
+# shortcuts = { "alt+s" = "settings", "alt+f" = "find" }
 
 # GIPHY API key for live GIF search (Ctrl+Space g or Ctrl+G).
 # Get a free key at https://developers.giphy.com/ or set GIPHY_API_KEY instead.
@@ -116,6 +128,16 @@ func ParseConfig(data []byte) (Config, error) {
 	}
 	if cfg.RecentCount < 0 {
 		cfg.RecentCount = 0
+	}
+	switch cfg.Notifications {
+	case "off", "private", "sender", "preview":
+	default:
+		return DefaultConfig(), errors.New("notifications must be off, private, sender, or preview")
+	}
+	for k, id := range cfg.Shortcuts {
+		if !validShortcut(k, id) {
+			return DefaultConfig(), fmt.Errorf("invalid shortcut %q for %q", k, id)
+		}
 	}
 	vp := strings.ToLower(strings.TrimSpace(cfg.VideoPlayer))
 	switch vp {

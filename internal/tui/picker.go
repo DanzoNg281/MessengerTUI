@@ -19,10 +19,11 @@ const (
 	pickGIF
 	pickVideo
 	pickFile
+	pickAuto
 )
 
 func (k pickKind) title() string {
-	return [...]string{"Send a photo", "Send a GIF", "Send a video", "Send a file"}[k]
+	return [...]string{"Send a photo", "Send a GIF", "Send a video", "Send a file", "Attach photo, video or file"}[k]
 }
 
 var photoExts = map[string]bool{".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".gif": true}
@@ -91,7 +92,7 @@ func defaultPickDir(kind pickKind) string {
 		if st, err := os.Stat(filepath.Join(home, "Downloads")); err == nil && st.IsDir() {
 			return filepath.Join(home, "Downloads")
 		}
-	case pickFile:
+	case pickFile, pickAuto:
 		if st, err := os.Stat(filepath.Join(home, "Downloads")); err == nil && st.IsDir() {
 			return filepath.Join(home, "Downloads")
 		}

@@ -172,9 +172,10 @@ type LinkMediaFunc func(msg, att int, md meta.Media, width int) (lines []string,
 
 // RenderOpts customizes RenderMessagesEx and RenderMessagesLayout.
 type RenderOpts struct {
-	Media     MediaFunc     // nil shows placeholders
-	LinkMedia LinkMediaFunc // nil omits inline link preview thumbnails
-	Selected  int           // index of the selected message, -1 for none
+	Media       MediaFunc     // nil shows placeholders
+	LinkMedia   LinkMediaFunc // nil omits inline link preview thumbnails
+	Selected    int           // index of the selected message, -1 for none
+	FirstUnread string
 }
 
 // RenderMessages lays out messages (oldest first) as chat bubbles no wider
@@ -219,7 +220,11 @@ func RenderMessagesLayout(msgs []meta.Message, width int, now time.Time, st Styl
 			}
 			lines = append(lines, dateSeparator(DayLabel(m.Time, now), width, st))
 		}
-		newGroup := newDay || prev.SenderID != m.SenderID || prev.FromMe != m.FromMe || m.Time.Sub(prev.Time) > groupGap
+		unread := opts.FirstUnread != "" && opts.FirstUnread == messageKey(*m)
+		if unread {
+			lines = append(lines, st.Accent.Render("  ── New messages ──"))
+		}
+		newGroup := unread || newDay || prev.SenderID != m.SenderID || prev.FromMe != m.FromMe || m.Time.Sub(prev.Time) > groupGap
 		if newGroup {
 			if !newDay {
 				lines = append(lines, "")
@@ -257,6 +262,9 @@ func RenderMessagesLayout(msgs []meta.Message, width int, now time.Time, st Styl
 		}
 
 		text := m.Text
+		if m.Edited {
+			lines = append(lines, st.Dim.Render("  Edited"))
+		}
 		if (opts.Media != nil && len(m.Media) > 0) || len(m.Links) > 0 {
 			text = m.Body
 		}

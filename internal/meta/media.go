@@ -78,7 +78,9 @@ type Media struct {
 func (m Media) Key() string { return m.key }
 
 // Downloadable reports whether MediaPath can fetch it.
-func (m Media) Downloadable() bool { return m.url != "" || m.transport != nil || m.receiverFetchID != "" }
+func (m Media) Downloadable() bool {
+	return m.url != "" || m.transport != nil || m.receiverFetchID != ""
+}
 
 func plainMedia(kind MediaKind, fbid, url, mime string, w, h, durMs int64, name string) Media {
 	key := "fb:" + fbid
@@ -364,13 +366,48 @@ func (c *Client) SendImage(ctx context.Context, chat Chat, path string) (Message
 	if err != nil {
 		return Message{}, err
 	}
+	return c.SendImageBytes(ctx, chat, data, filepath.Base(path))
+}
+
+// SendImageBytes sends an in-memory image, including a confirmed clipboard paste.
+func (c *Client) SendImageBytes(ctx context.Context, chat Chat, data []byte, name string) (Message, error) {
 	mime := http.DetectContentType(data)
 	if !strings.HasPrefix(mime, "image/") {
-		return Message{}, fmt.Errorf("%s doesn't look like an image (%s)", filepath.Base(path), mime)
+		return Message{}, fmt.Errorf("%s doesn't look like an image (%s)", filepath.Base(name), mime)
 	}
 	cfg, _, _ := image.DecodeConfig(bytes.NewReader(data))
-	att := Media{Kind: MediaImage, MimeType: mime, Width: cfg.Width, Height: cfg.Height, FileName: filepath.Base(path)}
+	att := Media{Kind: MediaImage, MimeType: mime, Width: cfg.Width, Height: cfg.Height, FileName: filepath.Base(name)}
 	return c.sendMedia(ctx, chat, data, att)
+}
+
+// ForwardMedia uploads a fresh copy without the original transport metadata.
+func (c *Client) ForwardMedia(ctx context.Context, chat Chat, md Media) (Message, error) {
+	path, err := c.MediaPath(ctx, md)
+	if err != nil {
+		return Message{}, err
+	}
+	switch md.Kind {
+	case MediaImage:
+		return c.SendImage(ctx, chat, path)
+	case MediaGIF:
+		return c.SendGIF(ctx, chat, path)
+	case MediaVideo:
+		return c.SendVideo(ctx, chat, path)
+	case MediaVoice:
+		return c.SendVoice(ctx, chat, path, md.Duration, md.Waveform)
+	case MediaFile:
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return Message{}, err
+		}
+		name := md.FileName
+		if name == "" {
+			name = path
+		}
+		return c.sendMedia(ctx, chat, data, Media{Kind: MediaFile, FileName: filepath.Base(name), MimeType: http.DetectContentType(data)})
+	default:
+		return Message{}, fmt.Errorf("cannot forward this kind of attachment")
+	}
 }
 
 // SendVoice sends a voice clip (AAC in MP4, "audio/mp4").

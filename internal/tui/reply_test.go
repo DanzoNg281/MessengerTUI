@@ -53,7 +53,7 @@ func TestReplyRenderAndFallbackLookup(t *testing.T) {
 	}
 }
 
-func TestReplyWorkflowKeysClicksAndRestore(t *testing.T) {
+func TestReplyWorkflowKeysClicksAndRetry(t *testing.T) {
 	m := setupReplyModel(100, 30)
 	m.focus = focusMessages
 	m.selMsg = "m1"
@@ -88,7 +88,7 @@ func TestReplyWorkflowKeysClicksAndRestore(t *testing.T) {
 		t.Fatalf("cursor Y = %v, want %d", cur, wantCompY)
 	}
 
-	// Type and press Enter; failure restores text and replyTo.
+	// A failed reply stays separate from the next draft.
 	m.compose.SetValue("sounds good")
 	nm, cmd := m.update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = nm.(Model)
@@ -100,16 +100,24 @@ func TestReplyWorkflowKeysClicksAndRestore(t *testing.T) {
 	if sentText != "sounds good" || sentTarget.ID != "m1" {
 		t.Fatalf("sendReplyFn got text=%q target=%+v", sentText, sentTarget)
 	}
-	if m.compose.Value() != "sounds good" || m.replyTo == nil || m.replyTo.msg.ID != "m1" {
-		t.Fatalf("failed send should restore compose and replyTo: val=%q reply=%+v", m.compose.Value(), m.replyTo)
+	if m.compose.Value() != "" || m.replyTo != nil || m.failedBarH() == 0 {
+		t.Fatal("failed reply must be available for retry outside the composer")
 	}
 
-	// Retry succeeds.
+	// Retry succeeds with the original quote, leaving the new draft intact.
+	m.compose.SetValue("next draft")
+	sentText, sentTarget = "", meta.Message{}
 	failNext = false
-	nm, cmd = m.update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	nm, cmd = m.update(tea.KeyPressMsg{Code: tea.KeyF5})
 	m = nm.(Model)
+	if cmd == nil || m.failedBarH() != 0 {
+		t.Fatal("F5 should take the failed message out of the queue and retry")
+	}
 	nm, _ = m.update(cmd())
 	m = nm.(Model)
+	if sentText != "sounds good" || sentTarget.ID != "m1" || m.compose.Value() != "next draft" {
+		t.Fatal("retry changed the original reply or overwrote the new draft")
+	}
 	if m.replyTo != nil || len(m.states[201].msgs) != 3 || m.states[201].msgs[2].ReplyTo == nil {
 		t.Fatalf("successful reply did not merge cleanly: replyTo=%+v msgs=%d", m.replyTo, len(m.states[201].msgs))
 	}

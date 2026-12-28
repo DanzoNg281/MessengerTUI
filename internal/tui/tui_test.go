@@ -524,6 +524,7 @@ func TestIconsAllWidthOne(t *testing.T) {
 }
 
 func TestInitialsCJKSafeAndGroupAvatar(t *testing.T) {
+	t.Setenv("NO_COLOR", "") // This test checks the selected avatar's RGB background.
 	for _, name := range []string{"日本語 グループ", "中文", "한국어 팀", "Book club", "A"} {
 		ini := Initials(name)
 		if w := ansi.StringWidth(ini); w < 1 || w > 2 {

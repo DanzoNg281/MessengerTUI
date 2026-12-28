@@ -124,6 +124,15 @@ func (m Model) openPalette() (Model, tea.Cmd) {
 
 func (m Model) runCommand(id string) (Model, tea.Cmd) {
 	switch id {
+	case "attach":
+		return m.openPicker(pickAuto)
+	case "find", "gallery", "emoji", "actions", "settings":
+		return m.openDialog(id)
+	case "clipboard":
+		return m.pasteImage()
+	case "unread", "next_unread", "prev_unread", "first_unread", "mark_read", "pin", "mute", "sidebar":
+		cmd := m.navigate(id)
+		return m, cmd
 	case "photo":
 		return m.openPicker(pickPhoto)
 	case "gif":
@@ -137,6 +146,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		return m, cmd
 	case "search":
 		cleanup := m.closeVideo()
+		m.showSidebar()
 		m.resetVN()
 		m.filtering = true
 		m.focus = focusSidebar
@@ -160,6 +170,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 	case "theme":
 		t := NextTheme(m.st.Theme.Name)
 		m.st = stylesFor(t)
+		m.cfg.Theme = t.Name
 		m.applyComposeStyles()
 		m.gfx.resetRendered()
 		if err := saveThemeSetting(m.cfgPath, t.Name); err != nil {
@@ -229,7 +240,7 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		m.rebuildRows()
 		m.notice = "Reloaded config.toml"
 	case "quit":
-		return m, m.quit()
+		return m.requestQuit()
 	}
 	return m, nil
 }
@@ -288,13 +299,13 @@ func (m *Model) moveMessageSelection(d int, mediaOnly bool) {
 	st := m.state(ch.ID)
 	var idx []int
 	for i, msg := range st.msgs {
-		if !mediaOnly || len(msg.Media) > 0 || len(msg.Links) > 0 {
+		if !mediaOnly || len(msg.Media) > 0 || linkURLOf(msg) != "" {
 			idx = append(idx, i)
 		}
 	}
 	if len(idx) == 0 {
 		if mediaOnly {
-			m.notice = "No photos or voice messages loaded in this chat"
+			m.notice = "No attachments or links loaded in this chat"
 		}
 		return
 	}
@@ -515,10 +526,14 @@ func (m Model) handlePickerKey(k string) (Model, tea.Cmd) {
 	kind := m.picker.kind
 	m.lastDir[kind] = m.picker.dir
 	m.picker = nil
-	return m, m.sendFileCmd(kind, chosen)
+	cmd := m.sendFileCmd(kind, chosen)
+	return m, cmd
 }
 
 func (m *Model) sendFileCmd(kind pickKind, path string) tea.Cmd {
+	if kind == pickAuto {
+		kind = autoKind(path)
+	}
 	ch, ok := m.openChat()
 	if !ok || m.client == nil {
 		return nil
@@ -527,46 +542,47 @@ func (m *Model) sendFileCmd(kind pickKind, path string) tea.Cmd {
 		m.errText = "Encrypted chats aren't connected yet"
 		return nil
 	}
-	m.sending++
 	c, gc, ctx := m.client, m.giphyClient(), m.ctx
-	return func() tea.Msg {
-		if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+	isURL := strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://")
+	preview := filepath.Base(path)
+	if isURL {
+		preview = "Linked attachment"
+	}
+	return m.submit(outgoing{chat: ch, preview: preview, send: func() (meta.Message, error) {
+		local := path
+		if isURL {
 			if giphy.IsPageURL(path) {
 				g, err := gc.ResolveOEmbed(ctx, path)
 				if err != nil {
-					return sentMsg{chat: ch, err: fmt.Errorf("resolving GIPHY link: %w", err)}
+					return meta.Message{}, fmt.Errorf("resolving GIPHY link: %w", err)
 				}
 				dir, err := media.CacheDir()
 				if err != nil {
-					return sentMsg{chat: ch, err: err}
+					return meta.Message{}, err
 				}
 				local, err := gc.DownloadGIF(ctx, g, dir)
 				if err != nil {
-					return sentMsg{chat: ch, err: fmt.Errorf("downloading GIF: %w", err)}
+					return meta.Message{}, fmt.Errorf("downloading GIF: %w", err)
 				}
-				msg, err := c.SendGIF(ctx, ch, local)
-				return sentMsg{chat: ch, msg: msg, err: err}
+				return c.SendGIF(ctx, ch, local)
 			}
-			local, err := meta.FetchURL(ctx, path)
+			var err error
+			local, err = meta.FetchURL(ctx, path)
 			if err != nil {
-				return sentMsg{chat: ch, err: fmt.Errorf("downloading the link: %w", err)}
+				return meta.Message{}, fmt.Errorf("downloading the link: %w", err)
 			}
-			path = local
 		}
-		var msg meta.Message
-		var err error
 		switch {
-		case kind == pickGIF || strings.EqualFold(filepath.Ext(path), ".gif"):
-			msg, err = c.SendGIF(ctx, ch, path)
+		case kind == pickGIF || strings.EqualFold(filepath.Ext(local), ".gif"):
+			return c.SendGIF(ctx, ch, local)
 		case kind == pickVideo:
-			msg, err = c.SendVideo(ctx, ch, path)
+			return c.SendVideo(ctx, ch, local)
 		case kind == pickPhoto:
-			msg, err = c.SendImage(ctx, ch, path)
+			return c.SendImage(ctx, ch, local)
 		default:
-			msg, err = c.SendFile(ctx, ch, path)
+			return c.SendFile(ctx, ch, local)
 		}
-		return sentMsg{chat: ch, msg: msg, err: err}
-	}
+	}})
 }
 
 // --- voice recorder ---
@@ -660,13 +676,12 @@ func (m Model) handleRecorderKey(k string) (Model, tea.Cmd) {
 }
 
 func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
-	m.sending++
 	c, ctx := m.client, m.ctx
 	srcPath, chat := r.path, r.chat
-	return func() tea.Msg {
+	return m.submit(outgoing{chat: chat, voice: true, send: func() (meta.Message, error) {
 		clip, err := media.PrepareVoiceClip(ctx, srcPath)
 		if err != nil {
-			return sentMsg{chat: chat, err: err, voice: true}
+			return meta.Message{}, err
 		}
 		msg, err := c.SendVoice(ctx, chat, clip.Path, clip.Duration, clip.Waveform)
 		if clip.Path != "" && clip.Path != srcPath {
@@ -675,8 +690,8 @@ func (m *Model) sendVoiceCmd(r *voiceRec) tea.Cmd {
 		if err == nil {
 			_ = os.Remove(srcPath)
 		}
-		return sentMsg{chat: chat, msg: msg, err: err, voice: true}
-	}
+		return msg, err
+	}})
 }
 
 // --- config: persist theme, video_player, and vietnamese_input ---
@@ -707,11 +722,15 @@ func WriteVietnameseInput(path, mode string) error {
 }
 
 func saveStringSetting(path, key, value string, re *regexp.Regexp) error {
+	return saveSetting(path, key, strconv.Quote(value), re)
+}
+
+func saveSetting(path, key, value string, re *regexp.Regexp) error {
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	line := fmt.Sprintf("%s = %q", key, value)
+	line := key + " = " + value
 	s := string(data)
 	preambleEnd := len(s)
 	if loc := tomlTableHeaderLine.FindStringIndex(s); loc != nil {
@@ -724,6 +743,9 @@ func saveStringSetting(path, key, value string, re *regexp.Regexp) error {
 	}
 	if !strings.HasSuffix(s, "\n") {
 		s += "\n"
+	}
+	if _, err := ParseConfig([]byte(s)); err != nil {
+		return fmt.Errorf("config validation failed: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err

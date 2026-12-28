@@ -455,6 +455,15 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 			})
 		}
 	}
+	var changes []ChangeEvent
+	if !initial {
+		for _, e := range tbl.LSEditMessage {
+			changes = append(changes, ChangeEvent{MessageID: e.MessageID, Text: e.Text})
+		}
+		for _, d := range tbl.LSDeleteMessage {
+			changes = append(changes, ChangeEvent{ChatID: c.chatKeyLocked(d.ThreadKey), MessageID: d.MessageId, Unsend: true})
+		}
+	}
 	c.mu.Unlock()
 
 	for _, d := range deliver {
@@ -462,6 +471,9 @@ func (c *Client) applyTable(tbl *table.LSTable, initial bool) {
 	}
 	for _, m := range live {
 		c.emit(MessageEvent{Message: m})
+	}
+	for _, change := range changes {
+		c.emit(change)
 	}
 	for _, rx := range reactions {
 		c.emit(rx)

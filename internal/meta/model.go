@@ -60,6 +60,8 @@ type Message struct {
 	SenderID   int64
 	SenderName string
 	FromMe     bool
+	Edited     bool
+	Unsent     bool
 	Text       string // display text including placeholders like "[photo]"
 	Time       time.Time
 	Encrypted  bool

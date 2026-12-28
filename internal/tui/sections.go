@@ -28,14 +28,29 @@ func BuildSections(chats []meta.Chat, cfg Config) []Section {
 	slices.SortStableFunc(chats, func(a, b meta.Chat) int { return b.LastActivity.Compare(a.LastActivity) })
 
 	var out []Section
+	var pinned, rest []meta.Chat
+	for _, ch := range chats {
+		if slices.Contains(cfg.Pinned, ch.ID) {
+			pinned = append(pinned, ch)
+		} else {
+			rest = append(rest, ch)
+		}
+	}
+	if len(pinned) > 0 {
+		out = append(out, Section{Key: "pinned", Name: "Pinned", Chats: pinned})
+		chats = rest
+	}
 	if n := min(cfg.RecentCount, len(chats)); n > 0 {
 		out = append(out, Section{Key: "recent", Name: "Recent", Chats: chats[:n]})
+		if cfg.Compact {
+			chats = chats[n:]
+		}
 	}
 	assigned := map[int64]bool{}
 	for _, cat := range cfg.Categories {
 		sec := Section{Key: "cat:" + cat.Name, Name: cat.Name}
 		for _, ch := range chats {
-			if categoryMatches(cat, ch) {
+			if (!cfg.Compact || !assigned[ch.ID]) && categoryMatches(cat, ch) {
 				sec.Chats = append(sec.Chats, ch)
 				assigned[ch.ID] = true
 			}
@@ -54,7 +69,11 @@ func BuildSections(chats []meta.Chat, cfg Config) []Section {
 			people.Chats = append(people.Chats, ch)
 		}
 	}
-	return append(out, people, groups)
+	out = append(out, people, groups)
+	if cfg.Compact {
+		out = slices.DeleteFunc(out, func(s Section) bool { return len(s.Chats) == 0 })
+	}
+	return out
 }
 
 func categoryMatches(cat Category, ch meta.Chat) bool {

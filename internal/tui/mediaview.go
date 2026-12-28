@@ -981,7 +981,7 @@ func (m Model) renderPopupPreview(pp popupPreview) []string {
 }
 
 func (m Model) activePopupPreview() (popupPreview, bool) {
-	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil || m.dialog != nil {
 		return popupPreview{}, false
 	}
 	switch {
@@ -996,7 +996,7 @@ func (m Model) activePopupPreview() (popupPreview, bool) {
 // activeAnimatedEntries returns the deduplicated set of multi-frame GIF entries
 // currently visible on screen (in chat, full-size viewer, GIPHY search, or file picker).
 func (m Model) activeAnimatedEntries(vis []visibleSpan) []*mediaEntry {
-	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil || m.dialog != nil {
 		return nil
 	}
 	if m.picker != nil || m.gif != nil {
@@ -1191,7 +1191,7 @@ func (m Model) placements(vis []visibleSpan) []placement {
 	if m.gfx == nil || (m.gfx.caps.Mode != termimg.ModeKitty && m.gfx.caps.Mode != termimg.ModeSixel) {
 		return nil
 	}
-	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil {
+	if m.width < 60 || m.height < 16 || m.fatal != "" || m.pal != nil || m.dialog != nil {
 		return nil
 	}
 	if m.picker != nil || m.gif != nil {
@@ -1797,12 +1797,10 @@ func (m *Model) sendImageCmd(path string) tea.Cmd {
 		m.errText = "No such file: " + path
 		return nil
 	}
-	m.sending++
 	c, ctx := m.client, m.ctx
-	return func() tea.Msg {
-		msg, err := c.SendImage(ctx, ch, path)
-		return sentMsg{chat: ch, msg: msg, err: err}
-	}
+	return m.submit(outgoing{chat: ch, preview: filepath.Base(path), send: func() (meta.Message, error) {
+		return c.SendImage(ctx, ch, path)
+	}})
 }
 
 func expandHome(p string) string {

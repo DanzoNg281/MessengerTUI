@@ -108,6 +108,10 @@ func (m Model) openReactionPicker(target *meta.Message) (Model, tea.Cmd) {
 		m.errText = "No message selected to react to"
 		return m, nil
 	}
+	if picked.Unsent {
+		m.errText = "This message was unsent"
+		return m, nil
+	}
 	if picked.ID == "" {
 		m.errText = "Wait for this message to finish sending before reacting"
 		return m, nil

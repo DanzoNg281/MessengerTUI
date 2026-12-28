@@ -56,6 +56,13 @@ type chatState struct {
 	note    string
 	err     error
 	offset  int // lines scrolled up from the bottom
+
+	draft       string
+	draftReply  *replyTarget
+	sending     int
+	failed      []failedSend
+	firstUnread string
+	unreadCount int
 }
 
 type row struct {
@@ -90,8 +97,8 @@ type Model struct {
 	openID      int64
 	states      map[int64]*chatState
 	unread      map[int64]int
-	readHere    map[int64]bool // opened here since the last incoming message
-	markingRead map[int64]bool // per-chat in-flight MarkRead dedup
+	readHere    map[int64]bool                         // opened here since the last incoming message
+	markingRead map[int64]bool                         // per-chat in-flight MarkRead dedup
 	markReadFn  func(context.Context, meta.Chat) error // optional override for tests
 
 	compose  textarea.Model
@@ -100,12 +107,22 @@ type Model struct {
 	vnMethod vnime.Method
 	vnActive bool
 
-	plain, enc  connState
-	phase       string
-	notice      string
-	errText     string
-	fatal       string
-	loadingMore bool
+	plain, enc    connState
+	phase         string
+	notice        string
+	errText       string
+	errPage       int
+	fatal         string
+	loadingMore   bool
+	confirmQuit   bool
+	blurred       bool
+	unreadOnly    bool
+	sidebarHidden bool
+	dialog        *dialog
+	recentEmoji   []string
+	clipboardBusy bool
+	changing      map[string]bool
+	changeFn      func(context.Context, meta.Chat, meta.Message, string, bool) error
 
 	gfx          *gfx
 	selAtt       string // key of the selected attachment
@@ -114,23 +131,23 @@ type Model struct {
 	video        *videoPlayer
 	videoHooks   *videoHooks
 	player       *playback
-	pal        *palette
-	picker     *picker
-	gif        *gifSearch
-	giphy      *giphy.Client
-	vrec       *voiceRec
+	pal          *palette
+	picker       *picker
+	gif          *gifSearch
+	giphy        *giphy.Client
+	vrec         *voiceRec
 	react        *reactionPicker
 	reactFn      func(context.Context, meta.Chat, meta.Message, string) error
 	replyTo      *replyTarget
 	sendReplyFn  func(context.Context, meta.Chat, string, meta.Message) (meta.Message, error)
 	openURLFn    func(string) error
-	showManual bool
-	docTop     int
-	selMsg     string // key of the selected message
-	typing     map[int64]typingInfo
-	spin       int
-	lastDir    map[pickKind]string
-	cfgPath    string
+	showManual   bool
+	docTop       int
+	selMsg       string // key of the selected message
+	typing       map[int64]typingInfo
+	spin         int
+	lastDir      map[pickKind]string
+	cfgPath      string
 }
 
 // --- messages produced by commands ---
@@ -149,20 +166,20 @@ type historyMsg struct {
 	err    error
 }
 type sentMsg struct {
-	chat    meta.Chat
-	msg     meta.Message
-	text    string
-	err     error
-	voice   bool
-	replyTo *replyTarget
+	outgoing
+	msg meta.Message
+	err error
 }
 type moreChatsMsg struct {
 	more bool
 	err  error
 }
 type markedReadMsg struct {
-	chatID int64
-	err    error
+	chatID        int64
+	err           error
+	explicit      bool
+	restoreUnread bool
+	previousCount int
 }
 type reactedMsg struct {
 	chatID    int64
@@ -207,27 +224,28 @@ func New(ctx context.Context, paths session.Paths, cfg Config, cfgNote string, o
 
 	st := stylesFor(ThemeByName(cfg.Theme))
 	m := Model{
-		ctx:       ctx,
-		paths:     paths,
-		opts:      opts,
-		cfg:       cfg,
-		st:        st,
-		collapsed: map[string]bool{},
+		ctx:         ctx,
+		paths:       paths,
+		opts:        opts,
+		cfg:         cfg,
+		st:          st,
+		collapsed:   map[string]bool{},
 		states:      map[int64]*chatState{},
 		unread:      map[int64]int{},
 		readHere:    map[int64]bool{},
 		markingRead: map[int64]bool{},
-		filter:    ti,
-		compose:   ta,
-		vn:        vnime.New(engineMethod),
-		vnMethod:  vnMethod,
-		vnActive:  vnActive,
-		phase:     "Loading your inbox…",
-		notice:    cfgNote,
-		gfx:       newGfx(caps),
-		giphy:     giphy.New(giphy.ResolveAPIKey(cfg.GiphyAPIKey)),
-		typing:    map[int64]typingInfo{},
-		lastDir:   map[pickKind]string{},
+		changing:    map[string]bool{},
+		filter:      ti,
+		compose:     ta,
+		vn:          vnime.New(engineMethod),
+		vnMethod:    vnMethod,
+		vnActive:    vnActive,
+		phase:       "Loading your inbox…",
+		notice:      cfgNote,
+		gfx:         newGfx(caps),
+		giphy:       giphy.New(giphy.ResolveAPIKey(cfg.GiphyAPIKey)),
+		typing:      map[int64]typingInfo{},
+		lastDir:     map[pickKind]string{},
 	}
 	m.applyComposeStyles()
 	return m
@@ -346,14 +364,6 @@ func (m Model) historyCmd(chat meta.Chat, cursor string, older bool) tea.Cmd {
 	}
 }
 
-func (m Model) sendCmd(chat meta.Chat, text string) tea.Cmd {
-	c, ctx := m.client, m.ctx
-	return func() tea.Msg {
-		msg, err := c.Send(ctx, chat, text)
-		return sentMsg{chat: chat, msg: msg, text: text, err: err}
-	}
-}
-
 func (m Model) moreChatsCmd() tea.Cmd {
 	c, ctx := m.client, m.ctx
 	return func() tea.Msg {
@@ -366,6 +376,13 @@ func (m Model) moreChatsCmd() tea.Cmd {
 // When force is true, it invokes MarkRead even if local unread counters are 0
 // (used to flush pending E2EE receipt IDs after history loads).
 func (m *Model) markReadCmd(ch meta.Chat, force bool) tea.Cmd {
+	if m.cfg.ManualRead || m.blurred {
+		return nil
+	}
+	return m.sendReceipt(ch, force)
+}
+
+func (m *Model) sendReceipt(ch meta.Chat, force bool) tea.Cmd {
 	if ch.ID == 0 || m.markingRead[ch.ID] {
 		return nil
 	}
@@ -409,6 +426,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if !ok || nm.gfx == nil {
 		return res, cmd
 	}
+	if nm.errText != m.errText || nm.openID != m.openID || nm.width != m.width {
+		nm.errPage = 0
+	}
 	if _, isSync := msg.(gfxSyncMsg); isSync {
 		return nm, cmd
 	}
@@ -421,7 +441,28 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg.(type) {
+	case tea.MouseClickMsg, tea.MouseWheelMsg, tea.PasteMsg:
+		m.confirmQuit = false
+	}
 	switch msg := msg.(type) {
+	case tea.BlurMsg:
+		m.blurred = true
+		return m, nil
+	case tea.FocusMsg:
+		m.blurred = false
+		if st := m.states[m.openID]; st != nil && st.loaded && st.offset == 0 && !m.overlayOpen() && !m.filtering {
+			cmd := m.readOpen(false)
+			return m, cmd
+		}
+		return m, nil
+	case clipboardImageMsg:
+		return m.clipboardResult(msg)
+	case changedMsg:
+		return m.changeResult(msg)
+	case notificationErr:
+		m.notice = "Desktop notifications unavailable"
+		return m, nil
 	case mediaReadyMsg:
 		return m.handleMediaReady(msg)
 	case sixelReadyMsg:
@@ -585,6 +626,14 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case markedReadMsg:
 		delete(m.markingRead, msg.chatID)
+		if msg.explicit && msg.err != nil {
+			if msg.restoreUnread {
+				m.readHere[msg.chatID] = false
+				m.unread[msg.chatID] += msg.previousCount
+				m.rebuildRows()
+			}
+			m.errText = "Could not mark chat read: " + msg.err.Error()
+		}
 		if msg.err == nil && m.client != nil {
 			m.refreshChats()
 		}
@@ -628,36 +677,7 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleHistory(msg)
 
 	case sentMsg:
-		m.sending--
-		if msg.voice && m.vrec != nil {
-			if msg.err != nil {
-				m.vrec.state = recReview
-			} else {
-				m.vrec = nil
-			}
-		}
-		if msg.err != nil {
-			m.errText = "Not sent: " + msg.err.Error()
-			if strings.TrimSpace(m.compose.Value()) == "" && msg.chat.ID == m.openID {
-				m.resetVN()
-				m.compose.SetValue(msg.text)
-				if msg.replyTo != nil && m.replyTo == nil {
-					m.replyTo = msg.replyTo
-					if m.gfx != nil {
-						m.gfx.dirty = true
-					}
-				}
-			}
-			return m, nil
-		}
-		m.errText = ""
-		if m.notice == "Sending GIF…" {
-			m.notice = ""
-		}
-		st := m.state(msg.chat.ID)
-		st.msgs = mergeMessages(st.msgs, []meta.Message{msg.msg})
-		st.offset = 0
-		m.refreshChats()
+		m.finishSend(msg)
 		return m, nil
 
 	case moreChatsMsg:
@@ -684,6 +704,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.PasteMsg:
 		if m.fatal != "" {
 			return m, nil
+		}
+		if m.dialog != nil {
+			return m.dialogPaste(msg)
 		}
 		if m.pal != nil {
 			text := sanitize(strings.ReplaceAll(strings.ReplaceAll(msg.Content, "\r\n", " "), "\n", " "))
@@ -729,6 +752,9 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if m.focus == focusCompose {
+			if path := droppedFile(msg.Content); path != "" {
+				return m.confirmFile(&dialog{path: path})
+			}
 			m.resetVN()
 			var cmd tea.Cmd
 			m.compose, cmd = m.compose.Update(msg)
@@ -747,6 +773,8 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m *Model) handleEvent(evt meta.Event) tea.Cmd {
 	switch e := evt.(type) {
+	case meta.ChangeEvent:
+		m.applyChange(e)
 	case meta.StatusEvent:
 		state := connDown
 		if e.Connected {
@@ -802,27 +830,51 @@ func (m *Model) handleEvent(evt meta.Event) tea.Cmd {
 		}
 	case meta.MessageEvent:
 		msg := e.Message
+		if msg.Unsent {
+			m.applyChange(meta.ChangeEvent{ChatID: msg.ChatID, MessageID: msg.ID, Unsend: true})
+			return nil
+		}
 		delete(m.typing, msg.ChatID)
 		atBottom := false
+		oldLines := 0
 		if st, ok := m.states[msg.ChatID]; ok && st.loaded {
 			atBottom = st.offset == 0
+			oldLen := len(st.msgs)
+			if !atBottom && m.openID == msg.ChatID {
+				if ch, ok := m.openChat(); ok {
+					oldLines = len(m.messageLines(ch, st))
+				}
+			}
 			st.msgs = mergeMessages(st.msgs, []meta.Message{msg})
-			if atBottom {
-				st.offset = 0
+			if len(st.msgs) == oldLen {
+				return nil
 			}
 		}
-		viewingOpen := msg.ChatID == m.openID && atBottom && !m.overlayOpen() && !(m.focus == focusSidebar && m.filtering)
+		viewingOpen := msg.ChatID == m.openID && atBottom && !m.overlayOpen() && !m.blurred && !m.filtering
 		var readCmd tea.Cmd
 		if !msg.FromMe {
-			if viewingOpen {
+			if viewingOpen && !m.cfg.ManualRead {
 				m.unread[msg.ChatID] = 0
 				m.readHere[msg.ChatID] = true
 				if ch, ok := m.openChat(); ok {
 					readCmd = m.markReadCmd(ch, true)
 				}
 			} else {
+				st := m.state(msg.ChatID)
+				if m.readHere[msg.ChatID] || st.firstUnread == "" {
+					st.firstUnread = messageKey(msg)
+				}
 				m.unread[msg.ChatID]++
 				m.readHere[msg.ChatID] = false
+				if !viewingOpen {
+					readCmd = m.notify(msg)
+				}
+			}
+		}
+		if oldLines > 0 {
+			if ch, ok := m.openChat(); ok {
+				st := m.state(ch.ID)
+				st.offset += max(0, len(m.messageLines(ch, st))-oldLines)
 			}
 		}
 		if m.client != nil {
@@ -854,6 +906,7 @@ func (m Model) handleHistory(msg historyMsg) (tea.Model, tea.Cmd) {
 		st.note = msg.page.Note
 	}
 	st.msgs = mergeMessages(st.msgs, msg.page.Messages)
+	st.locateUnread()
 	st.cursor, st.hasMore = msg.page.Cursor, msg.page.HasMore
 	if !msg.older {
 		st.loaded = true
@@ -884,6 +937,10 @@ func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 		for i := range out {
 			o := &out[i]
 			if n.ID != "" && o.ID == n.ID {
+				if o.Unsent || o.Edited {
+					dup = true
+					break
+				}
 				if len(o.Reactions) == 0 && len(n.Reactions) > 0 {
 					o.Reactions = slices.Clone(n.Reactions)
 				}
@@ -974,17 +1031,36 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 		cmds = append(cmds, cleanup)
 	}
 	if m.openID != ch.ID {
+		if m.openID != 0 {
+			prev := m.state(m.openID)
+			prev.draft, prev.draftReply = m.compose.Value(), m.replyTo
+		}
+		next := m.state(ch.ID)
+		m.compose.SetValue(next.draft)
+		m.replyTo = next.draftReply
+		next.draft, next.draftReply = "", nil
 		m.selMsg = ""
 		m.selAtt = ""
-		m.clearReply()
+		if m.gfx != nil {
+			m.gfx.dirty = true
+		}
 	}
-	hadUnread := ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0
+	count, dot := m.chatUnread(ch)
+	hadUnread := count > 0 || dot
 	m.openID = ch.ID
-	m.unread[ch.ID] = 0
-	m.readHere[ch.ID] = true
+	st := m.state(ch.ID)
+	if hadUnread {
+		st.unreadCount = max(1, count)
+		st.locateUnread()
+	} else {
+		st.firstUnread, st.unreadCount = "", 0
+	}
+	if !m.cfg.ManualRead && !m.blurred {
+		m.unread[ch.ID] = 0
+		m.readHere[ch.ID] = true
+	}
 	m.errText = ""
 	m.notice = ""
-	st := m.state(ch.ID)
 	m.rebuildRows()
 	if !st.loaded && m.plain == connUp {
 		cmds = append(cmds, m.loadLatest(ch))
@@ -1022,6 +1098,21 @@ func (m *Model) rebuildRows() {
 				selKey = rows[1].key
 			}
 		}
+	} else if m.unreadOnly && !m.filtering {
+		sec := Section{Key: "unread", Name: "Unread"}
+		for _, ch := range m.chats {
+			if n, dot := m.chatUnread(ch); n > 0 || dot {
+				sec.Chats = append(sec.Chats, ch)
+			}
+		}
+		if len(sec.Chats) > 0 {
+			rows = append(rows, row{header: true, key: "h:unread", section: sec})
+			if !m.collapsed["unread"] {
+				for _, ch := range sec.Chats {
+					rows = append(rows, row{key: fmt.Sprintf("c:unread:%d", ch.ID), section: sec, chat: ch})
+				}
+			}
+		}
 	} else {
 		for _, sec := range BuildSections(m.chats, m.cfg) {
 			rows = append(rows, row{header: true, key: "h:" + sec.Key, section: sec})
@@ -1041,7 +1132,7 @@ func (m *Model) rebuildRows() {
 			break
 		}
 	}
-	if selKey == "" && len(rows) > 1 && !m.filtering {
+	if (selKey == "" || (m.unreadOnly && m.sel == 0 && selKey != "h:unread")) && len(rows) > 1 && !m.filtering {
 		m.sel = 1
 	}
 	m.clampSidebar()
@@ -1078,6 +1169,9 @@ func (m *Model) clampSidebar() {
 }
 
 func (m *Model) setFocus(f focusArea) tea.Cmd {
+	if f == focusSidebar {
+		m.showSidebar()
+	}
 	m.resetVN()
 	m.focus = f
 	if f == focusCompose {
@@ -1261,14 +1355,30 @@ func (m *Model) updateGifInputKey(ti textinput.Model, msg tea.KeyPressMsg) (text
 
 func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
-	if k == "ctrl+c" {
-		return m, m.quit()
+	if m.confirmQuit {
+		m.confirmQuit = false
+		if k == "ctrl+c" || (k == "q" && m.focus != focusCompose && !m.filtering && !m.overlayOpen()) {
+			return m, m.quit()
+		}
+		if k == "esc" {
+			return m, nil
+		}
 	}
+	if k == "ctrl+c" {
+		return m.requestQuit()
+	}
+	if k == "f2" && m.nextErrorPage() {
+		return m, nil
+	}
+	m.errPage = 0
 	if m.fatal != "" {
 		if k == "q" || k == "esc" {
 			return m, m.quit()
 		}
 		return m, nil
+	}
+	if m.dialog != nil {
+		return m.dialogKey(msg)
 	}
 
 	// Leader key: Ctrl+Space (Konsole sends NUL, decoded as ctrl+space).
@@ -1352,11 +1462,38 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if !m.filtering {
+		if id, ok := m.cfg.Shortcuts[k]; ok {
+			return m.runCommand(id)
+		}
+		switch k {
+		case "ctrl+p":
+			m, cmd := m.openPalette()
+			m.pal.searching = true
+			return m, cmd
+		case "ctrl+k":
+			return m.runCommand("search")
+		case "ctrl+f":
+			return m.openDialog("find")
+		case "ctrl+u":
+			return m.openPicker(pickAuto)
+		case "ctrl+e":
+			return m.openDialog("emoji")
+		case "ctrl+b":
+			return m.runCommand("sidebar")
+		case "alt+v":
+			return m.pasteImage()
+		case "alt+up":
+			return m.runCommand("prev_unread")
+		case "alt+down":
+			return m.runCommand("next_unread")
+		case "shift+f10":
+			return m.openDialog("actions")
+		}
+	}
 	switch k {
 	case "ctrl+r":
 		return m, m.startVoice()
-	case "ctrl+f":
-		return m.openPicker(pickPhoto)
 	case "ctrl+g":
 		return m.openGifSearch()
 	case "ctrl+\\":
@@ -1405,6 +1542,14 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.setFocus((m.focus + 2) % 3)
 	}
 
+	if m.focus != focusSidebar && m.failedBarH() > 0 {
+		switch k {
+		case "f5", "f6", "f8":
+			cmd := m.handleFailedAction(k)
+			return m, cmd
+		}
+	}
+
 	if m.focus == focusCompose {
 		switch k {
 		case "esc":
@@ -1419,29 +1564,27 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			if text == "" || !ok || (m.client == nil && m.sendReplyFn == nil) {
 				return m, nil
 			}
-			if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
-				if ch.Encrypted && m.enc != connUp {
-					m.errText = "Encrypted chats aren't connected yet; try again in a moment."
-					return m, nil
-				}
-				m.compose.Reset()
-				m.resetVN()
-				return m, m.sendImageCmd(path)
-			}
-			rt, replying := m.activeReply()
-			if ch.Encrypted && m.enc != connUp && !(replying && m.sendReplyFn != nil) {
-				m.errText = "Encrypted chats aren't connected yet; try again in a moment."
+			if ch.Encrypted && m.enc != connUp {
+				m.errText = "Encrypted chats aren't connected yet. Try again shortly."
 				return m, nil
+			}
+			if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
+				cmd := m.sendImageCmd(path)
+				if cmd != nil {
+					m.compose.Reset()
+					m.resetVN()
+				}
+				return m, cmd
+			}
+			var target meta.Message
+			if rt, ok := m.activeReply(); ok {
+				target = rt.msg
+				m.clearReply()
 			}
 			m.compose.Reset()
 			m.resetVN()
-			m.sending++
-			if replying {
-				target := rt.msg
-				m.clearReply()
-				return m, m.sendReplyCmd(ch, text, target)
-			}
-			return m, m.sendCmd(ch, text)
+			cmd := m.sendTextCmd(ch, text, target)
+			return m, cmd
 		case "pgup":
 			m.resetVN()
 			return m, m.scroll(m.msgAreaHeight() - 1)
@@ -1456,12 +1599,13 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	switch k {
 	case "q":
-		return m, m.quit()
+		return m.requestQuit()
 	case "?":
 		m.showHelp, m.docTop = true, 0
 		return m, nil
 	case "/":
 		m.resetVN()
+		m.showSidebar()
 		m.filtering = true
 		m.focus = focusSidebar
 		m.compose.Blur()
@@ -1482,6 +1626,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	if m.focus == focusSidebar {
 		switch k {
+		case "u":
+			return m.runCommand("unread")
 		case "up", "k":
 			m.moveSel(-1)
 		case "down", "j":
@@ -1531,7 +1677,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.scroll(1)
 	case "down", "j":
 		return m, m.scroll(-1)
-	case "pgup", "ctrl+u", "b":
+	case "pgup", "b":
 		return m, m.scroll(m.msgAreaHeight() - 1)
 	case "pgdown", "ctrl+d", "f":
 		return m, m.scroll(-(m.msgAreaHeight() - 1))
@@ -1540,16 +1686,13 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "end", "G":
 		if ch, ok := m.openChat(); ok {
 			m.state(ch.ID).offset = 0
-			if ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0 {
-				m.unread[ch.ID] = 0
-				m.readHere[ch.ID] = true
-				return m, m.markReadCmd(ch, true)
-			}
+			cmd := m.readOpen(false)
+			return m, cmd
 		}
-	case "[":
+	case "shift+up", "[":
 		m.moveMessageSelection(-1, false)
 		return m, m.maybeLoadOlder()
-	case "]":
+	case "shift+down", "]":
 		m.moveMessageSelection(1, false)
 	case "{", "N":
 		m.moveMessageSelection(-1, true)
@@ -1562,6 +1705,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openReactionPicker(nil)
 	case "r":
 		return m.startReply(nil)
+	case "a":
+		return m.openDialog("actions")
+	case "u":
+		return m.runCommand("first_unread")
 	case "enter", "o":
 		if msg, ok := m.selectedMessage(); ok {
 			standalone := standaloneMediaOf(msg)
@@ -1569,7 +1716,7 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.selAtt = mediaKey(standalone[0])
 				return m, m.openSelected(false)
 			}
-			if u := linkURLOf(msg); u != "" && (k == "o" || len(msg.Links) > 0) {
+			if u := linkURLOf(msg); u != "" {
 				return m, m.openURL(u)
 			}
 			if len(msg.Media) > 0 {
@@ -1645,6 +1792,14 @@ func (m Model) handleWheel(msg tea.MouseWheelMsg) (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
+	if m.dialog != nil {
+		if up {
+			m.dialog.move(-1)
+		} else {
+			m.dialog.move(1)
+		}
+		return m, m.dialogPreview()
+	}
 	if m.pal != nil {
 		items := m.pal.items()
 		if up {
@@ -1708,8 +1863,15 @@ func (m *Model) exitFilter() {
 // handleClick handles left and right mouse clicks on sidebar items, attachments,
 // links, reaction pills, attach bar actions, and panes.
 func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
+	if msg.Button == tea.MouseLeft && msg.Y == m.height-1 && m.nextErrorPage() {
+		return m, nil
+	}
+	m.errPage = 0
 	if m.fatal != "" {
 		return m, nil
+	}
+	if m.dialog != nil {
+		return m.dialogClick(msg)
 	}
 	if m.react != nil {
 		return m.handleReactionPickerClick(msg)
@@ -1744,7 +1906,7 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 							m.selMsg = messageKey(target)
 							m.selAtt = ""
 							focusCmd := m.setFocus(focusMessages)
-							nm, pCmd := m.openReactionPicker(&target)
+							nm, pCmd := m.openDialog("actions")
 							return nm, tea.Batch(focusCmd, pCmd)
 						}
 					}
@@ -1872,6 +2034,15 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.Y > msgBotY {
 		if _, ok := m.openChat(); ok {
+			if msg.Y == msgBotY+1 && m.state(m.openID).offset > 0 {
+				m.state(m.openID).offset = 0
+				cmd := m.readOpen(false)
+				return m, cmd
+			}
+			if m.failedBarH() > 0 && msg.Y == m.replyBarY()-1 {
+				cmd := m.handleFailedAction(m.failedActionAt(msg.X + 1 - m.msgOriginCol()))
+				return m, cmd
+			}
 			if m.replyBarH() > 0 && msg.Y == m.replyBarY() {
 				relX := (msg.X + 1) - m.msgOriginCol()
 				switch m.replyBarAction(m.contentWidth(), relX) {
@@ -1886,7 +2057,7 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 					}
 				}
 			}
-			if msg.Y == m.attachBarY() && m.sending == 0 {
+			if msg.Y == m.attachBarY() && !m.sendingHere() {
 				relX := (msg.X + 1) - m.msgOriginCol()
 				if act := m.attachBarAction(m.contentWidth(), relX); act != "" {
 					switch act {
@@ -1943,10 +2114,8 @@ func (m *Model) scroll(d int) tea.Cmd {
 	if d > 0 && st.offset >= maxOff {
 		return m.loadOlder()
 	}
-	if d < 0 && st.offset == 0 && (ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0) {
-		m.unread[ch.ID] = 0
-		m.readHere[ch.ID] = true
-		return m.markReadCmd(ch, true)
+	if d < 0 && st.offset == 0 {
+		return m.readOpen(false)
 	}
 	return nil
 }
@@ -1993,7 +2162,8 @@ func (m Model) messageLinesLayout(ch meta.Chat, st *chatState) ([]string, Render
 		}
 	}
 	layout := RenderMessagesLayout(st.msgs, w, time.Now(), m.st, RenderOpts{
-		Selected: sel,
+		Selected:    sel,
+		FirstUnread: st.firstUnread,
 		Media: func(_, _ int, md meta.Media, width int) []string {
 			return m.mediaLines(md, width)
 		},

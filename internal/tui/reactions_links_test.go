@@ -400,10 +400,31 @@ func TestClickableLinksAndPreviewsAndOSC8(t *testing.T) {
 		t.Fatalf("copying link preview message failed: notice=%q err=%q", m.notice, m.errText)
 	}
 
-	// Right-click on inline message opens reaction picker on m-inline.
+	// A plain URL without a preview is navigable and opens the same way.
+	m = sendKeys(m, tea.KeyPressMsg{Code: '{', Text: "{"})
+	if m.selMsg != "m-inline" {
+		t.Fatalf("expected to jump to the inline URL, got %q", m.selMsg)
+	}
+	for _, key := range []tea.KeyPressMsg{{Code: tea.KeyEnter}, {Code: 'o', Text: "o"}} {
+		res, cmd = m.handleKey(key)
+		before := len(opened)
+		if cmd == nil || res.(Model).focus != focusMessages {
+			t.Fatalf("%s should open the selected URL and keep focus", key.String())
+		}
+		_ = cmd()
+		if len(opened) != before+1 || opened[before] != "https://example.org/docs/guide/page" {
+			t.Fatalf("%s opened the wrong URL", key.String())
+		}
+	}
+
+	// Right-click opens actions for the clicked message, including React.
 	_, visLinksNow, _, _ = m.visibleLayout()
 	res, _ = m.handleClick(tea.MouseClickMsg{X: m.msgOriginCol() + 3 - 1, Y: visLinksNow[0].firstRow - 1, Button: tea.MouseRight})
 	m = res.(Model)
+	if m.dialog == nil || m.dialog.kind != "actions" || m.dialog.target.ID != "m-inline" {
+		t.Fatal("right click did not open the message actions")
+	}
+	m = sendKeys(m, tea.KeyPressMsg{Code: tea.KeyDown}, tea.KeyPressMsg{Code: tea.KeyEnter})
 	if m.react == nil || m.react.msg.ID != "m-inline" {
 		t.Fatalf("right click did not open reaction picker on m-inline: %+v", m.react)
 	}
