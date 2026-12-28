@@ -97,7 +97,7 @@ func (m Model) activeCursor() *tea.Cursor {
 			return nil
 		}
 		compX := m.msgOriginCol() - 1
-		compY := m.msgOriginRow() - 1 + m.msgAreaHeight() + 1
+		compY := m.replyBarY() + m.replyBarH()
 		c.X = min(max(c.X+compX, compX), compX+max(m.contentWidth()-1, 0))
 		c.Y = min(max(c.Y+compY, compY), compY+max(m.composeH()-1, 0))
 		c.Color = nil
@@ -130,7 +130,7 @@ func (m Model) composeH() int {
 
 // msgAreaHeight is the number of message lines inside the chat pane.
 func (m Model) msgAreaHeight() int {
-	return max(m.bodyHeight()-2-1-m.composeH()-1, 1) // borders, divider, compose, attach bar
+	return max(m.bodyHeight()-2-1-m.replyBarH()-m.composeH()-1, 1) // borders, divider, optional reply bar, compose, attach bar
 }
 
 // sidebarRowsHeight is the number of lines available for chat rows.
@@ -140,8 +140,11 @@ func (m Model) sidebarRowsHeight() int { return max(m.bodyHeight()-3, 1) }
 func (m Model) msgOriginRow() int { return 3 }
 func (m Model) msgOriginCol() int { return m.sidebarWidth() + 3 }
 
+// replyBarY is the 0-based screen row where the optional compose reply bar sits.
+func (m Model) replyBarY() int { return m.msgOriginRow() - 1 + m.msgAreaHeight() + 1 }
+
 // attachBarY is the 0-based screen row of the compose attach bar.
-func (m Model) attachBarY() int { return m.msgOriginRow() - 1 + m.msgAreaHeight() + 1 + m.composeH() }
+func (m Model) attachBarY() int { return m.replyBarY() + m.replyBarH() + m.composeH() }
 
 func rowLines(r row) int {
 	if r.header {
@@ -523,6 +526,9 @@ func (m Model) renderRight(w, h int) []string {
 	lines = append(lines, m.frameDivider(div, w, msgFocused || compFocused))
 
 	// compose
+	if m.replyBarH() > 0 {
+		lines = append(lines, m.frameMid(m.renderReplyBar(cw), w, compFocused))
+	}
 	cl := strings.Split(m.compose.View(), "\n")
 	for i := 0; i < m.composeH(); i++ {
 		l := ""
@@ -811,14 +817,18 @@ func (m Model) renderStatus(w int) string {
 	right := k("^Space", "commands") + k("?", "keys")
 	switch {
 	case m.focus == focusCompose && !m.overlayOpen():
-		right = k("Enter", "send") + k("Alt+Enter", "new line") + k("^\\", "VI/EN") + k("^Space", "commands")
-		if ansi.StringWidth(right) > w-12 {
-			right = k("Enter", "send") + k("^\\", "VI/EN") + k("^Space", "commands")
+		if m.replyBarH() > 0 {
+			right = k("Enter", "reply") + k("Esc", "cancel") + k("^Space", "commands")
+		} else {
+			right = k("Enter", "send") + k("Alt+Enter", "new line") + k("^\\", "VI/EN") + k("^Space", "commands")
+			if ansi.StringWidth(right) > w-12 {
+				right = k("Enter", "send") + k("^\\", "VI/EN") + k("^Space", "commands")
+			}
 		}
 	case m.focus == focusMessages && !m.overlayOpen():
-		right = k("[ ]", "select") + k("e", "react") + k("o", "open") + k("^Space", "commands")
+		right = k("[ ]", "select") + k("r", "reply") + k("e", "react") + k("o", "open") + k("^Space", "commands")
 		if ansi.StringWidth(right) > w-12 {
-			right = k("e", "react") + k("o", "open") + k("^Space", "commands")
+			right = k("r", "reply") + k("e", "react") + k("^Space", "commands")
 		}
 	}
 	space := w - ansi.StringWidth(right)
@@ -858,6 +868,7 @@ func (m Model) helpLines(w int) []string {
 		"c", "copy the selected message",
 		"o", "view / play / open link",
 		"e", "react to a message",
+		">", "reply to the selected message",
 		"n", "load more chats",
 		"t", "switch theme",
 		"i", "change how images are drawn",
@@ -879,11 +890,12 @@ func (m Model) helpLines(w int) []string {
 		"[ ]", "select previous / next message",
 		"{ }", "jump to previous / next attachment",
 		"y", "copy the selected message",
+		"r", "reply to the selected (or latest) message",
 		"e", "react to a message (1-9 presets, 0 remove, Tab custom)",
 		"Enter o", "view photo/GIF, play voice/video, or open shared link",
 		"p", "play / stop voice message",
 		"O", "open attachment, link or pop out video externally",
-		"click", "click links, reaction pills, or right-click message to react",
+		"click", "click quote to jump, links, reaction pills, or right-click to react",
 		"i", "start typing")
 	add("Photo / GIF viewer & video player",
 		"Space", "pause / resume GIF or video",
@@ -936,6 +948,9 @@ Ctrl+Space g (or Ctrl+G) opens live GIPHY search with trending GIFs and an anima
 
 # Voice messages
 Ctrl+Space r starts recording with a live level meter. Press Enter (or Space) to stop, then p to listen, Enter to send, r to record again or Esc to throw it away. Clips are sent as AAC audio, the format Messenger's apps use. Real-time voice or video calls aren't supported.
+
+# Replies
+Select any message and press r (or Ctrl+Space then >) to quote and reply to it. Press Esc in the compose box (or click the close chip on the reply bar) to cancel the reply, and click any quoted preview above a message to jump to the original.
 
 # Photos, animated GIFs and videos
 Photos, stickers, animated GIFs and video poster thumbnails are drawn inline. Animated GIFs play smoothly in chat bubbles, the full-size viewer (press Space to pause or resume) and the GIPHY preview pane. Click any photo, GIF, video, voice message or file with the mouse to view or play it, or select a message with [ and ] (and jump between attachments with { and }), then press Enter to open it and O to pop out in an external app.

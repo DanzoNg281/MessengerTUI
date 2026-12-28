@@ -768,6 +768,12 @@ type visibleReactionSpan struct {
 	row  int
 }
 
+type visibleReplySpan struct {
+	span     ReplySpan
+	firstRow int
+	lastRow  int
+}
+
 type visibleMsgRange struct {
 	msgIdx   int
 	firstRow int
@@ -853,6 +859,40 @@ func (m Model) visibleLayout() ([]visibleSpan, []visibleLinkSpan, []visibleReact
 		})
 	}
 	return outMedia, outLinks, outReact, outMsgs
+}
+
+func (m Model) visibleReplies() []visibleReplySpan {
+	ch, ok := m.openChat()
+	if !ok || m.showHelp || m.showManual || m.fatal != "" || m.viewer != "" || m.video != nil || m.width == 0 {
+		return nil
+	}
+	st := m.states[ch.ID]
+	if st == nil || !st.loaded {
+		return nil
+	}
+	all, layout, prefix := m.messageLinesLayout(ch, st)
+	if len(layout.Replies) == 0 {
+		return nil
+	}
+	msgH := m.msgAreaHeight()
+	off := min(st.offset, max(0, len(all)-msgH))
+	end := len(all) - off
+	start := max(0, end-msgH)
+	pad := msgH - (end - start)
+
+	var out []visibleReplySpan
+	for _, sp := range layout.Replies {
+		s, e := sp.StartLine+prefix, sp.StartLine+prefix+sp.Lines
+		if e <= start || s >= end {
+			continue
+		}
+		out = append(out, visibleReplySpan{
+			span:     sp,
+			firstRow: m.msgOriginRow() + pad + (s - start),
+			lastRow:  m.msgOriginRow() + pad + (e - 1 - start),
+		})
+	}
+	return out
 }
 
 func (m Model) lookupPlacementEntry(key string) *mediaEntry {

@@ -144,12 +144,23 @@ type ReactionSpan struct {
 	Width int
 }
 
+// ReplySpan records a clickable quoted reply header above a message.
+type ReplySpan struct {
+	Msg       int
+	TargetID  string
+	StartLine int
+	Lines     int
+	Col       int
+	Width     int
+}
+
 // RenderLayout holds rendered message lines together with hit-testing geometry.
 type RenderLayout struct {
 	Lines     []string
 	Media     []MediaSpan
 	Links     []LinkSpan
 	Reactions []ReactionSpan
+	Replies   []ReplySpan
 	Starts    []int
 }
 
@@ -190,6 +201,13 @@ func RenderMessagesLayout(msgs []meta.Message, width int, now time.Time, st Styl
 	var mediaSpans []MediaSpan
 	var linkSpans []LinkSpan
 	var reactionSpans []ReactionSpan
+	var replySpans []ReplySpan
+	msgByID := make(map[string]*meta.Message, len(msgs))
+	for i := range msgs {
+		if msgs[i].ID != "" {
+			msgByID[msgs[i].ID] = &msgs[i]
+		}
+	}
 	starts := make([]int, len(msgs))
 	var prev *meta.Message
 	for i := range msgs {
@@ -210,6 +228,26 @@ func RenderMessagesLayout(msgs []meta.Message, width int, now time.Time, st Styl
 		}
 		starts[i] = len(lines)
 		selected := opts.Selected == i
+
+		if m.ReplyTo != nil {
+			qFromMe := m.ReplyTo.FromMe
+			qName := m.ReplyTo.SenderName
+			qText := m.ReplyTo.Text
+			if orig := msgByID[m.ReplyTo.MessageID]; orig != nil {
+				if qName == "" && !qFromMe {
+					qFromMe = orig.FromMe
+					qName = orig.SenderName
+				}
+				if strings.TrimSpace(qText) == "" {
+					qText = firstNonEmptyStr(orig.Body, orig.Text)
+				}
+			}
+			qLine, qSpan := renderReplyQuote(i, m.ReplyTo.MessageID, replySenderLabel(qFromMe, qName), replySnippetText(qText), m.FromMe, selected, width, maxBubble, st, len(lines))
+			lines = append(lines, qLine)
+			if qSpan != nil {
+				replySpans = append(replySpans, *qSpan)
+			}
+		}
 
 		usedMedia := map[int]bool{}
 		for _, lp := range m.Links {
@@ -288,6 +326,7 @@ func RenderMessagesLayout(msgs []meta.Message, width int, now time.Time, st Styl
 		Media:     mediaSpans,
 		Links:     linkSpans,
 		Reactions: reactionSpans,
+		Replies:   replySpans,
 		Starts:    starts,
 	}
 }
@@ -436,6 +475,49 @@ func bubbleWithLinks(text string, mine, selected bool, width, maxW int, st Style
 		}
 	}
 	return out, spans
+}
+
+func renderReplyQuote(
+	msgIdx int,
+	targetID, who, snippet string,
+	fromMe, selected bool,
+	width, maxW int,
+	st Styles,
+	startLine int,
+) (string, *ReplySpan) {
+	innerLimit := max(min(maxW-4, width-6), 6)
+	label := fmt.Sprintf("%s %s: %s", Icons.Reply, who, snippet)
+	label = ansi.Truncate(label, innerLimit, "…")
+	bar := st.Accent.Render("▎ ")
+	content := bar + st.Dim.Render(label)
+	cw := ansi.StringWidth(content)
+	marker := "  "
+	if selected {
+		marker = st.FocusBorder.Render("▌ ")
+		if fromMe {
+			marker = st.FocusBorder.Render(" ▐")
+		}
+	}
+	col := 2
+	var line string
+	if fromMe {
+		col = max(0, width-cw-2)
+		line = strings.Repeat(" ", col) + content + marker
+	} else {
+		line = marker + content
+	}
+	var span *ReplySpan
+	if targetID != "" {
+		span = &ReplySpan{
+			Msg:       msgIdx,
+			TargetID:  targetID,
+			StartLine: startLine,
+			Lines:     1,
+			Col:       col,
+			Width:     cw,
+		}
+	}
+	return line, span
 }
 
 func wrapLimitedLines(text string, limit, maxLines int) []string {

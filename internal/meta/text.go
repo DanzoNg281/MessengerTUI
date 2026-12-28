@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 )
 
@@ -17,10 +18,16 @@ func fbMessageContent(msg any) (text, body string, att []Media) {
 // fbMessageContentWithLinks returns display text, the user's own text (no
 // placeholders), any attachments, and any link/post previews of a decrypted message.
 func fbMessageContentWithLinks(msg any) (text, body string, att []Media, links []LinkPreview) {
+	text, body, att, links, _ = fbMessageContentFull(msg)
+	return
+}
+
+// fbMessageContentFull also returns any Armadillo reply override key.
+func fbMessageContentFull(msg any) (text, body string, att []Media, links []LinkPreview, replyOverride *waCommon.MessageKey) {
 	if ca, ok := msg.(*waConsumerApplication.ConsumerApplication); ok {
 		p := ca.GetPayload()
 		if p.GetApplicationData().GetRevoke() != nil {
-			return "[message unsent]", "[message unsent]", nil, nil
+			return "[message unsent]", "[message unsent]", nil, nil, nil
 		}
 		c := p.GetContent()
 		text = consumerText(c)
@@ -45,15 +52,19 @@ func fbMessageContentWithLinks(msg any) (text, body string, att []Media, links [
 	if arm, ok := msg.(*waArmadilloApplication.Armadillo); ok {
 		c := arm.GetPayload().GetContent()
 		if c == nil {
-			return "", "", nil, nil
+			return "", "", nil, nil, nil
 		}
 		if ext, ok := c.GetContent().(*waArmadilloApplication.Armadillo_Content_ExtendedContentMessage); ok {
-			return armadilloExtendedContent(ext.ExtendedContentMessage)
+			text, body, att, links = armadilloExtendedContent(ext.ExtendedContentMessage)
+			return
+		}
+		if bump, ok := c.GetContent().(*waArmadilloApplication.Armadillo_Content_BumpExistingMessage_); ok {
+			replyOverride = bump.BumpExistingMessage.GetKey()
 		}
 		text = armadilloText(c)
-		return text, text, nil, nil
+		return text, text, nil, nil, replyOverride
 	}
-	return "", "", nil, nil
+	return "", "", nil, nil, nil
 }
 
 // fbMessageText turns a decrypted Messenger message into display text. It

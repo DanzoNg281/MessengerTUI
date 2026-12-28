@@ -43,6 +43,7 @@ func (c *Client) plainMessageLocked(wm *table.WrappedMessage) Message {
 		m.Reactions = c.plainReactionsLocked(wm.Reactions)
 		links, xmaExtra := plainXMAsOf(wm, &m.Media)
 		m.Links = links
+		m.ReplyTo = c.plainReplyOfLocked(wm)
 		extra = append(extra, xmaExtra...)
 	}
 	if !wm.IsUnsent && wm.Text == "" && len(m.Media) == 0 && isThumbsUpStickerID(wm.StickerId) {
@@ -261,7 +262,7 @@ func (c *Client) pageFromUpsert(thread int64, um *table.UpsertMessages, skipID s
 
 var linkRe = regexp.MustCompile(`(?i)\bhttps?://|\bwww\.`)
 
-func (c *Client) sendPlain(ctx context.Context, chat Chat, text string) (Message, error) {
+func (c *Client) sendPlainWithReply(ctx context.Context, chat Chat, text string, target Message) (Message, error) {
 	if err := c.plainReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
 		return Message{}, fmt.Errorf("not connected to Messenger: %w", err)
 	}
@@ -277,6 +278,7 @@ func (c *Client) sendPlain(ctx context.Context, chat Chat, text string) (Message
 		SendType:         table.TEXT,
 		SyncGroup:        1,
 		Text:             text,
+		ReplyMetaData:    buildPlainReplyMeta(target),
 	}
 	if linkRe.MatchString(text) {
 		task.TextHasLinks = 1
@@ -285,7 +287,16 @@ func (c *Client) sendPlain(ctx context.Context, chat Chat, text string) (Message
 	if err != nil {
 		return Message{}, fmt.Errorf("sending: %w", err)
 	}
-	m := Message{ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Body: text, Time: time.Now()}
+	m := Message{
+		ChatID:     chat.ID,
+		SenderID:   c.me.FBID,
+		SenderName: c.me.Name,
+		FromMe:     true,
+		Text:       text,
+		Body:       text,
+		Time:       time.Now(),
+		ReplyTo:    replyPreviewFromMessage(target, c.me.FBID),
+	}
 	otidStr := strconv.FormatInt(otid, 10)
 	if resp != nil {
 		for _, r := range resp.LSReplaceOptimsiticMessage {

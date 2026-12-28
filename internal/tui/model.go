@@ -119,9 +119,11 @@ type Model struct {
 	gif        *gifSearch
 	giphy      *giphy.Client
 	vrec       *voiceRec
-	react      *reactionPicker
-	reactFn    func(context.Context, meta.Chat, meta.Message, string) error
-	openURLFn  func(string) error
+	react        *reactionPicker
+	reactFn      func(context.Context, meta.Chat, meta.Message, string) error
+	replyTo      *replyTarget
+	sendReplyFn  func(context.Context, meta.Chat, string, meta.Message) (meta.Message, error)
+	openURLFn    func(string) error
 	showManual bool
 	docTop     int
 	selMsg     string // key of the selected message
@@ -147,11 +149,12 @@ type historyMsg struct {
 	err    error
 }
 type sentMsg struct {
-	chat  meta.Chat
-	msg   meta.Message
-	text  string
-	err   error
-	voice bool
+	chat    meta.Chat
+	msg     meta.Message
+	text    string
+	err     error
+	voice   bool
+	replyTo *replyTarget
 }
 type moreChatsMsg struct {
 	more bool
@@ -638,6 +641,12 @@ func (m Model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if strings.TrimSpace(m.compose.Value()) == "" && msg.chat.ID == m.openID {
 				m.resetVN()
 				m.compose.SetValue(msg.text)
+				if msg.replyTo != nil && m.replyTo == nil {
+					m.replyTo = msg.replyTo
+					if m.gfx != nil {
+						m.gfx.dirty = true
+					}
+				}
 			}
 			return m, nil
 		}
@@ -881,6 +890,17 @@ func mergeMessages(existing, msgs []meta.Message) []meta.Message {
 				if len(o.Links) == 0 && len(n.Links) > 0 {
 					o.Links = slices.Clone(n.Links)
 				}
+				if o.ReplyTo == nil && n.ReplyTo != nil {
+					cp := *n.ReplyTo
+					o.ReplyTo = &cp
+				} else if o.ReplyTo != nil && n.ReplyTo != nil {
+					if o.ReplyTo.Text == "" && n.ReplyTo.Text != "" {
+						o.ReplyTo.Text = n.ReplyTo.Text
+					}
+					if o.ReplyTo.SenderName == "" && n.ReplyTo.SenderName != "" {
+						o.ReplyTo.SenderName = n.ReplyTo.SenderName
+					}
+				}
 				dup = true
 				break
 			}
@@ -956,6 +976,7 @@ func (m *Model) activate(ch meta.Chat) tea.Cmd {
 	if m.openID != ch.ID {
 		m.selMsg = ""
 		m.selAtt = ""
+		m.clearReply()
 	}
 	hadUnread := ch.Unread || ch.UnreadCount > 0 || m.unread[ch.ID] > 0
 	m.openID = ch.ID
@@ -1387,11 +1408,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.focus == focusCompose {
 		switch k {
 		case "esc":
+			if m.replyBarH() > 0 {
+				m.clearReply()
+				return m, nil
+			}
 			return m, m.setFocus(focusSidebar)
 		case "enter":
 			text := strings.TrimSpace(m.compose.Value())
 			ch, ok := m.openChat()
-			if text == "" || !ok || m.client == nil {
+			if text == "" || !ok || (m.client == nil && m.sendReplyFn == nil) {
 				return m, nil
 			}
 			if path, isAttach := strings.CutPrefix(text, "/attach "); isAttach {
@@ -1403,13 +1428,19 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				m.resetVN()
 				return m, m.sendImageCmd(path)
 			}
-			if ch.Encrypted && m.enc != connUp {
+			rt, replying := m.activeReply()
+			if ch.Encrypted && m.enc != connUp && !(replying && m.sendReplyFn != nil) {
 				m.errText = "Encrypted chats aren't connected yet; try again in a moment."
 				return m, nil
 			}
 			m.compose.Reset()
 			m.resetVN()
 			m.sending++
+			if replying {
+				target := rt.msg
+				m.clearReply()
+				return m, m.sendReplyCmd(ch, text, target)
+			}
 			return m, m.sendCmd(ch, text)
 		case "pgup":
 			m.resetVN()
@@ -1529,6 +1560,8 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, m.copySelected()
 	case "e":
 		return m.openReactionPicker(nil)
+	case "r":
+		return m.startReply(nil)
 	case "enter", "o":
 		if msg, ok := m.selectedMessage(); ok {
 			standalone := standaloneMediaOf(msg)
@@ -1767,7 +1800,20 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 			minRow := m.msgOriginRow()
 			maxRow := m.msgOriginRow() + m.msgAreaHeight() - 1
 			visMedia, visLinks, visReacts, visMsgs := m.visibleLayout()
+			visReplies := m.visibleReplies()
 			st := m.states[ch.ID]
+
+			for _, vrp := range visReplies {
+				r0 := max(vrp.firstRow, minRow)
+				r1 := min(vrp.lastRow, maxRow)
+				c0 := m.msgOriginCol() + vrp.span.Col
+				c1 := c0 + max(vrp.span.Width, 1) - 1
+				if row >= r0 && row <= r1 && col >= c0 && col <= c1 {
+					focusCmd := m.setFocus(focusMessages)
+					m.jumpToMessageID(vrp.span.TargetID)
+					return m, focusCmd
+				}
+			}
 
 			for _, vr := range visReacts {
 				c0 := m.msgOriginCol() + vr.span.Col
@@ -1826,6 +1872,20 @@ func (m Model) handleClick(msg tea.MouseClickMsg) (tea.Model, tea.Cmd) {
 	}
 	if msg.Y > msgBotY {
 		if _, ok := m.openChat(); ok {
+			if m.replyBarH() > 0 && msg.Y == m.replyBarY() {
+				relX := (msg.X + 1) - m.msgOriginCol()
+				switch m.replyBarAction(m.contentWidth(), relX) {
+				case "reply_cancel":
+					m.clearReply()
+					return m, m.setFocus(focusCompose)
+				case "reply_jump":
+					if rt, ok := m.activeReply(); ok {
+						focusCmd := m.setFocus(focusMessages)
+						m.jumpToMessageID(rt.msg.ID)
+						return m, focusCmd
+					}
+				}
+			}
 			if msg.Y == m.attachBarY() && m.sending == 0 {
 				relX := (msg.X + 1) - m.msgOriginCol()
 				if act := m.attachBarAction(m.contentWidth(), relX); act != "" {

@@ -34,6 +34,7 @@ type IconSet struct {
 	Collapsed string
 	Close     string
 	Link      string
+	Reply     string
 }
 
 // Icons is the cohesive 1-cell monochrome glyph set used throughout the TUI.
@@ -59,6 +60,7 @@ var Icons = IconSet{
 	Collapsed: "▸",
 	Close:     "✕",
 	Link:      "↗",
+	Reply:     "↩",
 }
 
 // All returns every named icon in the set (used by width tests).
@@ -85,6 +87,7 @@ func (i IconSet) All() map[string]string {
 		"Collapsed": i.Collapsed,
 		"Close":     i.Close,
 		"Link":      i.Link,
+		"Reply":     i.Reply,
 	}
 }
 

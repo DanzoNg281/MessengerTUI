@@ -25,6 +25,7 @@ var Commands = []Command{
 	{"c", "copy", "Copy the selected message", "full text to the clipboard"},
 	{"o", "open", "View / play / open link", ""},
 	{"e", "react", "React to a message", "add, change or remove an emoji reaction"},
+	{">", "reply", "Reply to a message", "quote the selected message"},
 	{"n", "more", "Load more chats", "older conversations"},
 	{"t", "theme", "Switch color theme", "messenger, light, dracula"},
 	{"i", "images", "Change how images are drawn", "kitty, sixel, half-blocks, off"},

@@ -81,6 +81,8 @@ type Client struct {
 	sendMediaE2EEHook  func(ctx context.Context, chat Chat, data []byte, att Media, sourcePath string) (string, time.Time, []byte, error)
 	reactPlainHook     func(ctx context.Context, threadKey int64, msgID, emoji string) error
 	reactE2EEHook      func(ctx context.Context, jid waTypes.JID, key *waCommon.MessageKey, emoji string) error
+	sendReplyPlainHook func(ctx context.Context, chat Chat, text string, target Message) (Message, error)
+	sendReplyE2EEHook  func(ctx context.Context, chat Chat, text string, target Message) (Message, error)
 	receiverFetchHook  func(ctx context.Context, receiverFetchID string) (url, mime string, err error)
 }
 

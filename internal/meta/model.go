@@ -43,6 +43,15 @@ type LinkPreview struct {
 	MediaIndex int    // index into Message.Media for the preview thumbnail, or -1 if none
 }
 
+// ReplyPreview describes the message that a Message replies to.
+type ReplyPreview struct {
+	MessageID  string
+	SenderID   int64
+	SenderName string
+	FromMe     bool
+	Text       string // short snippet or placeholder like "[photo]"
+}
+
 // Message is a text-first view of a message. Media and other content types
 // are shown as a short bracketed placeholder such as "[photo]".
 type Message struct {
@@ -62,6 +71,8 @@ type Message struct {
 	Reactions []Reaction
 	// Links lists shared link or native Facebook post previews.
 	Links []LinkPreview
+	// ReplyTo describes the quoted message when this message is a reply.
+	ReplyTo *ReplyPreview
 }
 
 // HistoryPage is one page of older messages, oldest first.

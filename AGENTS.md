@@ -119,24 +119,31 @@ at a few sizes (80×24, 130×40). tmux only shows half-block images.
    sign-in, zeroed and never-stored 6-digit PIN unlock, optional GIPHY key), `install.sh`,
    and updated `README.md`.
 
+9. Message reply (plain `ReplyMetaData` / `WrappedMessage.Reply*` and E2EE
+   `QuotedMessage` metadata, live and backup history, clickable jump-to-original quote
+   previews, and compose reply bar).
+
 ## Key map (TUI)
 
 - Ctrl+Space then: a photo, r voice, g GIF, v video, f file, / search, c copy, o open,
-  e react, n more chats, t theme, i image mode, p video player mode, l Vietnamese input mode,
-  ? shortcuts, m manual, R reload config, q quit, Tab search commands.
+  e react, > reply, n more chats, t theme, i image mode,
+  p video player mode, l Vietnamese input mode, ? shortcuts, m manual, R reload config,
+  q quit, Tab search commands.
 - Tab/Shift+Tab switch panes. Chat list: j/k, Enter open + type, Space open, h/l collapse.
-- Messages: `[` `]` select message, `{` `}` jump between attachments/links, e react, y copy,
-  Enter/o view, play, or open link, p play/stop voice, O open/pop out externally, g/G top/bottom.
+- Messages: `[` `]` select message, `{` `}` jump between attachments/links, r reply, e react,
+  y copy, Enter/o view, play, or open link, p play/stop voice, O open/pop out externally,
+  g/G top/bottom.
 - Full-size viewer and video player: Space pause/resume, m mute/unmute video, r restart
   video, p/O pop out video to ffplay, Esc/q close.
-- Compose: Enter sends, Alt+Enter new line, Esc back. Ctrl+\ toggles Vietnamese typing
-  (Telex/VNI <-> EN), Ctrl+F photo, Ctrl+G GIF search, Ctrl+R voice. (Ctrl+V is kept
-  untouched for terminal paste.)
+- Compose: Enter sends, Alt+Enter new line, Esc cancels reply (or returns to chat list).
+  Ctrl+\ toggles Vietnamese typing (Telex/VNI <-> EN), Ctrl+F photo, Ctrl+G GIF search,
+  Ctrl+R voice. (Ctrl+V is kept untouched for terminal paste.)
 - Mouse: click photos/GIFs/videos/voice/files to view or play, click shared link/post cards
-  or URLs to open in browser, click reaction pills to toggle reactions, right-click messages
-  to react, click sidebar chats and section headers to open or collapse, click the attach bar
-  actions (`+ ^Space`, photo, voice, GIF, video, file, and the `EN`/`TELEX`/`VNI` badge), click
-  panes to switch focus, and use the wheel to scroll panes and overlays.
+  or URLs to open in browser, click quoted reply previews to jump to the original message,
+  click reaction pills to toggle reactions, right-click messages to react, click sidebar chats and
+  section headers to open or collapse, click the attach bar actions (`+ ^Space`, photo, voice,
+  GIF, video, file, and the `EN`/`TELEX`/`VNI` badge), click panes to switch focus, and use
+  the wheel to scroll panes and overlays.
 - Palette keys live in `internal/tui/palette.go` (`Commands`). A test checks there are no duplicate keys.
 
 ## Gotchas

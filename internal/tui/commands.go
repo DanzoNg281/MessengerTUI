@@ -149,6 +149,8 @@ func (m Model) runCommand(id string) (Model, tea.Cmd) {
 		return m, m.openSelectedAction(false)
 	case "react":
 		return m.openReactionPicker(nil)
+	case "reply":
+		return m.startReply(nil)
 	case "more":
 		if m.client != nil && m.plain == connUp && !m.loadingMore {
 			m.loadingMore = true

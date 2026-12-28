@@ -230,7 +230,7 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 	if err != nil {
 		return Message{}, false
 	}
-	text, body, att, links := fbMessageContentWithLinks(decoded.Message)
+	text, body, att, links, replyOverride := fbMessageContentFull(decoded.Message)
 	if text == "" {
 		return Message{}, false
 	}
@@ -264,6 +264,7 @@ func (c *Client) archiveMessageLocked(chat Chat, dm *securehistory.DecryptedMess
 		Media:      att,
 		Links:      links,
 		Reactions:  c.archiveReactionsLocked(msgID, dm.Supplementals),
+		ReplyTo:    c.waReplyOfLocked(&app, replyOverride),
 		Time:       time.UnixMilli(dm.Message.TimestampMS),
 		Encrypted:  true,
 	}, true

@@ -11,18 +11,13 @@ import (
 	"time"
 
 	_ "github.com/mattn/go-sqlite3" // SQLite driver for the whatsmeow key store
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
-	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
-	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
-	"google.golang.org/protobuf/proto"
 
-	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 )
@@ -170,11 +165,14 @@ func (c *Client) handleWAEvent(rawEvt any) bool {
 				return true
 			}
 		}
-		text, body, att, links := fbMessageContentWithLinks(evt.Message)
+		text, body, att, links, replyOverride := fbMessageContentFull(evt.Message)
 		if text == "" {
 			return true // receipts, typing and other non-content payloads
 		}
-		c.emitEncryptedWithLinks(evt.Info, text, body, att, links)
+		c.mu.Lock()
+		replyTo := c.waReplyOfLocked(evt.FBApplication, replyOverride)
+		c.mu.Unlock()
+		c.emitEncryptedFull(evt.Info, text, body, att, links, replyTo)
 	case *events.UndecryptableMessage:
 		if evt.DecryptFailMode == events.DecryptFailHide {
 			return true
@@ -256,6 +254,10 @@ func (c *Client) emitEncrypted(info waTypes.MessageInfo, text, body string, att 
 }
 
 func (c *Client) emitEncryptedWithLinks(info waTypes.MessageInfo, text, body string, att []Media, links []LinkPreview) {
+	c.emitEncryptedFull(info, text, body, att, links, nil)
+}
+
+func (c *Client) emitEncryptedFull(info waTypes.MessageInfo, text, body string, att []Media, links []LinkPreview, replyTo *ReplyPreview) {
 	chatID, _ := strconv.ParseInt(info.Chat.User, 10, 64)
 	senderID, _ := strconv.ParseInt(info.Sender.User, 10, 64)
 	m := Message{
@@ -267,6 +269,7 @@ func (c *Client) emitEncryptedWithLinks(info waTypes.MessageInfo, text, body str
 		Body:      body,
 		Media:     att,
 		Links:     links,
+		ReplyTo:   replyTo,
 		Time:      info.Timestamp,
 		Encrypted: true,
 	}
@@ -328,39 +331,5 @@ func chatJID(chat Chat) waTypes.JID {
 // machine before sending. Requires Connect (with encryption for encrypted
 // chats).
 func (c *Client) Send(ctx context.Context, chat Chat, text string) (Message, error) {
-	if text == "" {
-		return Message{}, errors.New("message is empty")
-	}
-	if !chat.Encrypted {
-		return c.sendPlain(ctx, chat, text)
-	}
-	if err := c.e2eeReady.WaitTimeoutCtx(ctx, ConnectTimeout); err != nil {
-		return Message{}, fmt.Errorf("not connected to encrypted chats: %w", err)
-	}
-	msg := &waConsumerApplication.ConsumerApplication{
-		Payload: &waConsumerApplication.ConsumerApplication_Payload{
-			Payload: &waConsumerApplication.ConsumerApplication_Payload_Content{
-				Content: &waConsumerApplication.ConsumerApplication_Content{
-					Content: &waConsumerApplication.ConsumerApplication_Content_MessageText{
-						MessageText: &waCommon.MessageText{Text: proto.String(text)},
-					},
-				},
-			},
-		},
-	}
-	id := makeWAMessageID(methods.GenerateEpochID())
-	jid := chatJID(chat)
-	meta := &waMsgApplication.MessageApplication_Metadata{}
-	resp, err := c.e2ee.SendFBMessage(ctx, jid, msg, meta, whatsmeow.SendRequestExtra{ID: id})
-	if err != nil {
-		return Message{}, fmt.Errorf("sending encrypted message: %w", err)
-	}
-	c.uploadSentMessageToHistory(ctx, jid, id, msg, meta)
-	ts := resp.Timestamp
-	if ts.IsZero() {
-		ts = time.Now()
-	}
-	m := Message{ID: id, ChatID: chat.ID, SenderID: c.me.FBID, SenderName: c.me.Name, FromMe: true, Text: text, Body: text, Time: ts, Encrypted: true}
-	c.recordOutgoing(chat, m)
-	return m, nil
+	return c.SendReply(ctx, chat, text, Message{})
 }
